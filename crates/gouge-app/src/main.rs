@@ -72,7 +72,7 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --demo NAME       Load a built-in demo sculpt (stone)\n\
   --screenshot PNG  Render the editor headlessly to a PNG and exit\n\
   --social-card     With --screenshot, render the brand social card\n\
-  --smoke-test      Open the windowed editor, run for 8 seconds, then close (for CI)\n\
+  --smoke-test      Open the windowed editor, hold the window for 6 seconds, then close (for CI)\n\
   --width N         Screenshot width (default 1440)\n\
   --height N        Screenshot height (default 900)\n  --version         Print the version",
         env!("CARGO_PKG_VERSION")

@@ -173,6 +173,7 @@ pub struct EditorApp {
     remesh_smooth: u32,
     last_remesh: Option<String>,
     smoke_deadline: Option<Instant>,
+    smoke_armed: bool,
     drag: Option<StrokeDrag>,
     cursor_world: Option<Vec3>,
     adapter_desc: Option<String>,
@@ -218,6 +219,7 @@ impl EditorApp {
             remesh_smooth: 0,
             last_remesh: None,
             smoke_deadline: None,
+            smoke_armed: false,
             drag: None,
             cursor_world: None,
             adapter_desc: None,
@@ -821,6 +823,16 @@ impl EditorApp {
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.poll_mesh();
         if let Some(deadline) = self.smoke_deadline {
+            // The countdown starts at the first frame so CI gets a real window to find.
+            let deadline = if self.smoke_armed {
+                deadline
+            } else {
+                self.smoke_armed = true;
+                let d = Instant::now() + Duration::from_secs(6);
+                self.smoke_deadline = Some(d);
+                eprintln!("gouge-editor: window ready, closing in 6 s");
+                d
+            };
             if Instant::now() >= deadline {
                 self.smoke_deadline = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
