@@ -205,6 +205,7 @@ fn remesh_options_cover_mm_voxels_smoothing_and_errors() {
             res: Some(50.0),
             voxel_size_mm: Some(3.0),
             smooth: 0,
+            ..RemeshOptions::default()
         })
         .is_err());
     assert!(doc
@@ -212,6 +213,7 @@ fn remesh_options_cover_mm_voxels_smoothing_and_errors() {
             res: None,
             voxel_size_mm: Some(0.0),
             smooth: 0,
+            ..RemeshOptions::default()
         })
         .is_err());
 
@@ -220,6 +222,7 @@ fn remesh_options_cover_mm_voxels_smoothing_and_errors() {
             res: None,
             voxel_size_mm: Some(2.5),
             smooth: 0,
+            ..RemeshOptions::default()
         })
         .unwrap();
     assert_eq!(stats.new_res, 40.0);
@@ -236,6 +239,7 @@ fn remesh_options_cover_mm_voxels_smoothing_and_errors() {
             res: Some(40.0),
             voxel_size_mm: Some(2.5),
             smooth: 0,
+            ..RemeshOptions::default()
         })
         .unwrap();
     assert_eq!(bytes(&doc_agree), from_mm);
@@ -255,6 +259,7 @@ fn remesh_options_cover_mm_voxels_smoothing_and_errors() {
             res: Some(48.0),
             voxel_size_mm: None,
             smooth: 0,
+            ..RemeshOptions::default()
         })
         .unwrap();
     assert_eq!(bytes(&plain), bytes(&opts0));
@@ -266,6 +271,7 @@ fn remesh_options_cover_mm_voxels_smoothing_and_errors() {
             res: Some(48.0),
             voxel_size_mm: None,
             smooth: 2,
+            ..RemeshOptions::default()
         })
         .unwrap();
     assert_eq!(s2.smooth_passes, 2);
@@ -289,6 +295,7 @@ fn remesh_options_cover_mm_voxels_smoothing_and_errors() {
             res: Some(36.0),
             voxel_size_mm: None,
             smooth: 99,
+            ..RemeshOptions::default()
         })
         .unwrap();
     assert_eq!(clamped.smooth_passes, 4);
@@ -307,9 +314,47 @@ fn v010_files_still_load_and_history_is_not_saved() {
     assert_eq!(doc.undo_depth(), 1);
 
     let saved = bytes(&doc);
-    // Header: magic + format version 1, the same layout v0.1.0 wrote.
+    // Header: magic + format version 2 (multires header with one level).
     assert_eq!(&saved[..6], &b"GOUGE\0"[..]);
-    assert_eq!(u16::from_le_bytes([saved[6], saved[7]]), 1);
+    assert_eq!(u16::from_le_bytes([saved[6], saved[7]]), 2);
+
+    // A file in the old version 1 layout (single level, flat header) still opens and rewrites
+    // as version 2 with the same field.
+    let vol = &doc.volume;
+    let active = vol.active_coords();
+    let masks = vol.mask_coords();
+    let solid: Vec<serde_json::Value> = vol
+        .solid_columns()
+        .into_iter()
+        .map(|((x, y), ranges)| {
+            serde_json::json!({"x": x, "y": y, "ranges": ranges.into_iter().map(|(a, b)| [a, b]).collect::<Vec<_>>()})
+        })
+        .collect();
+    let header = serde_json::json!({
+        "format": "gouge", "format_version": 1, "gouge_version": "0.1.0",
+        "name": doc.name, "res": vol.res, "origin": vol.origin.to_array(),
+        "symmetry_x": false, "solid": solid, "blocks": active, "masks": masks
+    });
+    let json = serde_json::to_vec(&header).unwrap();
+    let mut old = Vec::new();
+    old.extend_from_slice(b"GOUGE\0");
+    old.extend_from_slice(&1u16.to_le_bytes());
+    old.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    old.extend_from_slice(&json);
+    for b in &active {
+        for v in vol.block_data(*b).unwrap().iter() {
+            old.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for b in &masks {
+        let m = vol.mask_block_at(*b).unwrap();
+        old.extend_from_slice(&m[..]);
+    }
+    let old_loaded = fileio::from_bytes(&old).unwrap();
+    assert_eq!(old_loaded.name, doc.name);
+    assert_eq!(old_loaded.level_count(), 1);
+    assert_eq!(old_loaded.active_level(), 0);
+    assert_eq!(bytes(&old_loaded), saved);
 
     // History is never serialized: a doc with history saves the same bytes as one without.
     let fresh = SculptDoc::new(doc.name.clone(), doc.volume.clone());
@@ -327,7 +372,7 @@ fn v010_files_still_load_and_history_is_not_saved() {
 
     // A future format version is rejected with a clear message.
     let mut future = saved.clone();
-    future[6] = 2;
+    future[6] = 3;
     let err = match fileio::from_bytes(&future) {
         Ok(_) => panic!("future format version must be rejected"),
         Err(e) => e,

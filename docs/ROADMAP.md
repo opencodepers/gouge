@@ -51,11 +51,27 @@ Not done in v0.2.0 (moved to later releases):
 - Stroke smoothing (lazy mouse) and quick brush size and strength keys
 - Benchmarks in CI on a GitHub runner (numbers are measured on the build VM and recorded by hand)
 
-## v0.3.0: Multires and remesh polish
+## v0.3.0: Multires and remesh polish (done)
 
-- **Multires subdivision levels**: store a coarse base field plus per-level displacement detail so artists can move between subdivision levels without losing high-frequency sculpting
-- **Dynamesh-like remesh polish**: resolution snapping to a uniform voxel grid, adaptive density where strokes happen, automatic fill of small holes, projection of detail after remesh (re-sample the high-resolution field onto the new grid)
-- Decimation pass for exports (quadric error metric) and optional quad-dominant output
+Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and decision records D-28 to D-32.
+
+- [x] **Multires subdivision levels**: a stack of complete sparse levels (base plus up to 5 higher levels, each at twice the resolution), `subdivide`, `delete_higher_levels`, `set_level` and a `levels` query in core, CLI, MCP and editor; low-level edits propagate to higher levels so detail survives stepping down and back up
+- [x] `.gouge` format version 2 with per-level blocks and origins, active level stored; version 1 files still open
+- [x] Undo and redo on the active level, including propagation and removed higher levels
+- [x] **Remesh polish**: `--snap-grid` (whole-voxel origin), `--project` (Newton projection of new samples onto the old surface), `--fill-holes` with `--hole-limit` (enclosed block cavities), deterministic and tested; costs documented
+- [x] Decimation pass for OBJ, PLY and STL exports (deterministic QEM edge collapse, boundary and seam aware, error bound tested)
+- [x] Optional quad-dominant output for OBJ and PLY (partial: measured 89% quads undecimated and 73% after 0.25 decimation; STL rejected)
+- [x] Editor: Multires controls with active level shown, remesh snap/project/fill checkboxes, export decimation slider and quad-dominant toggle
+- [x] Tests: level save/load round trip, detail across down/up, deterministic projection, decimation error bound, CLI/MCP parity, headless editor input test; 66 tests total
+- [x] Benchmarks in [PERFORMANCE.md](PERFORMANCE.md) on the named VM and llvmpipe: v0.2.0 against v0.3.0
+- [x] New real showcase renders: multires at two levels, remesh with and without projection; editor screenshot retaken
+
+Not done in v0.3.0 (moved to later releases):
+
+- **Adaptive remesh density** where strokes happened. Not built: the block grid, resampler and dual contouring assume one resolution per level. A deterministic multi-resolution grid needs a new extraction path.
+- **All-quad output or curvature-driven retopology.** Quad-dominant pairing is partial (73% to 89% of faces become quads); retopology stays in v0.4.0.
+- **Fast low-level propagation.** A low-level stroke with two higher levels took about 10 s on the 2-vCPU VM; high-level sculpting is unaffected.
+- **Windowed interaction, native dialogs on a live desktop, hardware GPU timings and macOS/Windows binaries** are still unverified on the build VM (the windowed smoke test runs in CI).
 
 ## v0.4.0: Topology tools
 

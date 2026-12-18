@@ -218,3 +218,44 @@ Numbered records of design choices and why they were made. New decisions are app
 
 **Why.** `solid_add` must be idempotent for redo to be exact and for solid columns to stay intact. v0.1.0 golden hashes for the small reference scenes still match, because those scenes do not rewrite an already solid block. Results of large strokes differ from v0.1.0 only where v0.1.0 corrupted solid runs (see [PERFORMANCE.md](PERFORMANCE.md)). The tip dab stays in `finish_stroke` so a click without a drag still makes one dab, as in v0.1.0.
 
+
+
+## D-28: Multires as a stack of complete sparse levels with delta propagation
+
+**Context.** v0.3.0 needs coarse sculpting with fine detail kept, level switching, undo on the active level, and old files opening.
+
+**Decision.** `SculptDoc` holds `levels: Vec<Volume>` where `levels[0]` is the base and each higher level has twice the resolution of the one below (at most 6 levels, 8192 voxels per unit). Each level is a complete sparse field whose blocks share `Arc` arrays with the level it was resampled from, so a new level costs only its changed samples. `volume` is kept equal to `levels[active_level]`, so every existing caller sees the active level without changes. `subdivide` resamples the top level at double resolution, `delete_higher_levels` drops everything above the active level, and `set_level` switches the active level without an undo step. Sculpting at a high level edits only that level. When a lower level changes, every higher level receives the low-frequency difference: for each sample of a higher level, `new = clamp(old + clamp(ratio * low_after) - clamp(ratio * low_before))`, with `ratio = high.res / low.res` and trilinear samples of the low field at the same world position. This adds the low form change and keeps the high level's own detail. Propagation runs in parallel over the candidate blocks around the changed low blocks and is deterministic. Undo entries record the level; an undo of a lower-level stroke restores the lower blocks and the propagated blocks on every higher level, switches to that level, and redo replays the stroke and the propagation. A remesh runs on the active level and removes higher levels; its undo entry keeps them.
+
+**Why.** A stack of independent volumes is simple to reason about, saves and loads level by level, and makes level switching free. Delta propagation keeps detail when low-frequency form moves, without a separate displacement layer or a change to the brush code. The costs are honest: memory is the sum of the levels (a 3-level head 64/128/256 is 1.6 + 6.4 + 25.6 MiB), and a low-level stroke at the base of a 3-level stack took about 10 s on the 2-vCPU VM because propagation samples two higher levels per changed sample. A faster propagation is left for later.
+
+## D-29: `.gouge` format version 2, version 1 still reads
+
+**Context.** Multires needs several volumes, and each volume needs its own origin (grid snapping moves the origin).
+
+**Decision.** Format version 2 writes a header with `format`, `format_version: 2`, `gouge_version`, `name`, `symmetry_x`, `active_level` and `levels: [{res, origin, solid, blocks, masks}]`, followed by each level's sample and mask payload in order. Version 1 files (v0.1.0, v0.2.0) are read into a one-level document and rewritten as version 2. Version 2 rejects trailing bytes; unknown versions fail with a message that names the supported versions. The single-level golden hashes are unchanged, so the field math did not move.
+
+**Why.** One version bump covers levels and origin, old files keep opening, and the reader stays a small explicit parser.
+
+## D-30: Remesh polish options and what was not built
+
+**Context.** Remesh needs to keep detail better and give predictable grids. The roadmap also asked for adaptive density where strokes happened, but only if it can be done deterministically.
+
+**Decision.** Four options were added to `RemeshOptions`: `snap_grid`, `project`, `fill_holes` and `hole_limit_blocks`. Snap moves the origin to `(origin * res).round() / res` (the shape moves by at most half a new voxel; free). Project replaces each in-band sample with the signed distance to the old zero level set via up to 4 Newton steps along the old gradient (5.5 times slower without smoothing, about 12 to 15 times slower with one smoothing pass; measured zero-crossing error gain was only 9.28e-5 to 9.27e-5 world units on a lumpy sphere remeshed 96 to 40). Fill holes flood-fills Empty blocks from the padded border of the block bounding box and marks enclosed components of at most `hole_limit_blocks` blocks (default 64) solid; holes smaller than one block are not detected and no holes were found on the smooth sculpt scenes. Adaptive density was **not** built: the sparse block grid, the resampler and dual contouring all assume one resolution per level, and a deterministic multi-resolution grid would need a new extraction path. It stays on the roadmap.
+
+**Why.** Snap and fill are cheap and predictable. Projection is implemented and tested for determinism and bounded error, and its cost and small measured gain are reported instead of overselling it. Adaptive density is documented as not done rather than faked.
+
+## D-31: QEM decimation and partial quad-dominant output
+
+**Context.** Exports should be lighter, and quad output should only ship if it can be described honestly.
+
+**Decision.** `gouge-mesh::decimate` is a deterministic quadric error metric edge collapse. Each vertex carries a 4x4 error quadric; boundary vertices get two extra perpendicular planes of weight 100, interior edges touching a boundary are never collapsed, boundary edges collapse only along the boundary, and non-manifold edges are frozen. Collapse cost is the quadric error at the better of the midpoint and the two endpoints; ties break by edge id. `decimate_mesh(mesh, ratio)` clamps `ratio` to 0.01..=1 and tests check closure, volume drift under 1%, and every new vertex within 2.5 mean original edge lengths of an original vertex (about 2.4 voxels on the test sphere), plus boundary preservation on an open mesh. `quads.rs` pairs two triangles sharing an edge when the four corners form a convex, nearly planar quad with the shared edge as the shorter diagonal; leftover triangles stay triangles. OBJ and PLY write mixed 3- and 4-sided faces; STL rejects `--quads` with an error. Measured on the stone head: 89% of faces became quads undecimated, 73% after `--decimate 0.25`.
+
+**Why.** Decimation reuses the mesh crate with no new dependency, is deterministic, and keeps open boundaries in place. Triangle pairing gives real file-size savings and real quad faces without claiming an all-quad or retopology result.
+
+## D-32: Showcase renders for v0.3.0
+
+**Context.** The release should show multires and remesh polish with real output.
+
+**Decision.** `scripts/build-showcase.sh` adds `multires-low.png` (head 64 base after a low inflate stroke), `multires-high.png` (same document subdivided to 128 and 256, stone strokes at level 2) and `multires-high-after-low.png` (back at level 2 after the base edit propagated up, detail kept), all at the same camera, plus `remesh-project-plain.png` and `remesh-project-projected.png` (the coarse stone head remeshed to 0.4 mm with one smoothing pass, without and with `--project`). The two projection renders look almost identical, which matches the measured 9.28e-5 against 9.27e-5 surface distance; the measured numbers, not the pictures, carry the claim. `editor.png` is re-rendered from the v0.3.0 UI and shows the new Multires section.
+
+**Why.** Real renders from the same script keep the showcase reproducible; where an effect is too small to see, the docs say so.

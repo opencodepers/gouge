@@ -42,6 +42,33 @@ echo "== before and after remesh (coarse field, then remesh with one smoothing p
 "$G" render "$tmp/remesh.gouge" --out "$out/remesh-after.png" \
   --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --distance 2.35
 
+echo "== multires: head 64 -> 128 -> 256, stone detail at level 2, low stroke at base, back to level 2"
+"$G" new "$tmp/multires.gouge" --shape head --res 64 --name "Multires head" --force
+"$G" subdivide "$tmp/multires.gouge"
+"$G" subdivide "$tmp/multires.gouge"
+"$G" brush "$tmp/multires.gouge" --stroke examples/strokes/stone.json
+"$G" render "$tmp/multires.gouge" --out "$out/multires-high.png" \
+  --width 1200 --height 1200 --supersample 2 --material stone --yaw 0.42 --pitch 0.08 --distance 2.35
+"$G" set-level "$tmp/multires.gouge" --level 0
+"$G" brush "$tmp/multires.gouge" --brush inflate --points "0.0,-0.35,0.35;0.1,-0.3,0.38" --radius 0.22 --strength 0.6
+"$G" render "$tmp/multires.gouge" --out "$out/multires-low.png" \
+  --width 1200 --height 1200 --supersample 2 --material stone --yaw 0.42 --pitch 0.08 --distance 2.35
+"$G" set-level "$tmp/multires.gouge" --level 2
+"$G" render "$tmp/multires.gouge" --out "$out/multires-high-after-low.png" \
+  --width 1200 --height 1200 --supersample 2 --material stone --yaw 0.42 --pitch 0.08 --distance 2.35
+
+echo "== remesh polish: same coarse head remeshed plain and with --project"
+"$G" new "$tmp/project.gouge" --shape head --res 64 --name "Project test" --force
+"$G" brush "$tmp/project.gouge" --stroke examples/strokes/stone.json
+"$G" remesh "$tmp/project.gouge" --voxel-size-mm 0.4 --smooth 1
+"$G" render "$tmp/project.gouge" --out "$out/remesh-project-plain.png" \
+  --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --distance 2.35
+"$G" new "$tmp/project.gouge" --shape head --res 64 --name "Project test" --force
+"$G" brush "$tmp/project.gouge" --stroke examples/strokes/stone.json
+"$G" remesh "$tmp/project.gouge" --voxel-size-mm 0.4 --smooth 1 --project
+"$G" render "$tmp/project.gouge" --out "$out/remesh-project-projected.png" \
+  --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --distance 2.35
+
 echo "== editor screenshot and social card"
 "$E" --screenshot "$out/editor.png" --demo stone --width 1440 --height 900
 "$E" --screenshot "$out/social-card.png" --social-card --width 1280 --height 640

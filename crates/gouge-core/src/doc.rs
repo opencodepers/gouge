@@ -8,12 +8,12 @@
 //!   resamples that volume again, which is deterministic.
 
 use crate::brush::{apply_dab, surface_normal, BrushKind, BrushParams, Dab, EditCtx, Falloff};
+use crate::remesh::{fill_small_holes, propagate_delta, resample_volume_opts};
 use crate::threads;
 use crate::volume::{li, BCoord, Block, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 /// Millimetres per world unit. One world unit is 100 mm (10 cm), so a starter sphere with
 /// radius 0.5 units has a 50 mm radius.
@@ -90,23 +90,54 @@ pub struct RemeshStats {
     pub voxel_size_mm: f32,
     /// Number of field smoothing passes applied after resampling.
     pub smooth_passes: u32,
+    /// True when the new grid origin was snapped to a world-aligned voxel grid.
+    pub snapped_grid: bool,
+    /// True when detail projection onto the old surface was applied.
+    pub projected: bool,
+    /// Number of enclosed holes filled.
+    pub holes_filled: usize,
+    /// Number of blocks filled by hole filling.
+    pub hole_blocks_filled: usize,
+    /// Number of higher multires levels removed by this remesh.
+    pub removed_higher_levels: usize,
 }
 
+/// Default block limit for `RemeshOptions::fill_holes` when `hole_limit_blocks` is 0.
+pub const DEFAULT_HOLE_LIMIT_BLOCKS: usize = 64;
+
 /// Remesh settings. Pass `res` (voxels per world unit) or `voxel_size_mm`, plus optional
-/// smoothing passes.
+/// smoothing passes and the v0.3.0 polish options.
 #[derive(Clone, Debug, Default)]
 pub struct RemeshOptions {
     pub res: Option<f32>,
     pub voxel_size_mm: Option<f32>,
     pub smooth: u32,
+    /// Snap the new grid origin to a whole new voxel (moves the shape by at most half a new
+    /// voxel).
+    pub snap_grid: bool,
+    /// Project new samples onto the old surface with a few Newton steps before converting to
+    /// the new voxel size (reduces corner rounding at the cost of extra field samples).
+    pub project: bool,
+    /// Fill enclosed holes of at most `hole_limit_blocks` blocks and mark them solid.
+    pub fill_holes: bool,
+    /// Largest hole (in blocks) that `fill_holes` fills. 0 means the default (64).
+    pub hole_limit_blocks: usize,
 }
 
 impl RemeshOptions {
     pub fn with_res(res: f32) -> Self {
         Self {
             res: Some(res),
-            voxel_size_mm: None,
-            smooth: 0,
+            ..Self::default()
+        }
+    }
+
+    /// Effective hole limit in blocks.
+    pub fn hole_limit(&self) -> usize {
+        if self.hole_limit_blocks == 0 {
+            DEFAULT_HOLE_LIMIT_BLOCKS
+        } else {
+            self.hole_limit_blocks
         }
     }
 
@@ -135,18 +166,39 @@ impl RemeshOptions {
     }
 }
 
+/// Level-stack operation recorded in history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LevelAction {
+    Subdivide,
+    DeleteHigher,
+}
+
 #[derive(Clone)]
 enum Entry {
+    /// One stroke on `level`. `higher_before` holds the before-state of higher-level blocks
+    /// changed by propagation of the low-frequency delta.
     Blocks {
         label: String,
+        level: usize,
         before: BlockSnapshot,
         dabs: Vec<Dab>,
+        higher_before: Vec<(usize, BlockSnapshot)>,
     },
-    Volume {
+    /// Remesh of `level`; `before_levels` holds `levels[level..]` before the remesh (higher
+    /// levels are removed by a remesh).
+    Remesh {
         label: String,
-        before: Arc<Volume>,
-        new_res: f32,
-        smooth: u32,
+        level: usize,
+        before_levels: Vec<Volume>,
+        opts: RemeshOptions,
+    },
+    /// Stack change: subdivide or delete higher levels. `before_levels` holds the whole stack.
+    Levels {
+        label: String,
+        before_levels: Vec<Volume>,
+        before_active: usize,
+        action: LevelAction,
+        memory: usize,
     },
 }
 
@@ -154,18 +206,75 @@ impl Entry {
     fn label(&self) -> &str {
         match self {
             Entry::Blocks { label, .. } => label,
-            Entry::Volume { label, .. } => label,
+            Entry::Remesh { label, .. } => label,
+            Entry::Levels { label, .. } => label,
         }
     }
 
     fn memory_bytes(&self) -> usize {
         match self {
-            Entry::Blocks { before, dabs, .. } => {
-                before.memory_bytes() + dabs.len() * std::mem::size_of::<Dab>()
+            Entry::Blocks {
+                before,
+                dabs,
+                higher_before,
+                ..
+            } => {
+                before.memory_bytes()
+                    + dabs.len() * std::mem::size_of::<Dab>()
+                    + higher_before
+                        .iter()
+                        .map(|(_, s)| s.memory_bytes())
+                        .sum::<usize>()
             }
-            Entry::Volume { before, .. } => before.stats().memory_bytes,
+            Entry::Remesh {
+                level,
+                before_levels,
+                ..
+            } => before_levels
+                .iter()
+                .skip(*level)
+                .map(|v| v.stats().memory_bytes)
+                .sum(),
+            Entry::Levels { memory, .. } => *memory,
         }
     }
+}
+
+/// Maximum number of multires levels (base plus 5 subdivisions).
+pub const MAX_LEVELS: usize = 6;
+/// Highest resolution a multires level may reach, in voxels per world unit.
+pub const MAX_LEVEL_RES: f32 = 8192.0;
+
+/// Summary of one multires level.
+#[derive(Clone, Debug, Serialize)]
+pub struct LevelInfo {
+    pub level: usize,
+    pub res: f32,
+    pub voxel_size_mm: f32,
+    pub active_blocks: usize,
+    pub solid_blocks: usize,
+    pub memory_bytes: usize,
+    pub active: bool,
+}
+
+/// Summary of the multires level stack.
+#[derive(Clone, Debug, Serialize)]
+pub struct LevelsInfo {
+    pub active_level: usize,
+    pub count: usize,
+    pub max_levels: usize,
+    pub levels: Vec<LevelInfo>,
+}
+
+/// Result of a subdivide operation.
+#[derive(Clone, Debug, Serialize)]
+pub struct SubdivideStats {
+    pub from_level: usize,
+    pub new_level: usize,
+    pub from_res: f32,
+    pub new_res: f32,
+    pub active_blocks: usize,
+    pub memory_bytes: usize,
 }
 
 /// Maximum number of history entries kept.
@@ -182,6 +291,7 @@ pub const MIN_HISTORY_BUDGET_BYTES: usize = 64 * 1024;
 /// points.
 pub struct StrokeSession {
     label: String,
+    level: usize,
     params: BrushParams,
     base: Volume,
     dabs: Vec<Dab>,
@@ -211,8 +321,12 @@ impl StrokeSession {
 #[derive(Clone)]
 pub struct SculptDoc {
     pub name: String,
+    /// Always equals `levels[active_level]`; kept as a direct field for existing callers.
     pub volume: Volume,
     pub symmetry_x: bool,
+    /// Multires stack: `levels[0]` is the base field, each next level doubles the resolution.
+    levels: Vec<Volume>,
+    active_level: usize,
     undo_stack: Vec<Entry>,
     redo_stack: Vec<Entry>,
     total_steps: u64,
@@ -223,13 +337,170 @@ impl SculptDoc {
     pub fn new(name: impl Into<String>, volume: Volume) -> Self {
         Self {
             name: name.into(),
-            volume,
+            volume: volume.clone(),
             symmetry_x: false,
+            levels: vec![volume],
+            active_level: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             total_steps: 0,
             history_budget: HISTORY_BUDGET_BYTES,
         }
+    }
+
+    /// Build a document from a saved level stack (used by the file reader).
+    pub fn from_levels(
+        name: impl Into<String>,
+        levels: Vec<Volume>,
+        active_level: usize,
+    ) -> Result<Self, String> {
+        if levels.is_empty() {
+            return Err("document has no levels".to_owned());
+        }
+        let active_level = active_level.min(levels.len() - 1);
+        let volume = levels[active_level].clone();
+        Ok(Self {
+            name: name.into(),
+            volume,
+            symmetry_x: false,
+            levels,
+            active_level,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            total_steps: 0,
+            history_budget: HISTORY_BUDGET_BYTES,
+        })
+    }
+
+    /// Number of multires levels.
+    pub fn level_count(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Index of the active multires level (0 = base).
+    pub fn active_level(&self) -> usize {
+        self.active_level
+    }
+
+    /// The multires level stack, base level first.
+    pub fn levels(&self) -> &[Volume] {
+        &self.levels
+    }
+
+    /// Resolution of each multires level, in voxels per world unit.
+    pub fn level_resolutions(&self) -> Vec<f32> {
+        self.levels.iter().map(|v| v.res).collect()
+    }
+
+    /// Summary of the level stack.
+    pub fn levels_info(&self) -> LevelsInfo {
+        let levels = self
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let st = v.stats();
+                LevelInfo {
+                    level: i,
+                    res: v.res,
+                    voxel_size_mm: voxel_mm_for_res(v.res),
+                    active_blocks: st.active_blocks,
+                    solid_blocks: st.solid_blocks,
+                    memory_bytes: st.memory_bytes,
+                    active: i == self.active_level,
+                }
+            })
+            .collect();
+        LevelsInfo {
+            active_level: self.active_level,
+            count: self.levels.len(),
+            max_levels: MAX_LEVELS,
+            levels,
+        }
+    }
+
+    /// Switch the active level. Not undoable. Returns the new level summary.
+    pub fn set_level(&mut self, level: usize) -> Result<LevelsInfo, String> {
+        if level >= self.levels.len() {
+            return Err(format!(
+                "level {level} does not exist (levels 0..{})",
+                self.levels.len() - 1
+            ));
+        }
+        self.active_level = level;
+        self.volume = self.levels[level].clone();
+        Ok(self.levels_info())
+    }
+
+    /// Add a new highest level by resampling the current top level at twice its resolution.
+    /// The new level becomes active. Undoable.
+    pub fn subdivide(&mut self) -> Result<SubdivideStats, String> {
+        let top = self.levels.last().expect("at least one level");
+        if self.levels.len() >= MAX_LEVELS {
+            return Err(format!(
+                "cannot subdivide: already at the maximum of {MAX_LEVELS} levels"
+            ));
+        }
+        let new_res = top.res * 2.0;
+        if new_res > MAX_LEVEL_RES {
+            return Err(format!(
+                "cannot subdivide: next resolution {new_res} exceeds the {MAX_LEVEL_RES} voxels/unit limit"
+            ));
+        }
+        let from_level = self.levels.len() - 1;
+        let from_res = top.res;
+        let before_levels = self.levels.clone();
+        let before_active = self.active_level;
+        let new_vol = resample_volume(top, new_res);
+        let memory = new_vol.stats().memory_bytes;
+        let active_blocks = new_vol.block_count();
+        self.levels.push(new_vol);
+        let new_level = self.levels.len() - 1;
+        self.active_level = new_level;
+        self.volume = self.levels[new_level].clone();
+        self.push_entry(Entry::Levels {
+            label: format!("subdivide -> level {new_level}"),
+            before_levels,
+            before_active,
+            action: LevelAction::Subdivide,
+            memory,
+        });
+        self.total_steps += 1;
+        Ok(SubdivideStats {
+            from_level,
+            new_level,
+            from_res,
+            new_res,
+            active_blocks,
+            memory_bytes: memory,
+        })
+    }
+
+    /// Delete every level above the active one. The active level stays active. Undoable.
+    pub fn delete_higher_levels(&mut self) -> Result<LevelsInfo, String> {
+        if self.active_level + 1 >= self.levels.len() {
+            return Err("no higher levels to delete".to_owned());
+        }
+        let label = format!(
+            "delete {} higher level(s)",
+            self.levels.len() - 1 - self.active_level
+        );
+        let before_levels = self.levels.clone();
+        let memory: usize = self.levels[self.active_level + 1..]
+            .iter()
+            .map(|v| v.stats().memory_bytes)
+            .sum();
+        self.levels.truncate(self.active_level + 1);
+        self.volume = self.levels[self.active_level].clone();
+        self.push_entry(Entry::Levels {
+            label,
+            before_levels,
+            before_active: self.active_level,
+            action: LevelAction::DeleteHigher,
+            memory,
+        });
+        self.total_steps += 1;
+        Ok(self.levels_info())
     }
 
     pub fn can_undo(&self) -> bool {
@@ -313,13 +584,49 @@ impl SculptDoc {
         }
     }
 
-    /// Undo the last edit. Returns the label of the undone step.
+    fn sync_active(&mut self) {
+        self.volume = self.levels[self.active_level].clone();
+    }
+
+    /// Undo the last edit. Returns the label of the undone step. The active level switches to
+    /// the level the undone step belongs to.
     pub fn undo(&mut self) -> Option<String> {
         let entry = self.undo_stack.pop()?;
         let label = entry.label().to_owned();
         match &entry {
-            Entry::Blocks { before, .. } => self.volume.restore(before),
-            Entry::Volume { before, .. } => self.volume = (**before).clone(),
+            Entry::Blocks {
+                before,
+                level,
+                higher_before,
+                ..
+            } => {
+                self.levels[*level].restore(before);
+                for (j, snap) in higher_before {
+                    self.levels[*j].restore(snap);
+                }
+                self.active_level = *level;
+                self.sync_active();
+            }
+            Entry::Remesh {
+                level,
+                before_levels,
+                ..
+            } => {
+                let mut restored: Vec<Volume> = self.levels[..*level].to_vec();
+                restored.extend(before_levels.iter().cloned());
+                self.levels = restored;
+                self.active_level = *level;
+                self.sync_active();
+            }
+            Entry::Levels {
+                before_levels,
+                before_active,
+                ..
+            } => {
+                self.levels = before_levels.clone();
+                self.active_level = *before_active;
+                self.sync_active();
+            }
         }
         self.redo_stack.push(entry);
         Some(label)
@@ -330,26 +637,59 @@ impl SculptDoc {
         let entry = self.redo_stack.pop()?;
         let label = entry.label().to_owned();
         match &entry {
-            Entry::Blocks { before, dabs, .. } => {
-                self.volume.restore(before);
-                let mut ctx = EditCtx::new(&mut self.volume);
-                for dab in dabs {
-                    apply_dab(&mut ctx, dab);
-                }
-                let _ = ctx.finish_before();
-            }
-            Entry::Volume {
+            Entry::Blocks {
                 before,
-                new_res,
-                smooth,
+                dabs,
+                level,
+                higher_before,
                 ..
             } => {
-                let mut vol = resample_volume(before, *new_res);
-                for _ in 0..*smooth {
-                    vol = smooth_volume(&vol);
+                self.levels[*level].restore(before);
+                for (j, snap) in higher_before {
+                    self.levels[*j].restore(snap);
                 }
-                self.volume = vol;
+                {
+                    let mut ctx = EditCtx::new(&mut self.levels[*level]);
+                    for dab in dabs {
+                        apply_dab(&mut ctx, dab);
+                    }
+                    let _ = ctx.finish_before();
+                }
+                let mut low_before = self.levels[*level].clone();
+                low_before.restore(before);
+                let low = self.levels[*level].clone();
+                for j in (*level + 1)..self.levels.len() {
+                    let _ = propagate_delta(&low_before, &low, &mut self.levels[j]);
+                }
+                self.active_level = *level;
+                self.sync_active();
             }
+            Entry::Remesh {
+                level,
+                before_levels,
+                opts,
+                ..
+            } => {
+                let vol = remesh_volume(&before_levels[0], opts)
+                    .expect("recorded remesh options are valid");
+                self.levels.truncate(*level + 1);
+                self.levels[*level] = vol;
+                self.active_level = *level;
+                self.sync_active();
+            }
+            Entry::Levels { action, .. } => match action {
+                LevelAction::Subdivide => {
+                    let top = self.levels.last().expect("at least one level");
+                    let new_vol = resample_volume(top, top.res * 2.0);
+                    self.levels.push(new_vol);
+                    self.active_level = self.levels.len() - 1;
+                    self.sync_active();
+                }
+                LevelAction::DeleteHigher => {
+                    self.levels.truncate(self.active_level + 1);
+                    self.sync_active();
+                }
+            },
         }
         self.undo_stack.push(entry);
         Some(label)
@@ -380,6 +720,7 @@ impl SculptDoc {
         let dabs = stroke_preview_dabs(&self.volume, params, points)?;
         Ok(StrokeSession {
             label: params.kind.name().to_owned(),
+            level: self.active_level,
             params: params.clone(),
             base: self.volume.clone(),
             dabs,
@@ -431,6 +772,9 @@ impl SculptDoc {
                 }
             }
             session.applied = dabs.len();
+            if session.level == self.active_level {
+                self.levels[self.active_level] = self.volume.clone();
+            }
         }
         session.dabs = dabs;
         Ok(changed)
@@ -466,10 +810,17 @@ impl SculptDoc {
         let changed = before.blocks.len().max(before.masks.len());
         let dab_count = session.dabs.len();
         if !before.is_empty() {
+            let level = session.level;
+            if level == self.active_level {
+                self.levels[level] = self.volume.clone();
+            }
+            let higher_before = self.propagate_after_edit(level, &session.base);
             self.push_entry(Entry::Blocks {
                 label: session.label.clone(),
+                level,
                 before,
                 dabs: session.dabs,
+                higher_before,
             });
             self.total_steps += 1;
         }
@@ -523,18 +874,45 @@ impl SculptDoc {
         self.remesh_with(&RemeshOptions::with_res(new_res))
     }
 
-    /// Remesh with explicit options: target resolution or voxel size in mm, plus optional
-    /// smoothing passes applied to the resampled field.
+    /// Add the low-frequency delta of an edit on `level` to every higher level, so that the
+    /// detail stored on higher levels is kept. Returns the before-state of the higher-level
+    /// blocks that changed.
+    fn propagate_after_edit(
+        &mut self,
+        level: usize,
+        low_before: &Volume,
+    ) -> Vec<(usize, BlockSnapshot)> {
+        let mut out = Vec::new();
+        if level + 1 >= self.levels.len() {
+            return out;
+        }
+        let low = self.levels[level].clone();
+        for j in (level + 1)..self.levels.len() {
+            let snap = propagate_delta(low_before, &low, &mut self.levels[j]);
+            if !snap.is_empty() {
+                out.push((j, snap));
+            }
+        }
+        if self.active_level > level {
+            self.sync_active();
+        }
+        out
+    }
+
+    /// Remesh the active level with explicit options: target resolution or voxel size in mm,
+    /// optional smoothing passes, grid snap, detail projection and hole filling. Higher
+    /// multires levels are removed because their grids no longer match the new active level.
+    /// Undoable.
     pub fn remesh_with(&mut self, opts: &RemeshOptions) -> Result<RemeshStats, String> {
+        let level = self.active_level;
         let target = opts.target_res()?.clamp(8.0, 8192.0);
         let smooth = opts.smooth.min(4);
-        let old_res = self.volume.res;
-        let old_active = self.volume.block_count();
-        let old = Arc::new(self.volume.clone());
-        let mut new_volume = resample_volume(&old, target);
-        for _ in 0..smooth {
-            new_volume = smooth_volume(&new_volume);
-        }
+        let old = self.levels[level].clone();
+        let old_res = old.res;
+        let old_active = old.block_count();
+        let (new_volume, holes, hole_blocks) = remesh_volume_detail(&old, opts)?;
+        let before_levels: Vec<Volume> = self.levels[level..].to_vec();
+        let removed_higher_levels = before_levels.len() - 1;
         let stats = RemeshStats {
             old_res,
             new_res: new_volume.res,
@@ -543,17 +921,53 @@ impl SculptDoc {
             memory_bytes: new_volume.stats().memory_bytes,
             voxel_size_mm: voxel_mm_for_res(new_volume.res),
             smooth_passes: smooth,
+            snapped_grid: opts.snap_grid,
+            projected: opts.project,
+            holes_filled: holes,
+            hole_blocks_filled: hole_blocks,
+            removed_higher_levels,
         };
-        self.volume = new_volume;
-        self.push_entry(Entry::Volume {
+        self.levels.truncate(level + 1);
+        self.levels[level] = new_volume;
+        self.active_level = level;
+        self.sync_active();
+        self.push_entry(Entry::Remesh {
             label: format!("remesh {} -> {}", old_res.round(), target.round()),
-            before: old,
-            new_res: target,
-            smooth,
+            level,
+            before_levels,
+            opts: opts.clone(),
         });
         self.total_steps += 1;
         Ok(stats)
     }
+}
+
+/// Build the remeshed volume for `old` with the given options. Pure and deterministic.
+fn remesh_volume_detail(
+    old: &Volume,
+    opts: &RemeshOptions,
+) -> Result<(Volume, usize, usize), String> {
+    let target = opts.target_res()?.clamp(8.0, 8192.0);
+    let smooth = opts.smooth.min(4);
+    let mut origin = old.origin;
+    if opts.snap_grid {
+        let snap = |v: f32| (v * target).round() / target;
+        origin = Vec3::new(snap(old.origin.x), snap(old.origin.y), snap(old.origin.z));
+    }
+    let mut new_volume = resample_volume_opts(old, target, origin, opts.project);
+    for _ in 0..smooth {
+        new_volume = smooth_volume(&new_volume);
+    }
+    let (holes, blocks) = if opts.fill_holes {
+        fill_small_holes(&mut new_volume, opts.hole_limit())
+    } else {
+        (0, 0)
+    };
+    Ok((new_volume, holes, blocks))
+}
+
+fn remesh_volume(old: &Volume, opts: &RemeshOptions) -> Result<Volume, String> {
+    remesh_volume_detail(old, opts).map(|(v, _, _)| v)
 }
 
 /// Build the dab list for one stroke (already mirrored for X symmetry).
@@ -668,128 +1082,11 @@ fn stroke_dabs_impl(
     Ok(dabs)
 }
 
-/// Resample one block of the new grid from the old volume. Pure function of `old`.
-fn resample_block(old: &Volume, b: BCoord, scale: f32) -> [f32; BLOCK_POINTS] {
-    // Old grid patch needed for trilinear samples of all 9^3 new points.
-    let mut lo = [0i32; 3];
-    let mut hi = [0i32; 3];
-    for a in 0..3 {
-        let first = (b[a] * 8) as f64 * scale as f64;
-        let last = ((b[a] + 1) * 8) as f64 * scale as f64;
-        lo[a] = first.floor() as i32 - 1;
-        hi[a] = last.ceil() as i32 + 1;
-    }
-    let dims = [
-        (hi[0] - lo[0] + 1) as usize,
-        (hi[1] - lo[1] + 1) as usize,
-        (hi[2] - lo[2] + 1) as usize,
-    ];
-    let patch_volume = dims[0] * dims[1] * dims[2];
-    let mut arr = [0.0f32; BLOCK_POINTS];
-    if patch_volume <= 4_000_000 {
-        let mut patch = vec![0.0f32; patch_volume];
-        for px in 0..dims[0] {
-            for py in 0..dims[1] {
-                for pz in 0..dims[2] {
-                    patch[(px * dims[1] + py) * dims[2] + pz] = old.sample_grid_f([
-                        lo[0] + px as i32,
-                        lo[1] + py as i32,
-                        lo[2] + pz as i32,
-                    ]);
-                }
-            }
-        }
-        let at = |px: usize, py: usize, pz: usize| patch[(px * dims[1] + py) * dims[2] + pz];
-        for lx in 0..9 {
-            for ly in 0..9 {
-                for lz in 0..9 {
-                    let gx = (b[0] * 8 + lx) as f32 * scale - lo[0] as f32;
-                    let gy = (b[1] * 8 + ly) as f32 * scale - lo[1] as f32;
-                    let gz = (b[2] * 8 + lz) as f32 * scale - lo[2] as f32;
-                    let x0 = (gx.floor() as usize).min(dims[0] - 2);
-                    let y0 = (gy.floor() as usize).min(dims[1] - 2);
-                    let z0 = (gz.floor() as usize).min(dims[2] - 2);
-                    let fx = (gx - x0 as f32).clamp(0.0, 1.0);
-                    let fy = (gy - y0 as f32).clamp(0.0, 1.0);
-                    let fz = (gz - z0 as f32).clamp(0.0, 1.0);
-                    let c00 = at(x0, y0, z0) + (at(x0 + 1, y0, z0) - at(x0, y0, z0)) * fx;
-                    let c10 =
-                        at(x0, y0 + 1, z0) + (at(x0 + 1, y0 + 1, z0) - at(x0, y0 + 1, z0)) * fx;
-                    let c01 =
-                        at(x0, y0, z0 + 1) + (at(x0 + 1, y0, z0 + 1) - at(x0, y0, z0 + 1)) * fx;
-                    let c11 = at(x0, y0 + 1, z0 + 1)
-                        + (at(x0 + 1, y0 + 1, z0 + 1) - at(x0, y0 + 1, z0 + 1)) * fx;
-                    let c0 = c00 + (c10 - c00) * fy;
-                    let c1 = c01 + (c11 - c01) * fy;
-                    let v = c0 + (c1 - c0) * fz;
-                    arr[li(lx, ly, lz)] = (v / scale).clamp(-BAND, BAND);
-                }
-            }
-        }
-    } else {
-        for lx in 0..9 {
-            for ly in 0..9 {
-                for lz in 0..9 {
-                    let g = Vec3::new(
-                        (b[0] * 8 + lx) as f32 * scale,
-                        (b[1] * 8 + ly) as f32 * scale,
-                        (b[2] * 8 + lz) as f32 * scale,
-                    );
-                    arr[li(lx, ly, lz)] = (old.sample_trilinear(g) / scale).clamp(-BAND, BAND);
-                }
-            }
-        }
-    }
-    arr
-}
-
 /// Resample a volume onto a new voxel resolution by trilinear sampling of the old field.
 /// Blocks are independent, so the work is split across threads; output is identical for any
 /// thread count and identical to the v0.1.0 serial implementation.
 pub fn resample_volume(old: &Volume, new_res: f32) -> Volume {
-    let new_res = new_res.clamp(8.0, 8192.0);
-    let mut out = Volume::new(new_res, old.origin);
-    let scale = old.res / new_res; // old voxels per new voxel
-    let mut candidates: HashSet<[i32; 3]> = HashSet::new();
-    for b in old.active_coords() {
-        let mut lo = [0.0f32; 3];
-        let mut hi = [0.0f32; 3];
-        for a in 0..3 {
-            // Old band hull in new grid coordinates.
-            lo[a] = (b[a] as f32 * 8.0 - 1.0) / scale;
-            hi[a] = ((b[a] + 1) as f32 * 8.0 + 1.0) / scale;
-        }
-        let b0 = [
-            (lo[0] / 8.0).floor() as i32 - 1,
-            (lo[1] / 8.0).floor() as i32 - 1,
-            (lo[2] / 8.0).floor() as i32 - 1,
-        ];
-        let b1 = [
-            (hi[0] / 8.0).floor() as i32 + 1,
-            (hi[1] / 8.0).floor() as i32 + 1,
-            (hi[2] / 8.0).floor() as i32 + 1,
-        ];
-        for bx in b0[0]..=b1[0] {
-            for by in b0[1]..=b1[1] {
-                for bz in b0[2]..=b1[2] {
-                    candidates.insert([bx, by, bz]);
-                }
-            }
-        }
-    }
-    let mut cand: Vec<[i32; 3]> = candidates.into_iter().collect();
-    cand.sort_unstable();
-
-    let results: Vec<(BCoord, [f32; BLOCK_POINTS])> = threads::map_chunks(&cand, |chunk| {
-        chunk
-            .iter()
-            .map(|&b| (b, resample_block(old, b, scale)))
-            .collect()
-    });
-    for (b, arr) in results {
-        out.put_block(b, arr);
-    }
-    out
+    resample_volume_opts(old, new_res, old.origin, false)
 }
 
 /// One light Laplacian smoothing pass over the active band of a volume. Every sample moves

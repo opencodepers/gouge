@@ -7,6 +7,7 @@
 pub mod brush;
 pub mod doc;
 pub mod fileio;
+pub mod remesh;
 pub mod shapes;
 pub mod threads;
 pub mod volume;
@@ -14,8 +15,8 @@ pub mod voxelize;
 
 pub use brush::{BrushKind, BrushParams, Falloff};
 pub use doc::{
-    RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession, StrokeSpec, StrokeStats,
-    MM_PER_UNIT,
+    LevelInfo, LevelsInfo, RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession,
+    StrokeSpec, StrokeStats, SubdivideStats, MM_PER_UNIT,
 };
 pub use fileio::{load_doc, save_doc};
 pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};

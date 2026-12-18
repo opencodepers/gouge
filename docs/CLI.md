@@ -10,7 +10,11 @@ Commands:
   open    Open a document and print its summary
   info    Report polygon count, bounds, resolution and memory use
   brush   Apply sculpt brush strokes from a JSON spec or inline points
-  remesh  Resample the volume to a new resolution
+  remesh  Resample the active level to a new resolution
+  subdivide  Add a higher multires level at twice the top level resolution
+  levels  Show the multires level stack and the active level
+  set-level  Switch the active multires level (0 = base)
+  delete-higher  Delete every multires level above the active one
   import  Voxelize an OBJ mesh into a new .gouge document
   export  Export the extracted mesh as OBJ, PLY or STL
   render  Render the sculpt to a PNG with the wgpu viewport renderer
@@ -25,7 +29,7 @@ Global options:
 
 Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. Errors go to stderr as `error: <message>`.
 
-`gouge --version` prints `gouge 0.2.0`.
+`gouge --version` prints `gouge 0.3.0`.
 
 ## World space and the `.gouge` format
 
@@ -34,7 +38,7 @@ Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. E
 - One world unit is 100 mm (`mm_per_unit: 100`). A voxel at resolution 224 is 100 / 224 = 0.446 mm; a 2 mm voxel target equals 50 voxels per unit.
 - Field edits, remesh resampling and mesh extraction run on several threads (`--threads N` or `GOUGE_THREADS=N`). The result never depends on the thread count: the same input gives byte-identical output with 1 or 8 threads.
 - Brush radius is in world units. Points passed to a stroke snap onto the nearest surface; points further than the active band from the surface are ignored.
-- A `.gouge` file stores the volume only: active blocks (9 x 9 x 9 `f32` samples each), sparse mask blocks (`u8`), solid z-ranges per block column, the resolution, the symmetry flag and the document name. Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed plus its dab list; one remesh stores only the volume before the remesh.
+- A `.gouge` file (format version 2) stores the multires level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask blocks (`u8`), solid z-ranges per block column, resolution and origin, plus the document name, symmetry flag and active level. Version 1 files (v0.1.0 and v0.2.0) still open and become one-level documents. Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh.
 - Files are deterministic: the same shape and resolution produce byte-identical files.
 
 ## `gouge new`
@@ -82,6 +86,7 @@ triangles: 579740
 vertices: 289901
 bounds: [-0.5000, -1.0000, -0.5000] .. [0.5000, 0.5000, 0.5000]
 symmetry_x: false
+levels: 1 (active 0)
 blocks: 7250 active, 123456 solid, 0 mask
 volume_memory_bytes: 21234567 (20.3 MiB)
 history: 0 undo, 0 redo, 0 bytes (budget 1073741824 bytes)
@@ -101,6 +106,7 @@ JSON keys:
 | `triangles`, `vertices` | Counts from the extracted mesh |
 | `bounds` | `{"min": [x, y, z], "max": [x, y, z]}` of the mesh, or `null` for an empty surface |
 | `symmetry_x`, `undo_depth`, `redo_depth` | Document state. Undo depth is 0 after loading a file because history is in memory only |
+| `active_level`, `level_count` | Active multires level and number of levels |
 | `volume.active_blocks`, `volume.solid_blocks`, `volume.mask_blocks`, `volume.memory_bytes` | Sparse volume statistics |
 | `history_bytes`, `history_budget_bytes` | Bytes held by undo and redo entries, and the memory budget (1 GiB default) |
 | `extraction_ms`, `load_ms` | Timings in milliseconds |
@@ -179,6 +185,24 @@ JSON output (`--json`):
 
 `history_bytes` is the undo memory for this process only; it is not saved in the file.
 
+## `gouge subdivide`, `levels`, `set-level`, `delete-higher`
+
+```
+gouge subdivide [--json] <PATH>
+gouge levels [--json] <PATH>
+gouge set-level [--json] --level <N> <PATH>
+gouge delete-higher [--json] <PATH>
+```
+
+Multires levels hold the same sculpt at 1x, 2x, 4x ... the base resolution (at most 6 levels and 8192 voxels per unit).
+
+- `subdivide` resamples the current top level at twice its resolution, makes the new level active and saves the file. Undoable in-process (batch, MCP).
+- `levels` prints the stack: `levels: 3 (active level 2 of 2, max 6)` and one line per level with resolution, voxel size in mm, active blocks, memory and a `<- active` marker. `--json` gives `{active_level, count, max_levels, levels: [{level, res, voxel_size_mm, active_blocks, solid_blocks, memory_bytes, active}]}`.
+- `set-level --level N` makes level `N` active and saves. Not an undo step. An out-of-range level is an error.
+- `delete-higher` removes every level above the active one and saves. With no higher level it fails with `no higher levels to delete`. Undoable in-process.
+
+Strokes and remesh act on the active level. A stroke on a lower level adds its low-frequency change to every higher level, so detail sculpted higher up survives; stepping down shows the coarser level without that detail, stepping back up shows it again. `subdivide --json` returns `{from_level, new_level, from_res, new_res, active_blocks, memory_bytes, ms, saved_bytes, levels}`.
+
 ## `gouge remesh`
 
 ```
@@ -186,21 +210,34 @@ gouge remesh [OPTIONS] <PATH>
   --res <RES>               New resolution in voxels per world unit (8 to 8192)
   --voxel-size-mm <MM>      Target voxel size in millimetres instead of --res (1 unit = 100 mm)
   --smooth <PASSES>         Light Laplacian smoothing passes after resampling, 0 to 4 [default: 0]
+  --snap-grid               Snap the new grid origin to a whole new voxel
+  --project                 Project new samples onto the old surface with up to 4 Newton steps
+  --fill-holes              Fill small enclosed holes (mark them solid)
+  --hole-limit <BLOCKS>     Largest hole in blocks that --fill-holes fills [default: 64]
   --json                    Print JSON instead of text
 ```
 
-Pass `--res` or `--voxel-size-mm`; they are mutually exclusive on the command line and must agree if both are sent through a batch script or MCP. Resamples the field to the new grid by trilinear interpolation and saves the document. The shape is kept. Detail finer than the new voxel size is lost when you lower the resolution; raising it increases the triangle count. `--smooth` softens voxel stairs and seams at the cost of the finest detail; on large volumes the resample and the smoothing run in parallel on the block grid.
+Pass `--res` or `--voxel-size-mm`; they are mutually exclusive on the command line and must agree if both are sent through a batch script or MCP. Resamples the active level to the new grid by trilinear interpolation and saves the document. Higher multires levels are removed by a remesh (the undo entry keeps them). The shape is kept. Detail finer than the new voxel size is lost when you lower the resolution; raising it increases the triangle count.
+
+What the polish options do and cost:
+
+- `--smooth` softens voxel stairs and seams at the cost of the finest detail. Each pass walks every active block with its 6 neighbours; it is the expensive option.
+- `--snap-grid` moves the new grid origin to `(origin * res).round() / res`, so grid points fall on whole voxel positions. The shape moves by at most half a new voxel per axis. Cost: none.
+- `--project` replaces each in-band new sample with the signed distance to the old zero level set found by up to 4 Newton steps along the old gradient (falling back to the trilinear value when a step leaves the band). Cost: up to 4 gradient evaluations per new grid point in the band (several times slower than a plain remesh). Measured accuracy gain is small (see [PERFORMANCE.md](PERFORMANCE.md)); it makes the resampled field a distance field again near the surface.
+- `--fill-holes` flood-fills Empty blocks from the border of the block bounding box; Active and Solid blocks are walls. Enclosed Empty components of at most `--hole-limit` blocks (default 64) become solid. Holes smaller than one block (8 voxels) are not detected; larger cavities stay open. Cost: one pass over the bounding box (no cost when blocks are dense).
+- Adaptive density (finer voxels where strokes happened) is not implemented.
 
 Text output:
 
 ```
 remeshed 224 -> 256 voxels/unit (voxel size 0.391 mm, 1 smoothing passes) in 501.2 ms
+options: snap_grid=false project=false fill_holes=false (holes filled 0, blocks 0), higher levels removed 0
 blocks: 6988 -> 9256 active, memory 19.4 MiB, undo memory 20316672 bytes
 triangles: 757472 (vertices 378738)
 extraction_ms: 180.4
 ```
 
-JSON output: `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes"}, "ms", "threads", "history_bytes", "triangles", "vertices", "extraction_ms", "saved_bytes"}`.
+JSON output: `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes", "snapped_grid", "projected", "holes_filled", "hole_blocks_filled", "removed_higher_levels"}, "ms", "threads", "history_bytes", "triangles", "vertices", "extraction_ms", "saved_bytes"}`.
 
 ## `gouge import`
 
@@ -221,16 +258,22 @@ JSON output: `{"input", "output", "input_triangles", "resolution", "active_block
 gouge export [OPTIONS] <PATH> <OUTPUT>
   --format <FORMAT>  Force a format instead of using the output extension (obj, ply, stl)
   --no-normals       Omit vertex normals from OBJ output
+  --decimate <R>     QEM decimation target triangle ratio, 0.01 to 1 (0.5 halves the triangles)
+  --quads            Write quad-dominant faces (OBJ and PLY only)
   --json             Print JSON instead of text
 ```
 
 Extracts the mesh and writes it:
 
-- **OBJ**: `v`, `vn`, and `f` lines with `v//vn` indices, one triangle per face. With `--no-normals`, faces are `f v v v`.
-- **PLY**: binary little-endian with `x y z` and `nx ny nz` vertex properties and `vertex_indices` faces.
-- **STL**: binary, 84-byte header plus 50 bytes per triangle.
+- **OBJ**: `v`, `vn`, and `f` lines with `v//vn` indices, one triangle per face. With `--no-normals`, faces are `f v v v`. With `--quads` paired triangles are written as 4-index faces.
+- **PLY**: binary little-endian with `x y z` and `nx ny nz` vertex properties and `vertex_indices` faces (3 or 4 indices with `--quads`).
+- **STL**: binary, 84-byte header plus 50 bytes per triangle. `--quads` is rejected for STL with an error; `--decimate` works.
 
-JSON output: `{"output", "format", "triangles", "vertices", "bytes", "extraction_ms", "ms"}`.
+`--decimate` runs a deterministic quadric error metric (QEM) edge collapse before writing. Boundary and seam vertices are constrained with perpendicular planes of weight 100, interior edges touching a boundary are never collapsed, and boundary edges collapse only along themselves. The target is a triangle ratio: 0.5 aims for half the triangles; the ratio is clamped to 0.01..=1 and 1 means no decimation. Volume and shape drift stay small (measured in [PERFORMANCE.md](PERFORMANCE.md)).
+
+`--quads` pairs two triangles that share an edge into a quad when the four corners form a convex, nearly planar quad (normals within 30 degrees, the shared edge is the shorter diagonal). This is partial quad output: measured on the stone head, 89% of faces became quads without decimation and 73% after `--decimate 0.25`; the remaining faces stay triangles. It is not an all-quad mesh and not a retopology tool.
+
+JSON output: `{"output", "format", "bytes", "triangles", "triangles_before", "vertices", "quads", "decimate", "extraction_ms", "write_ms"}`. `triangles` is the count written (after decimation), `triangles_before` the extracted count, and `quads` the number of 4-sided faces written (0 when `--quads` is off or the format is STL).
 
 ## `gouge render`
 
@@ -291,13 +334,17 @@ Runs steps in order inside one process, so undo history spans steps. Relative pa
 | `open` | `path` | Loads a document and makes it current |
 | `brush` | `points` (array of `[x,y,z]`), `brush`, `radius`, `strength`, `falloff`, `spacing`, `symmetry_x` | One stroke, one undo step |
 | `stroke` | `file` or `spec` | Applies a stroke spec. Each path is one undo step |
-| `remesh` | `res` or `voxel_size_mm`, `smooth` (default 0) | Resamples the volume. Undoable in-process (one entry stores the volume before the remesh) |
+| `remesh` | `res` or `voxel_size_mm`, `smooth` (default 0), `snap_grid`, `project`, `fill_holes`, `hole_limit_blocks` | Resamples the active level and removes higher levels. Undoable in-process (one entry stores the levels before the remesh) |
+| `subdivide` | none | Adds a higher level at twice the top resolution and makes it active. Undoable |
+| `set_level` | `level` (integer) | Makes that level active. Not an undo step |
+| `delete_higher` (alias `delete_higher_levels`) | none | Deletes every level above the active one. Undoable |
+| `levels` | none | Prints `levels count=N active=M resolutions=[...]` |
 | `history_budget` | `bytes` (integer, at least 65536) | Sets the undo/redo memory budget and trims old entries at once |
 | `symmetry` | `x` (boolean) | Sets the document X symmetry flag |
 | `undo`, `redo` | none | Steps the in-process history |
 | `save` | `path` (optional) | Saves to `path` or to the current path |
 | `import` | `path`, `res`, `out` (optional) | Voxelizes an OBJ into a new current document |
-| `export` | `out`, `format` (optional) | Extracts the mesh and writes OBJ, PLY or STL. The format follows the extension or `$format` |
+| `export` | `out`, `format` (optional), `decimate` (ratio), `quads` (boolean) | Extracts the mesh and writes OBJ, PLY or STL. The format follows the extension or `$format` |
 | `info` | `print` (default true) | Extracts the mesh and prints the summary line |
 | `render` | `out`, `width`, `height`, `supersample`, `material`, `yaw`, `pitch`, `distance`, `show_floor` | Renders a PNG |
 | `note`, `echo` | `text` | Prints the text |
@@ -324,4 +371,4 @@ gouge-editor --version
 - `--smoke-test` opens the windowed editor, keeps it open for 8 seconds and closes it. CI runs it under Xvfb (`windowed-smoke` job) and checks that the window was mapped.
 - Without `--screenshot`, the app opens a native window with the wgpu backend. Open, Save, Import and Export use the native file dialogs (`rfd`; on Linux through the XDG desktop portal). Drop a `.gouge` document or an `.obj` mesh onto the window to open it.
 - Mesh extraction runs on a worker thread while the viewport keeps drawing. A spinner chip in the viewport and "Extracting mesh" in the status bar show when it is busy. Left-drag strokes only compute the dabs that are new. Until the new mesh arrives you see the mesh from before the stroke.
-- The remesh panel takes voxels per unit or voxels in millimetres, 0 to 3 smoothing passes, and shows the stats of the last remesh. The document panel shows the voxel size in mm, undo memory and the last extraction time.
+- The inspector has a **Multires** section (active level readout `level / highest · v/unit`, Subdivide, Up, Down, Delete higher), a **Remesh** section (voxels per unit or millimetres, 0 to 3 smoothing passes, Snap to voxel grid, Project detail, Fill small holes, last-remesh summary) and an **Export** section (Decimate slider 5% to 100%, off at 100%, and a Quad-dominant toggle for OBJ and PLY). The PLY and Export buttons use these export settings. The document panel shows the level, voxel size in mm, undo memory and the last extraction time. Invalid level steps (Up at the top, Down at the base, Delete higher with no higher level) report in the status bar.

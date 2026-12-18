@@ -220,3 +220,117 @@ fn opening_a_document_and_waiting_for_mesh_keeps_ui_responsive_frames() {
     assert!(app.triangle_count() > 100);
     frame(&mut app, &ctx, vec![]);
 }
+
+#[test]
+fn multires_remesh_polish_and_export_controls_work_headlessly() {
+    let ctx = new_ctx();
+    let dir = tmp_dir("controls");
+    let mut app = EditorApp::new();
+    app.create_document("sphere", 24.0);
+    app.wait_for_mesh();
+    frame(&mut app, &ctx, vec![]);
+
+    // Multires: subdivide, step down/up, delete higher, with limits reported in the status.
+    assert_eq!(app.level_info(), Some((0, 1, 24.0)));
+    app.do_subdivide();
+    app.wait_for_mesh();
+    assert_eq!(app.level_info(), Some((1, 2, 48.0)));
+    assert!(
+        app.status_text().contains("level 1"),
+        "status: {}",
+        app.status_text()
+    );
+    app.step_level(1);
+    assert!(
+        app.status_text().contains("highest"),
+        "status: {}",
+        app.status_text()
+    );
+    app.step_level(-1);
+    app.wait_for_mesh();
+    assert_eq!(app.level_info(), Some((0, 2, 24.0)));
+    app.step_level(-1);
+    assert!(
+        app.status_text().contains("base"),
+        "status: {}",
+        app.status_text()
+    );
+    // Sculpt on the base level, step up: both levels stay, the high level follows.
+    app.apply_spec(
+        &serde_json::from_str(r#"{"brush":"inflate","radius":0.2,"strength":0.5,"strokes":[{"points":[[0.0,-0.3,0.4],[0.1,-0.3,0.39]]}]}"#).unwrap(),
+    )
+    .unwrap();
+    app.wait_for_mesh();
+    app.step_level(1);
+    app.wait_for_mesh();
+    assert_eq!(app.level_info(), Some((1, 2, 48.0)));
+    app.step_level(-1);
+    app.wait_for_mesh();
+    app.do_delete_higher();
+    app.wait_for_mesh();
+    assert_eq!(app.level_info(), Some((0, 1, 24.0)));
+    assert_eq!(
+        app.undo_depth(),
+        3,
+        "subdivide, stroke, delete higher; level switches are not undo steps"
+    );
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, true)], Modifiers::COMMAND);
+    frame(&mut app, &ctx, vec![key(Key::Z, false)]);
+    app.wait_for_mesh();
+    assert_eq!(
+        app.level_info(),
+        Some((0, 2, 24.0)),
+        "undo restores the deleted level"
+    );
+
+    // Remesh polish: snap grid, project detail, fill holes are passed to the remesh.
+    app.set_remesh_res(20.0);
+    app.set_remesh_polish(true, true, true);
+    app.do_remesh();
+    app.wait_for_mesh();
+    let status = app.status_text().to_owned();
+    assert!(
+        status.contains("snap grid") && status.contains("project") && status.contains("fill holes"),
+        "status: {status}"
+    );
+    assert!(
+        status.contains("removed 1 higher level"),
+        "status: {status}"
+    );
+    assert_eq!(app.level_info(), Some((0, 1, 20.0)));
+    frame(&mut app, &ctx, vec![]);
+
+    // Export decimation and quad-dominant output.
+    app.set_export_decimation(0.5, true);
+    let out = dir.join("decimated.obj");
+    app.export_mesh(out.to_str().unwrap(), "obj");
+    let status = app.status_text().to_owned();
+    assert!(
+        status.contains("decimated from") && status.contains("quads"),
+        "status: {status}"
+    );
+    let text = std::fs::read_to_string(&out).unwrap();
+    let quads = text
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 5)
+        .count();
+    let tris = text
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 4)
+        .count();
+    assert!(
+        quads > 0 && tris > 0,
+        "quad-dominant OBJ: {quads} quads, {tris} triangles"
+    );
+    let full = dir.join("full.obj");
+    app.set_export_decimation(1.0, false);
+    app.export_mesh(full.to_str().unwrap(), "obj");
+    let full_text = std::fs::read_to_string(&full).unwrap();
+    let full_tris = full_text.lines().filter(|l| l.starts_with("f ")).count();
+    assert!(
+        full_tris > quads + tris,
+        "decimation removed faces ({full_tris} vs {})",
+        quads + tris
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

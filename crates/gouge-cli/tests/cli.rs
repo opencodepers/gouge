@@ -47,7 +47,20 @@ fn version_and_help() {
     assert!(out.contains(env!("CARGO_PKG_VERSION")));
     let help = run_ok(&["--help"]);
     for cmd in [
-        "new", "open", "info", "brush", "remesh", "import", "export", "render", "batch", "mcp",
+        "new",
+        "open",
+        "info",
+        "brush",
+        "remesh",
+        "subdivide",
+        "levels",
+        "set-level",
+        "delete-higher",
+        "import",
+        "export",
+        "render",
+        "batch",
+        "mcp",
     ] {
         assert!(help.contains(cmd), "--help must list {cmd}");
     }
@@ -480,7 +493,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 20);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);
@@ -632,5 +645,184 @@ fn v02_threads_voxel_size_mm_and_history_options() {
     assert!(log.contains("voxel="), "{log}");
     let final_info = info(&out.join("final.gouge"));
     assert_eq!(final_info["resolution"], 25.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v03_multilevel_remesh_polish_and_export_options() {
+    let dir = tmp_dir("v03");
+    let doc = dir.join("multi.gouge");
+    let d = doc.to_str().unwrap();
+    run_ok(&["new", d, "--shape", "sphere", "--res", "16", "--force"]);
+
+    // Subdivide twice and list the levels.
+    let s1 = run_json(&["subdivide", d, "--json"]);
+    assert_eq!(s1["from_level"], 0);
+    assert_eq!(s1["new_level"], 1);
+    assert_eq!(s1["new_res"], 32.0);
+    let s2 = run_json(&["subdivide", d, "--json"]);
+    assert_eq!(s2["new_level"], 2);
+    assert_eq!(s2["new_res"], 64.0);
+    assert_eq!(s2["levels"]["count"], 3);
+    assert_eq!(s2["levels"]["active_level"], 2);
+    let lv = run_json(&["levels", d, "--json"]);
+    assert_eq!(lv["count"], 3);
+    assert_eq!(lv["levels"][2]["active"], true);
+    let text = run_ok(&["levels", d]);
+    assert!(text.contains("active level 2 of 2"), "{text}");
+    assert!(text.contains("<- active"), "{text}");
+
+    // Sculpt both levels, step down to 1 and delete the higher level.
+    run_ok(&[
+        "brush",
+        d,
+        "--brush",
+        "draw",
+        "--points",
+        "0.25,0.08,0.3;0.32,0.1,0.3",
+        "--radius",
+        "0.06",
+        "--strength",
+        "0.9",
+    ]);
+    let down = run_json(&["set-level", d, "--level", "1", "--json"]);
+    assert_eq!(down["levels"]["active_level"], 1);
+    run_ok(&[
+        "brush",
+        d,
+        "--brush",
+        "inflate",
+        "--points=-0.2,-0.2,0.35;-0.1,-0.25,0.4",
+        "--radius",
+        "0.15",
+        "--strength",
+        "0.5",
+    ]);
+    let kept = run_json(&["delete-higher", d, "--json"]);
+    assert_eq!(kept["levels"]["count"], 2);
+    assert_eq!(kept["levels"]["active_level"], 1);
+    assert_eq!(info(&doc)["level_count"], 2);
+    assert_eq!(info(&doc)["active_level"], 1);
+    // No higher level left: a clear error.
+    let bad = run(&["delete-higher", d]);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("no higher levels"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    // Invalid level index fails.
+    let bad = run(&["set-level", d, "--level", "9"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("level 9"));
+
+    // Remesh with snap grid, detail projection, hole filling and a hole limit.
+    let r = run_json(&[
+        "remesh",
+        d,
+        "--res",
+        "24",
+        "--snap-grid",
+        "--project",
+        "--fill-holes",
+        "--hole-limit",
+        "32",
+        "--json",
+    ]);
+    assert_eq!(r["remesh"]["new_res"], 24.0);
+    assert_eq!(r["remesh"]["snapped_grid"], true);
+    assert_eq!(r["remesh"]["projected"], true);
+    assert_eq!(r["remesh"]["holes_filled"], 0);
+    assert_eq!(r["remesh"]["new_res"], info(&doc)["resolution"]);
+    let text = run_ok(&[
+        "remesh",
+        d,
+        "--res",
+        "28",
+        "--snap-grid",
+        "--project",
+        "--fill-holes",
+    ]);
+    assert!(
+        text.contains("snap_grid=true project=true fill_holes=true"),
+        "{text}"
+    );
+
+    // Export with decimation and quad-dominant faces; STL rejects --quads.
+    let obj = dir.join("dec.obj");
+    let e = run_json(&[
+        "export",
+        d,
+        obj.to_str().unwrap(),
+        "--decimate",
+        "0.5",
+        "--quads",
+        "--json",
+    ]);
+    assert!(e["triangles"].as_u64().unwrap() < e["triangles_before"].as_u64().unwrap());
+    assert!(e["quads"].as_u64().unwrap() > 0);
+    let body = std::fs::read_to_string(&obj).unwrap();
+    let quads = body
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 5)
+        .count();
+    let tris = body
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 4)
+        .count();
+    assert!(quads > 0 && tris > 0, "{quads} quads, {tris} triangles");
+    let full = dir.join("full.obj");
+    let full_e = run_json(&["export", d, full.to_str().unwrap(), "--json"]);
+    assert!(full_e["triangles"].as_u64().unwrap() > e["triangles"].as_u64().unwrap());
+    assert_eq!(full_e["quads"], 0);
+    let stl = dir.join("dec.stl");
+    let se = run_json(&[
+        "export",
+        d,
+        stl.to_str().unwrap(),
+        "--decimate",
+        "0.5",
+        "--json",
+    ]);
+    assert!(se["triangles"].as_u64().unwrap() < se["triangles_before"].as_u64().unwrap());
+    let bad = run(&["export", d, stl.to_str().unwrap(), "--quads"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("OBJ and PLY"));
+    let ply = dir.join("dec.ply");
+    let pe = run_json(&["export", d, ply.to_str().unwrap(), "--quads", "--json"]);
+    assert!(pe["quads"].as_u64().unwrap() > 0);
+    assert!(std::fs::metadata(&ply).unwrap().len() > 100);
+
+    // Batch steps cover subdivide, set_level, delete_higher, levels and the new export flags.
+    let script = dir.join("script.json");
+    let out = dir.join("out");
+    std::fs::write(
+        &script,
+        json!({
+            "steps": [
+                {"cmd": "new", "shape": "sphere", "res": 20, "name": "Batch", "path": out.join("final.gouge")},
+                {"cmd": "subdivide"},
+                {"cmd": "set_level", "level": 1},
+                {"cmd": "brush", "brush": "draw", "points": [[0.25, 0.08, 0.3], [0.32, 0.1, 0.3]], "radius": 0.08, "strength": 0.8},
+                {"cmd": "levels"},
+                {"cmd": "set_level", "level": 0},
+                {"cmd": "delete_higher"},
+                {"cmd": "remesh", "res": 24, "snap_grid": true, "project": true, "fill_holes": true},
+                {"cmd": "export", "out": out.join("quad.obj"), "decimate": 0.5, "quads": true},
+                {"cmd": "save"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let log = run_ok(&["batch", script.to_str().unwrap()]);
+    assert!(log.contains("subdivide"), "{log}");
+    assert!(log.contains("set_level active=1"), "{log}");
+    assert!(log.contains("delete_higher levels=1"), "{log}");
+    assert!(log.contains("quads,"), "{log}");
+    assert!(log.contains("snap_grid=true project=true"), "{log}");
+    let final_info = info(&out.join("final.gouge"));
+    assert_eq!(final_info["level_count"], 1);
+    assert_eq!(final_info["resolution"], 24.0);
     let _ = std::fs::remove_dir_all(&dir);
 }

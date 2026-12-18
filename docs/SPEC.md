@@ -1,18 +1,20 @@
-# Gouge specification (v0.2.0)
+# Gouge specification (v0.3.0)
 
-This document describes what v0.2.0 is, how the parts fit, and the formats and invariants the code keeps.
+This document describes what v0.3.0 is, how the parts fit, and the formats and invariants the code keeps.
 
 ## Goal
 
 A free, MIT-licensed sculpting engine that holds tens of millions of polygons in a normal amount of memory, works headless for automation, and ships a native desktop editor. Rust, wgpu, one Cargo workspace, no network access at runtime.
 
-## Non-goals for v0.2.0
+## Non-goals for v0.3.0
 
 These are planned for later releases (see [ROADMAP.md](ROADMAP.md)) and are not hidden behind dead buttons:
 
-- Multires subdivision levels, ZRemesher-style retopology, subtools, polypaint, insert mesh.
+- ZRemesher-style retopology, quad-dominant target meshes driven by curvature, subtools, polypaint, insert mesh.
 - AI prompt, sketch or image to base sculpt.
-- GPU compute brushes. Brushes run on the CPU in v0.2.0, on several threads. Partial re-extraction of changed blocks is not in v0.2.0; extraction covers the whole surface and runs on a worker thread in the editor.
+- Adaptive remesh density (local voxel size where strokes happened). Not done in v0.3.0: the block engine and dual contouring assume one resolution per level. The [ROADMAP](ROADMAP.md) lists it for a later release.
+- True all-quad output. Quad-dominant output pairs triangles where the pair is nearly planar; measured 89% of faces became quads on the undecimated stone head and 73% after 0.25 decimation, and the rest stay triangles.
+- GPU compute brushes. Brushes run on the CPU, on several threads. Partial re-extraction of changed blocks is not in v0.3.0; extraction covers the whole surface and runs on a worker thread in the editor.
 
 ## Workspace layout
 
@@ -73,24 +75,40 @@ Every dab scales its effect by `1 - mask` for cells in the brush radius. `draw` 
 - A stroke is a polyline of world points. Each point snaps to the surface (`snap_world`), then dabs are placed along each segment every `max(spacing * radius, 0.5 * voxel_size)`, plus the final point if it is more than 20% of the step from the last dab. A single point gives one dab.
 - `grab` uses only the first and last points.
 - X symmetry: the dab is mirrored across X = 0 when `params.symmetry_x` is true and `|center.x| > 1e-6`. `apply_stroke` uses `params.symmetry_x` as given; the CLI, MCP server and editor compute it from the document flag and their own overrides. A spec can set `symmetry_x` for its paths.
-- Undo: `Entry::Blocks { before, dabs }` holds the first-touch snapshot of every block and mask block a stroke changed, captured once per block, plus the dab list. Undo restores those blocks; redo restores them and replays the dabs, which is exact. `Entry::Volume { before, new_res, smooth }` holds the `Arc<Volume>` before a remesh; redo resamples and smooths again.
+- Undo: `Entry::Blocks { level, before, dabs, higher_before }` holds the first-touch snapshot of every block and mask block a stroke changed on its level, the higher-level blocks changed by propagation, and the dab list. Undo restores them and makes the stroke's level active; redo restores the before state, replays the dabs and repeats the propagation, which is exact. `Entry::Remesh { level, before_levels, opts }` holds `levels[level..]` before a remesh (higher levels are removed by a remesh); redo runs the same deterministic remesh. `Entry::Levels { before_levels, before_active, action }` covers subdivide and delete higher levels.
 - History budget: 1 GiB by default (64 KiB minimum, `set_history_budget`). The oldest entries are dropped over budget; the newest entry is always kept. `undo_depth()`, `redo_depth()`, `can_undo()`, `can_redo()` and `history_bytes()` report the state. History is kept in memory and is not written to `.gouge` files.
 - Live strokes: `StrokeSession` (`begin_stroke`, `step_stroke`, `finish_stroke`) applies only new preview dabs per step and applies the final dabs, including the tip dab, in `finish_stroke`. The committed stroke is byte-identical to one `apply_stroke` call.
 - Applying a new edit clears the redo stack.
 - Stroke statistics: `{brush, dabs, blocks_changed, triangles_before, triangles_after}`. `blocks_changed` is the larger of changed block count and changed mask block count; a block is counted only when its samples changed (v0.1.0 counted every target block). Mesh triangle counts are filled in by callers that extract a mesh.
 
+### Multires levels (`gouge-core/src/doc.rs`, `gouge-core/src/remesh.rs`)
+
+- `SculptDoc` keeps a level stack `levels: Vec<Volume>`. `levels[0]` is the base field; each higher level doubles the resolution of the one below (16 -> 32 -> 64 ...). At most 6 levels and 8192 voxels per unit (`MAX_LEVELS`, `MAX_LEVEL_RES`).
+- `volume` always equals `levels[active_level]`; existing callers that read `doc.volume` see the active level.
+- `subdivide()` resamples the current top level at twice its resolution (trilinear, deterministic), pushes it, and makes it active. `set_level(n)` makes level `n` active and is not an undo step. `delete_higher_levels()` drops every level above the active one. `levels_info()` reports count, active level and per-level resolution, block counts and memory.
+- Each level is a complete sparse field. High-frequency sculpting done at a high level is stored in that level's blocks; the lower levels are untouched.
+- Stepping down switches the active volume to the lower level. Stepping back up shows the high level again with all of its detail.
+- Sculpting on a lower level propagates its low-frequency change to every higher level: for each sample of a higher level, the value becomes `clamp(old + clamp(ratio * low_after) - clamp(ratio * low_before))`, where `ratio = high.res / low.res` and the low samples are trilinear samples at the same world position. This keeps the high level's own detail and moves it with the low form. Propagation is parallel over candidate blocks and deterministic.
+- Undo entries record the level they belong to. Undoing a stroke on a lower level restores the changed blocks on that level and the `higher_before` propagated blocks on every higher level, and switches to the stroke's level. Undoing a remesh restores the removed higher levels. `subdivide` and `delete_higher_levels` are undoable. `set_level` is not.
+- `remesh_with` and `remesh` act on the active level and remove higher levels (their grids no longer match); the undo entry keeps them.
+
 ### Remesh
 
-`SculptDoc::remesh(new_res)` or `remesh_with(RemeshOptions { res, voxel_size_mm, smooth })` (8 to 8192 voxels per unit; one world unit is 100 mm):
+`SculptDoc::remesh(new_res)` or `remesh_with(RemeshOptions { res, voxel_size_mm, smooth, snap_grid, project, fill_holes, hole_limit_blocks })` (8 to 8192 voxels per unit; one world unit is 100 mm):
 
-1. Keep the old volume by reference as the undo entry.
-2. Create a new empty volume at the new resolution (`res`, or `res_for_voxel_mm(voxel_size_mm)`; both must agree within 0.5 voxels per unit if given together).
-3. For each active block of the old volume, and each new block whose bounds overlap the old block's voxel neighbourhood expanded by one voxel, sample the old field trilinearly at new grid points that fall within the active band of the old field. New blocks that contain surface-band samples become active.
-4. Rebuild solid columns: a new column is solid where the sampled field is negative and no block is stored.
-5. If `smooth` is above zero (0 to 4, clamped), run that many 0.5-weighted Laplacian passes over the active band.
-6. Return `{old_res, new_res, old_active_blocks, new_active_blocks, memory_bytes, voxel_size_mm, smooth_passes}`.
+1. Keep `levels[active..]` by reference as the undo entry.
+2. Resolve the new resolution (`res`, or `res_for_voxel_mm(voxel_size_mm)`; both must agree within 0.5 voxels per unit if given together).
+3. Grid origin: with `snap_grid`, the origin is moved to `(origin * new_res).round() / new_res` on each axis. Origin times resolution is then a whole number and the shape moves by at most half a new voxel on each axis.
+4. For each active block of the old volume, and each new block whose bounds overlap the old block's voxel neighbourhood expanded by one voxel, sample the old field at new grid points that fall within the active band of the old field (trilinear). New blocks that contain surface-band samples become active.
+   - With `project`, each sample inside the band is replaced by the signed distance to the old zero level set found with up to 4 Newton steps along the old field gradient (`q -= grad * (f / |grad|^2)`, step clamped to 2 old voxels; fallback to the trilinear value when the step leaves the band). The sign comes from the trilinear value. Cost: up to 4 gradient evaluations (each 8 corner samples with 6 neighbours) per new grid point inside the band, so a projected remesh takes several times longer than a plain one. Measured effect on surface accuracy is small: see [PERFORMANCE.md](PERFORMANCE.md).
+5. Rebuild solid columns: a new column is solid where the sampled field is negative and no block is stored.
+6. If `smooth` is above zero (0 to 4, clamped), run that many 0.5-weighted Laplacian passes over the active band.
+7. With `fill_holes`, flood-fill Empty blocks from the padded border of the block bounding box; Active and Solid blocks are walls. Every enclosed Empty component with at most `hole_limit_blocks` blocks (default 64) is marked fully solid. Holes smaller than one block (8 voxels) are not detected; cavities larger than the limit stay open. Cost: one pass over the block bounding box. Measured hole counts on smooth sculpts are 0; the option is for noisy or sealed geometry.
+8. Return `{old_res, new_res, old_active_blocks, new_active_blocks, memory_bytes, voxel_size_mm, smooth_passes, snapped_grid, projected, holes_filled, hole_blocks_filled, removed_higher_levels}`.
 
-Resampling and smoothing run on the worker threads and give the same result for any thread count.
+Resampling, projection and smoothing run on the worker threads and give the same result for any thread count.
+
+Adaptive density (a finer voxel size where strokes happened) is **not** implemented: one resolution per level is assumed by the block grid, the resampler and dual contouring.
 
 Shapes survive remeshing because the field is resampled, not regenerated. Interior samples beyond the old band depth stay clamped; that only affects cavities deeper than the band, not the visible surface.
 
@@ -113,6 +131,8 @@ Formats:
 - PLY export: ASCII header, binary little-endian body, `float x y z`, `float nx ny nz`, `list uchar int vertex_indices`.
 - STL export: binary, 80-byte header, triangle count `u32`, then 50 bytes per triangle.
 - Voxelization (`gouge-core/src/voxelize.rs`): rasterizes triangles into a narrow-band grid, then determines inside/outside with an even-odd scanline test in YZ and fills solid columns. Output is a new `Volume` at the requested resolution.
+- Decimation (`decimate.rs`): quadric error metric (Garland-Heckbert style) edge collapse. Each vertex carries a symmetric 4x4 error quadric; boundary vertices get two extra perpendicular constraint planes with weight 100 so open borders and seams stay put; an interior edge that touches a boundary vertex is never collapsed and a boundary edge is collapsed only into itself; non-manifold edges are frozen. Collapse cost is the quadric error of the best of the edge midpoint and both endpoints; ties break by edge id, so the result is deterministic with no randomness. Degenerate input triangles are dropped first and normals are recomputed. `decimate_mesh(mesh, target_ratio)` clamps the ratio to 0.01..=1 and returns `(Mesh, DecimateStats { before_triangles, after_triangles })`. The error stays bounded by the sum of collapsed quadric errors; tests check volume drift and a Hausdorff-style distance bound (see `tests/decimate.rs`).
+- Quad-dominant output (`quads.rs`): `quad_faces(mesh, max_angle_deg)` pairs two triangles that share an edge when the four corners form a convex, nearly planar quad (adjacent face normals within the angle limit, the diagonal is the shorter one and the other diagonal lies inside). Leftover triangles stay triangles. OBJ and PLY can then be written with mixed 3- and 4-sided faces (`write_obj_quads`, `write_ply_quads`); STL stays triangles. Measured on the stone head (574,696 triangles): 271,245 quads and 32,206 triangles, so 89% of the 303,451 faces are quads; after 0.25 decimation 60,599 of 83,075 faces (73%) are quads. This is **partial** quad output: not an all-quad mesh and not a retopology tool.
 
 ### Renderer (`gouge-render/src/lib.rs`)
 
@@ -125,50 +145,56 @@ Formats:
 
 ## Interfaces
 
-### `.gouge` file format (version 1, little-endian)
+### `.gouge` file format (version 2, little-endian)
 
 ```
 offset  size  contents
 0       6     magic "GOUGE\0"
-6       2     format version u16 = 1
+6       2     format version u16 = 2
 8       4     JSON header length u32
 12      n     JSON header (UTF-8)
-12+n    ...   f32 samples: one block per active block, 729 floats each (9^3, x fastest, then y, then z), in sorted block coordinate order
-...     ...   u8 masks: 512 bytes per mask block, in sorted block coordinate order
+12+n    ...   per level, in order: f32 samples for each active block (729 floats, 9^3, x fastest, then y, then z) in sorted block order, then u8 masks (729 bytes; 0 = free, 255 = protected) for each mask block in sorted block order
 ```
 
 JSON header:
 
 ```json
 {
-  "format_version": 1,
-  "gouge_version": "0.2.0",
+  "format": "gouge",
+  "format_version": 2,
+  "gouge_version": "0.3.0",
   "name": "head",
-  "res": 224.0,
   "symmetry_x": false,
-  "columns": [{"x": 0, "y": 0, "runs": [[12, 14], [16, 17]]}],
-  "blocks": [[bx, by, bz], ...],
-  "masks": [[bx, by, bz], ...]
+  "active_level": 1,
+  "levels": [
+    {
+      "res": 224.0,
+      "origin": [0.0, 0.0, 0.0],
+      "solid": [{"x": 0, "y": 0, "ranges": [[12, 14], [16, 17]]}],
+      "blocks": [[bx, by, bz], ...],
+      "masks": [[bx, by, bz], ...]
+    }
+  ]
 }
 ```
 
-- `blocks` lists every active block in sorted coordinate order. `masks` lists every mask block likewise. Sample and mask payloads follow in that order.
-- `columns` carries the solid z-ranges per block column. A run `[a, b)` means block z-indices a to b-1 are solid.
-- Reading checks the magic, the format version and the payload length. Unknown versions fail with `unsupported .gouge format version N (this build reads 1)`.
+- `levels[0]` is the base field; each higher level doubles the resolution. `active_level` is the active level index on save.
+- Per level, `blocks` lists every active block in sorted coordinate order and `masks` lists every mask block likewise; that level's sample and mask payloads follow in that order. `solid` carries the solid z-ranges per block column; a run `[a, b)` means block z-indices a to b-1 are solid.
+- The reader accepts version 1 (v0.1.0 and v0.2.0): a flat header with `res`, `origin`, `solid`, `blocks`, `masks` and one payload, which becomes a one-level document. The writer always writes version 2. Unknown versions fail with `unsupported .gouge format version N (this build reads versions 1 and 2)`.
 
 ### CLI
 
-`gouge` with the global option `--threads N` and the commands `new`, `open`, `info`, `brush`, `remesh`, `import`, `export`, `render`, `batch`, `mcp`. See [CLI.md](CLI.md).
+`gouge` with the global option `--threads N` and the commands `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `import`, `export`, `render`, `batch`, `mcp`. Remesh takes `--snap-grid`, `--project`, `--fill-holes`, `--hole-limit`; export takes `--decimate` and `--quads`. See [CLI.md](CLI.md).
 
 ### MCP
 
-`gouge mcp`, JSON-RPC 2.0 over stdio, 16 tools (including `history` and `set_history_budget`; `remesh` takes `voxel_size_mm` and `smooth`). See [MCP.md](MCP.md).
+`gouge mcp`, JSON-RPC 2.0 over stdio, 20 tools (including `history`, `set_history_budget`, `subdivide`, `levels`, `set_level`, `delete_higher_levels`; `remesh` takes `voxel_size_mm`, `smooth`, `snap_grid`, `project`, `fill_holes`, `hole_limit_blocks`; `export_mesh` takes `decimate` and `quads`). See [MCP.md](MCP.md).
 
 ### Editor
 
 `gouge-editor` with optional `--open`, `--demo stone`, `--screenshot`, `--social-card`, `--width`, `--height`, `--smoke-test`, `--version`. See [CLI.md](CLI.md#gouge-editor-desktop-app-binary).
 
-- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector (brush controls, remesh with unit toggle and seam smoothing, material, last-remesh summary, document stats), status bar with resolution, triangles, volume memory and undo history memory.
+- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector (brush controls, Multires level controls with the active level shown, remesh with unit toggle, seam smoothing, Snap to voxel grid, Project detail and Fill small holes, material, export decimation slider and quad-dominant toggle, last-remesh summary, document stats), status bar with resolution, triangles, volume memory and undo history memory.
 - Viewport interaction: left drag sculpts; right drag orbits; Shift + right drag or middle drag pans; wheel zooms. Each live drag opens a `StrokeSession` at press, sends only new dabs per step, and commits one undo step on release.
 - Mesh extraction runs on a worker thread with a generation counter; the previous mesh stays visible and the busy chip shows while a new mesh is built. `wait_for_mesh()` blocks for screenshots and exports.
 - Dropping `.gouge` or `.obj` files on the window opens or imports them, with a drop overlay while files hover.
@@ -189,9 +215,11 @@ JSON header:
 | `crates/gouge-core/tests/engine.rs` | 16 | Starter shapes, sparse band storage, snap and raycast, each brush, masks, symmetry, grab, stroke spec, multi-step undo/redo, remesh shape keeping and detail, `.gouge` round trip, determinism |
 | `crates/gouge-core/tests/golden.rs` | 2 | Field hashes against v0.1.0 with 1, 2 and 4 threads (head strokes, sphere remesh) |
 | `crates/gouge-core/tests/v02.rs` | 7 | Local undo and redo replay, session stroke equals `apply_stroke`, budget trimming, remesh options and errors, v0.1.0 file load, solid-column regression, idempotent solid columns |
+| `crates/gouge-core/tests/v03.rs` | 5 | Multires level round trip through save/load, detail kept across down/up, low-level edits propagate upward, delete higher and remesh truncation with undo/redo, level limits, snap grid, hole filling with limits, deterministic projection, projection accuracy |
 | `crates/gouge-mesh/tests/mesh.rs` + `golden.rs` | 8 | Cube faces, extraction determinism and scaling, OBJ round trip and parser, PLY/STL layout, triangle counts, mesh hash against v0.1.0 |
-| `crates/gouge-app/tests/input.rs` | 4 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files |
-| `crates/gouge-mcp/tests/protocol.rs` | 7 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options (history, remesh mm/smooth) |
-| `crates/gouge-cli/tests/cli.rs` | 9 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism |
+| `crates/gouge-mesh/tests/decimate.rs` + `quads.rs` | 5 | QEM decimation ratio, boundary and seam preservation, error bound, volume drift; quad-dominant pairing on a plane and on a sphere, mixed faces in OBJ and PLY |
+| `crates/gouge-app/tests/input.rs` | 5 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files, multires and remesh/export controls |
+| `crates/gouge-mcp/tests/protocol.rs` | 8 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options (history, remesh mm/smooth), v0.3 multires, remesh polish and export options |
+| `crates/gouge-cli/tests/cli.rs` | 10 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism, v0.3 multires, remesh polish and export options |
 
-Total: 53 tests. `cargo test --workspace` runs them all.
+Total: 66 tests. `cargo test --workspace` runs them all.

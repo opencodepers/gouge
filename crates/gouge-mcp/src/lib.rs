@@ -33,6 +33,10 @@ pub fn tool_names() -> Vec<&'static str> {
         "apply_stroke",
         "apply_stroke_spec",
         "remesh",
+        "subdivide",
+        "levels",
+        "set_level",
+        "delete_higher_levels",
         "set_symmetry",
         "undo",
         "redo",
@@ -116,15 +120,43 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "remesh",
-            "description": "Resample the volume to a new voxel size while keeping the shape. Pass `res` (voxels per world unit) or `voxel_size_mm` (millimetres; 1 world unit = 100 mm), plus optional Laplacian smoothing passes. Undoable; a remesh entry stores only the volume before the remesh.",
+            "description": "Resample the active level to a new voxel size while keeping the shape. Pass `res` (voxels per world unit) or `voxel_size_mm` (millimetres; 1 world unit = 100 mm), plus optional smoothing, grid snap, detail projection and hole filling. Removes higher multires levels. Undoable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "res": {"type": "number", "description": "New voxels per world unit."},
                     "voxel_size_mm": {"type": "number", "description": "Target voxel size in millimetres. Ignored when `res` is given unless they agree."},
-                    "smooth": {"type": "integer", "default": 0, "minimum": 0, "maximum": 4, "description": "Light Laplacian smoothing passes after resampling (softens seams and detail)."}
+                    "smooth": {"type": "integer", "default": 0, "minimum": 0, "maximum": 4, "description": "Light Laplacian smoothing passes after resampling (softens seams and detail)."},
+                    "snap_grid": {"type": "boolean", "default": false, "description": "Snap the new grid origin to a whole new voxel (moves the shape by at most half a new voxel)."},
+                    "project": {"type": "boolean", "default": false, "description": "Project new samples onto the old surface with up to 4 Newton steps (detail projection; costs extra field samples)."},
+                    "fill_holes": {"type": "boolean", "default": false, "description": "Fill enclosed empty cavities of at most `hole_limit_blocks` blocks and mark them solid."},
+                    "hole_limit_blocks": {"type": "integer", "default": 64, "minimum": 1, "description": "Largest hole (in blocks) that `fill_holes` fills."}
                 }
             }
+        },
+        {
+            "name": "subdivide",
+            "description": "Add a new highest multires level at twice the top level resolution (up to 6 levels and 8192 voxels/unit). The new level becomes active. Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "levels",
+            "description": "Report the multires level stack: active level, count and per-level resolution, block counts and memory.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "set_level",
+            "description": "Switch the active multires level (0 = base). Not undoable. Strokes and remesh act on the active level.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"level": {"type": "integer", "minimum": 0, "description": "Level index to make active."}},
+                "required": ["level"]
+            }
+        },
+        {
+            "name": "delete_higher_levels",
+            "description": "Delete every multires level above the active one. The active level stays active. Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "set_symmetry",
@@ -179,13 +211,15 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "export_mesh",
-            "description": "Extract the surface and export it as OBJ, PLY or STL. The format follows the file extension unless `format` is set.",
+            "description": "Extract the surface and export it as OBJ, PLY or STL. The format follows the file extension unless `format` is set. Optional QEM decimation (`decimate`, target triangle ratio 0.01..1) and quad-dominant pairing (`quads`, OBJ/PLY only; about 73% of faces become quads, the rest stay triangles).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "format": {"type": "string", "enum": ["obj", "ply", "stl"]},
-                    "normals": {"type": "boolean", "default": true, "description": "Include vertex normals in OBJ exports."}
+                    "normals": {"type": "boolean", "default": true, "description": "Include vertex normals in OBJ exports."},
+                    "decimate": {"type": "number", "minimum": 0.01, "maximum": 1.0, "description": "Target triangle ratio for QEM decimation (0.5 halves the triangles). Omit for no decimation."},
+                    "quads": {"type": "boolean", "default": false, "description": "Write quad-dominant faces (OBJ and PLY only; STL stays triangles)."}
                 },
                 "required": ["path"]
             }
@@ -274,6 +308,8 @@ impl Server {
             "voxel_size_mm": gouge_core::doc::voxel_mm_for_res(stats.res),
             "mm_per_unit": gouge_core::MM_PER_UNIT,
             "symmetry_x": doc.symmetry_x,
+            "active_level": doc.active_level(),
+            "level_count": doc.level_count(),
             "undo_depth": doc.undo_depth(),
             "redo_depth": doc.redo_depth(),
             "threads": gouge_core::threads::count(),
@@ -372,6 +408,22 @@ impl Server {
                         .and_then(Value::as_f64)
                         .map(|v| v as f32),
                     smooth: args.get("smooth").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    snap_grid: args
+                        .get("snap_grid")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    project: args
+                        .get("project")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    fill_holes: args
+                        .get("fill_holes")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    hole_limit_blocks: args
+                        .get("hole_limit_blocks")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize,
                 };
                 if opts.res.is_none() && opts.voxel_size_mm.is_none() {
                     return Err("Pass `res` (voxels per unit) or `voxel_size_mm`.".to_owned());
@@ -381,8 +433,46 @@ impl Server {
                 let doc = self.doc.as_ref().unwrap();
                 Ok(json!({
                     "remesh": stats,
+                    "levels": doc.levels_info(),
                     "history_bytes": doc.history_bytes(),
                     "triangles": gouge_mesh::extract_mesh(&doc.volume).triangle_count()
+                }))
+            }
+            "subdivide" => {
+                let stats = self.doc()?.subdivide()?;
+                self.autosave()?;
+                let doc = self.doc.as_ref().unwrap();
+                Ok(json!({
+                    "subdivide": stats,
+                    "levels": doc.levels_info()
+                }))
+            }
+            "levels" => {
+                let doc = self.doc.as_ref().ok_or_else(|| {
+                    "No document is open. Call create_document or open_document first.".to_owned()
+                })?;
+                Ok(serde_json::to_value(doc.levels_info()).map_err(|e| e.to_string())?)
+            }
+            "set_level" => {
+                let level = args
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`level` (integer) is required".to_owned())?
+                    as usize;
+                let info = self.doc()?.set_level(level)?;
+                self.autosave()?;
+                Ok(json!({
+                    "levels": info,
+                    "triangles": gouge_mesh::extract_mesh(&self.doc.as_ref().unwrap().volume)
+                        .triangle_count()
+                }))
+            }
+            "delete_higher_levels" => {
+                let info = self.doc()?.delete_higher_levels()?;
+                self.autosave()?;
+                Ok(json!({
+                    "levels": info,
+                    "undo_depth": self.doc.as_ref().unwrap().undo_depth()
                 }))
             }
             "history" => {
@@ -470,15 +560,26 @@ impl Server {
                         .map(|e| e.to_string_lossy().to_ascii_lowercase())
                         .unwrap_or_default(),
                 };
+                let opts = ExportOptions {
+                    normals,
+                    decimate: args
+                        .get("decimate")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32),
+                    quads: args.get("quads").and_then(Value::as_bool).unwrap_or(false),
+                };
                 let doc = self.doc()?;
                 let mesh = gouge_mesh::extract_mesh(&doc.volume);
-                let bytes = export_with_format(Path::new(&path), &mesh, &format, normals)?;
+                let out = export_with_options(Path::new(&path), &mesh, &format, &opts)?;
                 Ok(json!({
                     "exported": path,
                     "format": format,
-                    "bytes": bytes,
-                    "triangles": mesh.triangle_count(),
-                    "vertices": mesh.vertex_count()
+                    "bytes": out.bytes,
+                    "triangles": out.triangles_after,
+                    "vertices": out.vertices,
+                    "triangles_before": out.triangles_before,
+                    "quads": out.quads,
+                    "decimate": opts.decimate
                 }))
             }
             "render_viewport" => {
@@ -722,19 +823,106 @@ fn stroke_params(args: &Value, doc_symmetry: bool) -> Result<BrushParams, String
     })
 }
 
-/// Export a mesh to `path` in the requested format.
+/// Export options shared by the CLI and the MCP server.
+#[derive(Clone, Debug, Default)]
+pub struct ExportOptions {
+    /// Write vertex normals in OBJ exports.
+    pub normals: bool,
+    /// Target triangle ratio for QEM decimation (0.01..1). `None` keeps the mesh as is.
+    pub decimate: Option<f32>,
+    /// Write quad-dominant faces (OBJ and PLY only; STL stays triangles).
+    pub quads: bool,
+}
+
+/// What an export wrote.
+#[derive(Clone, Debug, Default)]
+pub struct ExportOutcome {
+    pub bytes: u64,
+    pub triangles_before: usize,
+    pub triangles_after: usize,
+    pub vertices: usize,
+    /// Number of faces written as quads (0 when quads are off or the format is STL).
+    pub quads: usize,
+}
+
+/// Export a mesh with decimation and quad-dominant options.
+pub fn export_with_options(
+    path: &Path,
+    mesh: &Mesh,
+    format: &str,
+    opts: &ExportOptions,
+) -> Result<ExportOutcome, String> {
+    if !matches!(format, "obj" | "ply" | "stl") {
+        return Err(format!(
+            "unsupported export format '{format}' (expected obj, ply or stl)"
+        ));
+    }
+    if opts.quads && format == "stl" {
+        return Err(
+            "quad-dominant export is only available for OBJ and PLY (STL stays triangles)"
+                .to_owned(),
+        );
+    }
+    let triangles_before = mesh.triangle_count();
+    let dec = match opts.decimate {
+        Some(ratio) => {
+            if !(ratio.is_finite() && ratio > 0.0) {
+                return Err("decimate ratio must be a positive number".to_owned());
+            }
+            Some(gouge_mesh::decimate_mesh(mesh, ratio))
+        }
+        None => None,
+    };
+    let out_mesh: &Mesh = match &dec {
+        Some((m, _)) => m,
+        None => mesh,
+    };
+    let quads = if opts.quads {
+        gouge_mesh::quad_faces(out_mesh, 30.0)
+            .iter()
+            .filter(|f| f.len() == 4)
+            .count()
+    } else {
+        0
+    };
+    let bytes = if opts.quads {
+        match format {
+            "obj" => gouge_mesh::write_obj_quads(path, out_mesh, opts.normals, true)?,
+            "ply" => gouge_mesh::write_ply_quads(path, out_mesh, true)?,
+            _ => unreachable!("format checked above"),
+        }
+    } else {
+        match format {
+            "obj" => gouge_mesh::write_obj(path, out_mesh, opts.normals)?,
+            "ply" => gouge_mesh::write_ply(path, out_mesh)?,
+            "stl" => gouge_mesh::write_stl(path, out_mesh)?,
+            _ => unreachable!("format checked above"),
+        }
+    };
+    Ok(ExportOutcome {
+        bytes,
+        triangles_before,
+        triangles_after: out_mesh.triangle_count(),
+        vertices: out_mesh.vertex_count(),
+        quads,
+    })
+}
+
+/// Export a mesh to `path` in the requested format with no decimation or quad pairing.
 pub fn export_with_format(
     path: &Path,
     mesh: &Mesh,
     format: &str,
     normals: bool,
 ) -> Result<u64, String> {
-    match format {
-        "obj" => gouge_mesh::write_obj(path, mesh, normals),
-        "ply" => gouge_mesh::write_ply(path, mesh),
-        "stl" => gouge_mesh::write_stl(path, mesh),
-        other => Err(format!(
-            "unsupported export format '{other}' (expected obj, ply or stl)"
-        )),
-    }
+    export_with_options(
+        path,
+        mesh,
+        format,
+        &ExportOptions {
+            normals,
+            ..ExportOptions::default()
+        },
+    )
+    .map(|o| o.bytes)
 }

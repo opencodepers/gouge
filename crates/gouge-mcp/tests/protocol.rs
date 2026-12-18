@@ -110,6 +110,10 @@ fn tools_list_covers_the_documented_tools() {
         "list_brushes",
         "history",
         "set_history_budget",
+        "subdivide",
+        "levels",
+        "set_level",
+        "delete_higher_levels",
     ] {
         assert!(names.contains(&required), "missing tool {required}");
     }
@@ -516,4 +520,123 @@ fn v02_remesh_options_and_history_tools() {
         call_ok(&mut s1, "sculpt_info", json!({}))["triangles"],
         call_ok(&mut s2, "sculpt_info", json!({}))["triangles"]
     );
+}
+
+#[test]
+fn v03_multires_remesh_polish_and_export_options() {
+    let dir = tmp_dir("v03");
+    let mut server = Server::new();
+    let created = call_ok(
+        &mut server,
+        "create_document",
+        json!({"shape": "sphere", "res": 16, "path": dir.join("m.gouge").to_str().unwrap()}),
+    );
+    assert_eq!(created["active_level"], 0);
+    assert_eq!(created["level_count"], 1);
+
+    // Subdivide twice: levels 0, 1, 2 at 16, 32, 64 voxels/unit; the newest level is active.
+    let s1 = call_ok(&mut server, "subdivide", json!({}));
+    assert_eq!(s1["subdivide"]["new_level"], 1);
+    assert_eq!(s1["subdivide"]["new_res"], 32.0);
+    let s2 = call_ok(&mut server, "subdivide", json!({}));
+    assert_eq!(s2["subdivide"]["new_res"], 64.0);
+    assert_eq!(s2["levels"]["count"], 3);
+    assert_eq!(s2["levels"]["active_level"], 2);
+    let lv = call_ok(&mut server, "levels", json!({}));
+    assert_eq!(lv["count"], 3);
+    assert_eq!(lv["levels"][2]["active"], true);
+    assert_eq!(lv["levels"][2]["res"], 64.0);
+
+    // Sculpt detail at level 2, then step down to level 1 and sculpt a low form.
+    let stroke = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "draw", "points": [[0.25, 0.08, 0.3], [0.32, 0.1, 0.3]], "radius": 0.06, "strength": 0.9}),
+    );
+    assert!(stroke["blocks_changed"].as_u64().unwrap() > 0);
+    let down = call_ok(&mut server, "set_level", json!({"level": 1}));
+    assert_eq!(down["levels"]["active_level"], 1);
+    let stroke2 = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "inflate", "points": [[-0.2, -0.2, 0.35], [-0.1, -0.25, 0.4]], "radius": 0.15, "strength": 0.5}),
+    );
+    assert!(stroke2["blocks_changed"].as_u64().unwrap() > 0);
+    let msg = call_err(&mut server, "set_level", json!({"level": 7}));
+    assert!(msg.contains("level 7"), "{msg}");
+
+    // Delete higher levels (level 2), check the file on disk has 2 levels, then undo.
+    let del = call_ok(&mut server, "delete_higher_levels", json!({}));
+    assert_eq!(del["levels"]["count"], 2);
+    let mut fresh = Server::new();
+    let opened = call_ok(
+        &mut fresh,
+        "open_document",
+        json!({"path": dir.join("m.gouge").to_str().unwrap()}),
+    );
+    assert_eq!(opened["level_count"], 2);
+    assert_eq!(opened["active_level"], 1);
+    call_ok(&mut server, "undo", json!({}));
+    let lv = call_ok(&mut server, "levels", json!({}));
+    assert_eq!(lv["count"], 3);
+
+    // Remesh on level 1 with all polish options removes the higher level and is undoable.
+    let r = call_ok(
+        &mut server,
+        "remesh",
+        json!({"res": 24.0, "snap_grid": true, "project": true, "fill_holes": true, "hole_limit_blocks": 32}),
+    );
+    assert_eq!(r["remesh"]["new_res"], 24.0);
+    assert_eq!(r["remesh"]["snapped_grid"], true);
+    assert_eq!(r["remesh"]["projected"], true);
+    assert_eq!(r["remesh"]["removed_higher_levels"], 1);
+    assert_eq!(r["levels"]["count"], 2);
+    call_ok(&mut server, "undo", json!({}));
+    assert_eq!(call_ok(&mut server, "levels", json!({}))["count"], 3);
+
+    // Export with decimation and quad-dominant faces (OBJ and PLY only).
+    let obj = dir.join("dec.obj");
+    let e = call_ok(
+        &mut server,
+        "export_mesh",
+        json!({"path": obj.to_str().unwrap(), "decimate": 0.5, "quads": true}),
+    );
+    assert!(e["triangles"].as_u64().unwrap() < e["triangles_before"].as_u64().unwrap());
+    assert!(e["quads"].as_u64().unwrap() > 0);
+    let text = std::fs::read_to_string(&obj).unwrap();
+    let quads = text
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 5)
+        .count();
+    let tris = text
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 4)
+        .count();
+    assert_eq!(quads as u64, e["quads"].as_u64().unwrap());
+    assert!(
+        tris > 0 && quads > 0,
+        "quad-dominant OBJ keeps triangles: {quads} / {tris}"
+    );
+    let ply = dir.join("dec.ply");
+    let e = call_ok(
+        &mut server,
+        "export_mesh",
+        json!({"path": ply.to_str().unwrap(), "quads": true}),
+    );
+    assert!(e["quads"].as_u64().unwrap() > 0);
+    let msg = call_err(
+        &mut server,
+        "export_mesh",
+        json!({"path": dir.join("x.stl").to_str().unwrap(), "quads": true}),
+    );
+    assert!(msg.contains("OBJ and PLY"), "{msg}");
+    let stl = dir.join("dec.stl");
+    let e = call_ok(
+        &mut server,
+        "export_mesh",
+        json!({"path": stl.to_str().unwrap(), "decimate": 0.5}),
+    );
+    assert!(e["triangles"].as_u64().unwrap() < e["triangles_before"].as_u64().unwrap());
+    assert_eq!(e["quads"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

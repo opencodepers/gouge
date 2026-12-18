@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `0.2.0` |
+| Server version | `0.3.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 16 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 20 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -65,7 +65,7 @@ Create a document from a built-in starter shape. Saves it when `path` is given.
 | `name` | string | `Untitled` | Document name |
 | `symmetry_x` | boolean | false | X mirror symmetry |
 
-Returns the `sculpt_info` object: `name`, `path`, `triangles`, `vertices`, `bounds {min, max}`, `resolution`, `voxel_size`, `voxel_size_mm`, `mm_per_unit`, `symmetry_x`, `undo_depth`, `redo_depth`, `threads`, `volume {active_blocks, solid_blocks, mask_blocks, memory_bytes}`, `history_bytes`, `history_budget_bytes`.
+Returns the `sculpt_info` object: `name`, `path`, `triangles`, `vertices`, `bounds {min, max}`, `resolution`, `voxel_size`, `voxel_size_mm`, `mm_per_unit`, `symmetry_x`, `active_level`, `level_count`, `undo_depth`, `redo_depth`, `threads`, `volume {active_blocks, solid_blocks, mask_blocks, memory_bytes}`, `history_bytes`, `history_budget_bytes`.
 
 ### `open_document`
 
@@ -117,8 +117,32 @@ Pass one of `spec` or `path`. Returns `{"strokes": [<StrokeStats>...], "triangle
 | `res` | number | none | New voxels per world unit, 8 to 8192 |
 | `voxel_size_mm` | number | none | Target voxel size in millimetres. 1 world unit = 100 mm, so 2.5 mm equals 40 voxels per unit |
 | `smooth` | integer | 0 | Laplacian smoothing passes after resampling, 0 to 4 (softens voxel seams and loses the finest detail) |
+| `snap_grid` | boolean | false | Snap the new grid origin to a whole new voxel; the shape moves by at most half a new voxel |
+| `project` | boolean | false | Project new samples onto the old surface with up to 4 Newton steps (costs up to 4 gradient evaluations per in-band new point; small measured accuracy gain, see [PERFORMANCE.md](PERFORMANCE.md)) |
+| `fill_holes` | boolean | false | Fill enclosed Empty block cavities of at most `hole_limit_blocks` blocks and mark them solid |
+| `hole_limit_blocks` | integer | 64 | Largest hole in blocks that `fill_holes` fills (0 means the default) |
 
-Pass `res` or `voxel_size_mm`. If both are passed they must agree within half a voxel, otherwise the tool returns an error. Resamples the field to the new grid and keeps the shape, on multiple threads. Undoable: the undo entry stores the volume before the remesh, and redo resamples (and smooths) again. Returns `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes"}, "history_bytes", "triangles"}`.
+Pass `res` or `voxel_size_mm`. If both are passed they must agree within half a voxel, otherwise the tool returns an error. Resamples the active level to the new grid, keeps the shape and removes higher multires levels, on multiple threads. Undoable: the undo entry stores the levels before the remesh, and redo runs the same deterministic remesh again. Returns `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes", "snapped_grid", "projected", "holes_filled", "hole_blocks_filled", "removed_higher_levels"}, "levels", "history_bytes", "triangles"}`.
+
+### `subdivide`
+
+No arguments. Resamples the top level at twice its resolution (up to 6 levels and 8192 voxels per unit), makes the new level active and autosaves. Undoable. Returns `{"subdivide": {"from_level", "new_level", "from_res", "new_res", "active_blocks", "memory_bytes", "ms"}, "levels"}`.
+
+### `levels`
+
+No arguments. Returns the multires level stack: `{"active_level", "count", "max_levels", "levels": [{"level", "res", "voxel_size_mm", "active_blocks", "solid_blocks", "memory_bytes", "active"}]}`.
+
+### `set_level`
+
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `level` | integer, required | Level index to make active (0 = base) |
+
+Not undoable; autosaves (the active level is stored in the file). An out-of-range level returns an error. Returns `{"levels", "triangles"}`.
+
+### `delete_higher_levels`
+
+No arguments. Deletes every level above the active one and autosaves. Undoable. Fails with `no higher levels to delete` when the active level is already the top. Returns `{"levels", "undo_depth"}`.
 
 ### `history`
 
@@ -169,8 +193,10 @@ Extract the surface and write OBJ, PLY or STL.
 | `path` | string, required | | Output file |
 | `format` | string | from extension | `obj`, `ply` or `stl` |
 | `normals` | boolean | true | Include vertex normals in OBJ output |
+| `decimate` | number | none | QEM decimation target triangle ratio, 0.01 to 1 (0.5 aims for half the triangles) |
+| `quads` | boolean | false | Write quad-dominant faces (OBJ and PLY only; STL returns an error). Measured 89% of faces became quads on the stone head undecimated and 73% after 0.25 decimation; the rest stay triangles |
 
-Returns `{"output", "format", "bytes", "triangles", "vertices"}`.
+Returns `{"exported", "format", "bytes", "triangles", "vertices", "triangles_before", "quads", "decimate"}`. `triangles` and `vertices` describe the mesh written (after decimation); `triangles_before` is the extracted count; `quads` is the number of 4-sided faces written (0 when `quads` is off or STL).
 
 ### `render_viewport`
 
@@ -228,4 +254,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 16-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 20-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

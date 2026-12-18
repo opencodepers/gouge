@@ -1,6 +1,6 @@
 # Performance
 
-This page records what was measured for v0.2.0 and v0.1.0 on the same machine, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v0.3.0, v0.2.0 and v0.1.0 on the same machine, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
 
 ## Machine
 
@@ -19,7 +19,7 @@ This page records what was measured for v0.2.0 and v0.1.0 on the same machine, w
 
 Mesa lavapipe was installed from Ubuntu noble packages unpacked under the home folder (no apt in the VM) and selected through `VK_ICD_FILENAMES`. All timings are single-run wall-clock or in-process `Instant` measurements on an otherwise idle VM. The VM is shared, so repeat runs differ by up to about 25% (see the ranges below). Treat the numbers as orders of magnitude, not benchmarks.
 
-The v0.1.0 numbers come from the v0.1.0 source built in a separate worktree on the same VM in the same session, run back to back with the v0.2.0 binary.
+The v0.1.0 and v0.2.0 numbers come from the earlier releases built in separate worktrees on the same VM in earlier sessions. The v0.3.0 numbers were measured in a new session on the same VM type (same OS, 2 vCPU, 3.9 GiB RAM, same llvmpipe); the shared VM varies, so compare ranges, not single milliseconds.
 
 ## Method
 
@@ -40,6 +40,79 @@ v0.2.0 changes speed and memory, not the file format (`version 1`) and not the b
    - stone head res 224 after `stone.json`: **574,696** triangles in v0.2.0 (v0.1.0: 579,740), remesh 256: **750,576** triangles (v0.1.0: 757,472).
    The v0.1.0 golden hashes for the small reference scenes do not hit this path and still match in v0.2.0 (`crates/gouge-core/tests/golden.rs`, `crates/gouge-mesh/tests/golden.rs`).
 3. **New documents differ in one header byte string.** The header records the writer version (`0.1.0` or `0.2.0`), so the `.gouge` bytes of a fresh document differ between the two binaries only there. The same document converted to bytes by v0.2.0 with 1, 2 or 4 threads is byte-identical.
+
+## v0.2.0 against v0.3.0
+
+Same machine, same commands, release binaries. v0.3.0 adds multires, remesh polish options, decimation and quad output; the single-level field math and golden hashes did not change.
+
+| Scenario | v0.2.0 | v0.3.0 |
+| --- | --- | --- |
+| Sphere res 1200, `info` after the test stroke: load / extraction | 634.5–749.8 ms / 5,593.0 ms (fresh document: 5,036.1–6,188.8 ms) | 963.3 ms / 3,544.2 ms (13,701,380 triangles, 480.0 MiB) |
+| Sphere res 1200, draw stroke | 5,257.4–5,719.7 ms, 25,269 blocks changed, undo entry 18,948,696 B | 3,973.1 ms, 25,269 blocks changed, undo entry 18,948,696 B |
+| Undo / redo of that stroke | 11.2 ms / 5,570.2 ms | 20.5 ms / 3,657.4 ms |
+| Batch (new, stroke, info, undo, info, redo, info, save) wall time | 30.0 s | 29.5 s |
+| Saved file after the stroke | 491,628,934 B | 491,628,964 B (+30 bytes: version 2 header) |
+| Remesh sphere 600 to 800 | 5,830.7 ms, extraction 2,462.3 ms | 3,790.5 ms, extraction 1,770.7 ms, 6,031,260 triangles |
+| `gouge batch examples/batch/stone-head.json` | 5.3 s, 750,576 triangles | 4,965.8 ms, 750,576 triangles |
+| `gouge batch examples/batch/quickstart.json` | 0.83 s | 0.961 s |
+| Editor `--demo stone --screenshot` 1440 x 900 | about 1.4 s | 1,554 ms |
+| Showcase remesh 64 to 250 v/unit, one smoothing pass, 727,296 triangles | 1,462.0 ms | 968.2 ms (plain), 11,897.1 ms (`--project`) |
+
+The single-level paths perform at the same level as v0.2.0; the run-to-run spread on the shared VM is larger than any difference. The extra 30 bytes in the saved file are the version 2 header fields.
+
+## Multires
+
+Head shape, `gouge new --shape head --res 64`, then `gouge subdivide` twice:
+
+| Level | Resolution | Active blocks | Memory | Subdivide time | Saved file |
+| --- | --- | --- | --- | --- | --- |
+| 0 (base) | 64 v/unit | 582 | 1.6 MiB | — | — |
+| 1 | 128 v/unit | 2,290 | 6.4 MiB | 142.4 ms | 8,410,032 B |
+| 2 | 256 v/unit | 9,146 | 25.6 MiB | 427.9 ms | 35,211,718 B |
+
+- Loading the 3-level file: 63.9 ms; extraction of level 2 (745,452 triangles): 221.2 ms.
+- Stone strokes at level 2 (`examples/strokes/stone.json`, 240 dabs, 11 paths): 2,396 blocks changed, 751,390 triangles, history entry 5.4 MiB, 1,322 ms wall including load and save; saved file 36,391,001 B.
+- Control, same strokes at level 0 as a single-level document: 190 blocks changed, 47,800 triangles, 119 ms wall.
+- Low-level stroke with two higher levels: `set-level 0`, then a 4-dab inflate on the base. 77 base blocks changed; propagation touched the higher levels (level 1: 2,290 to 2,309 blocks; level 2: 9,146 to 9,660 blocks); 9,949.9 ms in the brush JSON (9,086.3 ms in the showcase run), history 2.7 MiB, saved file 36,827,072 B, reload 74.1 ms. The base is 64 v/unit, so the propagated band is large.
+- Memory is the sum of the levels: 1.6 + 6.4 + 25.6 = 33.6 MiB for the 3-level head. Each level shares unchanged block arrays with its parent, which is why the file (35.2 MB) and memory follow the top level more closely than three separate sculpts would.
+
+## Remesh polish
+
+Head 64 v/unit with the stone strokes, `gouge remesh --voxel-size-mm 0.4 --smooth 1` (250 v/unit):
+
+| Options | Remesh time | New active blocks | Triangles | Saved file |
+| --- | --- | --- | --- | --- |
+| plain | 924.9–968.2 ms | 8,928 | 727,296 | 26,160,881 B |
+| `--snap-grid` | 997.6 ms | 8,928 | 727,296 | 26,160,881 B |
+| `--project` | 11,897.1–13,979.3 ms | 8,600 | 727,272 | 25,201,090 B |
+| `--snap-grid --project` | 13,125.6 ms | 8,600 | 727,272 | none measured |
+
+Head 224 v/unit with the stone strokes, `gouge remesh --voxel-size-mm 0.4` with no smoothing: plain 699.4 ms (8,904 blocks, 715,596 triangles); `--project` 3,849.4 ms (8,894 blocks, 715,580 triangles), 5.5 times slower.
+
+- **Snap grid** costs nothing. The origin moves to a whole new voxel and the shape moves by at most half a new voxel per axis. Starter shapes already have origin 0 and res 250 is a whole number of blocks, so the showcase numbers are unchanged; it matters for imported meshes with offset origins. A unit test checks the snapped origin and the half-voxel bound.
+- **Project** costs up to 4 Newton steps, each with a gradient evaluation over 8 corner samples, for every new grid point in the band. On the smoothed 64-to-250 remesh it is 12 to 15 times slower; without smoothing it is 5.5 times slower. Accuracy gain is small: on a lumpy sphere remeshed 96 to 40, the distance from new zero-crossings to the old surface was 9.28e-5 world units plain and 9.27e-5 projected (test `projection_is_deterministic_and_accurate`). The test also checks that the two results differ in bytes and that repeated runs are identical. The two showcase renders (`remesh-project-plain.png`, `remesh-project-projected.png`) look almost identical for the same reason.
+- **Fill holes** flood-fills Empty blocks from the padded border of the block bounding box and marks enclosed components of at most 64 blocks (`--hole-limit`) solid. `holes_filled` was 0 on the stone head and all showcase remeshes; the smooth field has no sealed block cavities. Unit tests fill a sealed cavity with a small limit and leave one that exceeds the limit open; holes smaller than one block (8 voxels) are not detected. Cost is one pass over the bounding box.
+- **Adaptive density is not implemented.** One resolution per level is assumed by the block grid, the resampler and dual contouring. See D-30.
+
+## Decimation and quad-dominant export
+
+Stone head at 224 v/unit after `examples/strokes/stone.json` (574,696 triangles, 287,350 vertices), release binary, 2 threads. Write time is after extraction (extraction itself stayed at 168 to 284 ms):
+
+| Export | Triangles written | Faces as quads | File size | Write time |
+| --- | --- | --- | --- | --- |
+| OBJ plain | 574,696 | — | 42,649,408 B | 262.8 ms |
+| PLY plain | 574,696 | — | 14,367,713 B | 14.9 ms |
+| OBJ `--decimate 0.5` | 287,348 | — | 20,639,844 B | 2,866.4 ms |
+| OBJ `--decimate 0.25` | 143,674 | — | 9,994,190 B | 4,898.2 ms |
+| OBJ `--decimate 0.1` | 57,470 | — | 3,916,198 B | 5,274.6 ms |
+| STL `--decimate 0.25` | 143,674 | — | 7,183,784 B | 4,262.4 ms |
+| OBJ `--quads` | 574,696 | 271,245 of 303,451 faces (89%) | 34,388,442 B | 1,094.9 ms |
+| PLY `--quads` | 574,696 | 271,245 of 303,451 faces (89%) | 11,926,508 B | 844.8 ms |
+| OBJ `--decimate 0.25 --quads` | 143,674 | 60,599 of 83,075 faces (73%) | 8,334,611 B | 4,472.1 ms |
+
+- The decimated OBJ at 0.25 has 143,674 triangles, 25% of the original, and 10.0 MB against 42.6 MB (77% smaller). The cost is time: QEM edge collapse took 4.9 s on this 574k-triangle mesh on 2 vCPU, against 0.26 s to write the plain OBJ.
+- Quad-dominant output writes 4-index faces for paired triangles and 3-index faces for the rest; it does not change the triangle count, only the face count and file size. It is partial output: 89% of faces were quads on the undecimated mesh, 73% after `--decimate 0.25`. STL with `--quads` fails with a clear error.
+- Error bound (test `decimate_closed_sphere_keeps_shape_and_is_deterministic`): a res 32 sphere decimated to 25% stays closed (every edge shared by two faces), keeps its signed volume within 1%, and every new vertex lies within 2.5 mean original edge lengths of an original vertex (about 2.4 voxels at res 32). The result is deterministic and identical across two runs. On an open mesh (a sphere with its cap removed, decimated to 50%), the boundary edge count does not grow and every boundary vertex stays within one original boundary edge length of the original boundary.
 
 ## The 10M+ triangle proof
 
@@ -170,3 +243,10 @@ Triangle count grows with the square of the resolution for a closed surface. Vol
 - **Disk use.** A 1200-voxel document is 447 MiB on disk and a stroke-save is about 469 MiB. Batch workflows that save after every stroke need room for that.
 - **Peak RSS includes the mesh and the GPU staging buffers.** Rendering the 13.7 million triangle mesh peaked at 1.66 GiB in v0.1.0 even though the volume is 458.5 MiB.
 - **Timings vary.** The VM is shared and 2 vCPU; rerun the commands above to get numbers for your own machine.
+- **Multires memory is the sum of levels and base-level strokes are slow.** A 3-level head (64, 128, 256 v/unit) uses 33.6 MiB of volume memory. A low-level stroke propagates to every higher level: a 4-dab stroke on the base took 9.1 to 10.1 s on 2 vCPU. Stroke at the top level instead when the change is fine, and at the base level only when the low form really changes; a faster propagation pass is future work.
+- **Remesh `--project` is expensive and its measured gain is small.** 5.5 times a plain remesh without smoothing and 12 to 15 times with one smoothing pass, for a 9.28e-5 to 9.27e-5 world-unit surface distance change on the test sphere. Use it when a distance-like field near the surface matters more than time.
+- **Adaptive density is not in v0.3.0.** There is one voxel size per level. The roadmap keeps it for a later release.
+- **Quad-dominant output is partial.** 73% to 89% of faces became quads in the measurements; the remaining faces are triangles. STL stays all triangles.
+- **Decimation takes seconds on a half-million-triangle mesh.** 4.9 s for `--decimate 0.25` on 574,696 triangles on 2 vCPU, while plain OBJ writing takes 0.26 s. Decimate for delivery, not in an interactive loop.
+- **A remesh removes higher multires levels.** The undo entry keeps them, so undo restores the stack in-process; the saved file after a remesh has one level.
+- **Old v0.2.0 documents open.** Version 1 files load as one-level documents and are saved as version 2. Version 2 files need v0.3.0 or later.

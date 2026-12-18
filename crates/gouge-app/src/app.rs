@@ -171,6 +171,13 @@ pub struct EditorApp {
     remesh_unit_mm: bool,
     remesh_mm: f32,
     remesh_smooth: u32,
+    remesh_snap_grid: bool,
+    remesh_project: bool,
+    remesh_fill_holes: bool,
+    /// Export decimation target triangle ratio; 1.0 means no decimation.
+    export_decimate: f32,
+    /// Write quad-dominant faces in OBJ and PLY exports.
+    export_quads: bool,
     last_remesh: Option<String>,
     smoke_deadline: Option<Instant>,
     smoke_armed: bool,
@@ -217,6 +224,11 @@ impl EditorApp {
             remesh_unit_mm: false,
             remesh_mm: 100.0 / 192.0,
             remesh_smooth: 0,
+            remesh_snap_grid: false,
+            remesh_project: false,
+            remesh_fill_holes: false,
+            export_decimate: 1.0,
+            export_quads: false,
             last_remesh: None,
             smoke_deadline: None,
             smoke_armed: false,
@@ -417,7 +429,9 @@ impl EditorApp {
         }
     }
 
-    fn export_mesh(&mut self, path: &str, format: &str) {
+    /// Export the current mesh to `path`. Uses the export decimation ratio and the
+    /// quad-dominant option from the inspector (`quads` applies to OBJ and PLY only).
+    pub fn export_mesh(&mut self, path: &str, format: &str) {
         if self.extracting.is_some() {
             self.wait_for_mesh();
         }
@@ -429,21 +443,156 @@ impl EditorApp {
             return;
         };
         let p = std::path::Path::new(path);
-        let result = match format {
-            "ply" => gouge_mesh::write_ply(p, mesh),
-            _ => gouge_mesh::write_obj(p, mesh, true),
+        let before = mesh.triangle_count();
+        let (out_mesh, stats) = if self.export_decimate < 0.999 {
+            let (m, st) = gouge_mesh::decimate_mesh(mesh, self.export_decimate);
+            (m, Some(st))
+        } else {
+            (mesh.clone(), None)
+        };
+        let quads = self.export_quads && format != "stl";
+        let quads_count = if quads {
+            gouge_mesh::quad_faces(&out_mesh, 30.0)
+                .iter()
+                .filter(|f| f.len() == 4)
+                .count()
+        } else {
+            0
+        };
+        let result = if quads {
+            match format {
+                "ply" => gouge_mesh::write_ply_quads(p, &out_mesh, true),
+                _ => gouge_mesh::write_obj_quads(p, &out_mesh, true, true),
+            }
+        } else {
+            match format {
+                "ply" => gouge_mesh::write_ply(p, &out_mesh),
+                _ => gouge_mesh::write_obj(p, &out_mesh, true),
+            }
         };
         match result {
-            Ok(bytes) => self.set_status(
-                StatusKind::Good,
-                format!(
-                    "Exported {} triangles to {path} ({}, {:.1} MiB).",
-                    mesh.triangle_count(),
+            Ok(bytes) => {
+                let mut msg = format!(
+                    "Exported {} triangles to {path} ({}, {:.1} MiB)",
+                    out_mesh.triangle_count(),
                     format.to_uppercase(),
                     bytes as f64 / 1048576.0
-                ),
-            ),
+                );
+                if let Some(st) = stats {
+                    msg.push_str(&format!(", decimated from {}", st.before_triangles));
+                }
+                if quads_count > 0 {
+                    msg.push_str(&format!(", {quads_count} quads"));
+                }
+                let _ = before;
+                msg.push('.');
+                self.set_status(StatusKind::Good, msg);
+            }
             Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Set the remesh polish options (grid snap, detail projection, hole filling).
+    pub fn set_remesh_polish(&mut self, snap_grid: bool, project: bool, fill_holes: bool) {
+        self.remesh_snap_grid = snap_grid;
+        self.remesh_project = project;
+        self.remesh_fill_holes = fill_holes;
+    }
+
+    /// Set the remesh target resolution in voxels per unit (switches the unit to v / unit).
+    pub fn set_remesh_res(&mut self, res: f32) {
+        self.remesh_unit_mm = false;
+        self.remesh_res = res.clamp(20.0, 1024.0);
+        self.remesh_mm = gouge_core::doc::voxel_mm_for_res(self.remesh_res);
+    }
+
+    /// Set export decimation (triangle ratio 0.01..1; 1 = off) and quad-dominant output.
+    pub fn set_export_decimation(&mut self, ratio: f32, quads: bool) {
+        self.export_decimate = ratio.clamp(0.01, 1.0);
+        self.export_quads = quads;
+    }
+
+    /// Active multires level, level count and active resolution, when a document is open.
+    pub fn level_info(&self) -> Option<(usize, usize, f32)> {
+        self.doc
+            .as_ref()
+            .map(|d| (d.active_level(), d.level_count(), d.volume.res))
+    }
+
+    /// Add a multires level at twice the top resolution and make it active.
+    pub fn do_subdivide(&mut self) {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        match doc.subdivide() {
+            Ok(stats) => {
+                self.request_mesh();
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Subdivided to level {} ({:.0} v/unit, {:.3} mm voxels).",
+                        stats.new_level,
+                        stats.new_res,
+                        gouge_core::doc::voxel_mm_for_res(stats.new_res)
+                    ),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Warn, e),
+        }
+    }
+
+    /// Switch the active multires level by `delta` (+1 up, -1 down).
+    pub fn step_level(&mut self, delta: i32) {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        let target = doc.active_level() as i32 + delta;
+        if target < 0 || target as usize >= doc.level_count() {
+            let msg = if delta < 0 {
+                "Already at the base level."
+            } else {
+                "Already at the highest level."
+            };
+            self.set_status(StatusKind::Warn, msg);
+            return;
+        }
+        match doc.set_level(target as usize) {
+            Ok(info) => {
+                self.request_mesh();
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Active level {} of {} ({:.0} v/unit).",
+                        info.active_level,
+                        info.count - 1,
+                        info.levels[info.active_level].res
+                    ),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Warn, e),
+        }
+    }
+
+    /// Delete every multires level above the active one.
+    pub fn do_delete_higher(&mut self) {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        match doc.delete_higher_levels() {
+            Ok(info) => {
+                self.request_mesh();
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Deleted higher levels; {} level(s) remain, active level {}.",
+                        info.count, info.active_level
+                    ),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Warn, e),
         }
     }
 
@@ -469,7 +618,7 @@ impl EditorApp {
         }
     }
 
-    fn do_remesh(&mut self) {
+    pub fn do_remesh(&mut self) {
         let Some(doc) = &mut self.doc else {
             self.set_status(
                 StatusKind::Warn,
@@ -482,12 +631,20 @@ impl EditorApp {
                 res: None,
                 voxel_size_mm: Some(self.remesh_mm.clamp(0.2, 5.0)),
                 smooth: self.remesh_smooth,
+                snap_grid: self.remesh_snap_grid,
+                project: self.remesh_project,
+                fill_holes: self.remesh_fill_holes,
+                hole_limit_blocks: 64,
             }
         } else {
             RemeshOptions {
                 res: Some(self.remesh_res.round().clamp(20.0, 1024.0)),
                 voxel_size_mm: None,
                 smooth: self.remesh_smooth,
+                snap_grid: self.remesh_snap_grid,
+                project: self.remesh_project,
+                fill_holes: self.remesh_fill_holes,
+                hole_limit_blocks: 64,
             }
         };
         let t = Instant::now();
@@ -496,14 +653,35 @@ impl EditorApp {
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 self.remesh_res = stats.new_res;
                 self.remesh_mm = stats.voxel_size_mm;
+                let mut extras = Vec::new();
+                if stats.snapped_grid {
+                    extras.push("snap grid".to_owned());
+                }
+                if stats.projected {
+                    extras.push("project".to_owned());
+                }
+                if self.remesh_fill_holes {
+                    extras.push(format!("fill holes {}", stats.holes_filled));
+                }
+                if stats.removed_higher_levels > 0 {
+                    extras.push(format!(
+                        "removed {} higher level(s)",
+                        stats.removed_higher_levels
+                    ));
+                }
                 let summary = format!(
-                    "{:.0} -> {:.0} v/unit (voxel {:.3} mm), {} blocks, {:.1} MiB, {:.0} ms",
+                    "{:.0} -> {:.0} v/unit (voxel {:.3} mm), {} blocks, {:.1} MiB, {:.0} ms{}",
                     stats.old_res,
                     stats.new_res,
                     stats.voxel_size_mm,
                     stats.new_active_blocks,
                     stats.memory_bytes as f64 / 1048576.0,
-                    ms
+                    ms,
+                    if extras.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", extras.join(", "))
+                    }
                 );
                 self.last_remesh = Some(summary.clone());
                 self.request_mesh();
@@ -1234,10 +1412,80 @@ impl EditorApp {
                     ui.separator();
                     ui.add_space(6.0);
 
+                    // ---- Multires
+                    theme::section_label(ui, "Multires");
+                    ui.add_space(2.0);
+                    let has_doc = self.doc.is_some();
+                    let (active_level, level_count, level_res) = self
+                        .doc
+                        .as_ref()
+                        .map(|d| (d.active_level(), d.level_count(), d.volume.res))
+                        .unwrap_or((0, 1, 0.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Level").size(12.0).color(theme::MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let text = if has_doc {
+                                format!(
+                                    "{} / {}  ·  {:.0} v/unit",
+                                    active_level,
+                                    level_count - 1,
+                                    level_res
+                                )
+                            } else {
+                                "-".to_owned()
+                            };
+                            ui.label(
+                                RichText::new(text)
+                                    .size(12.0)
+                                    .color(theme::TEXT)
+                                    .family(FontFamily::Monospace),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if segment_button(ui, "Subdivide", false)
+                            .on_hover_text("Add a higher level at twice the resolution (undoable).")
+                            .clicked()
+                        {
+                            self.do_subdivide();
+                        }
+                        if segment_button(ui, "Up", false)
+                            .on_hover_text("Make the next higher level active.")
+                            .clicked()
+                        {
+                            self.step_level(1);
+                        }
+                        if segment_button(ui, "Down", false)
+                            .on_hover_text("Make the next lower level active.")
+                            .clicked()
+                        {
+                            self.step_level(-1);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if segment_button(ui, "Delete higher", false)
+                            .on_hover_text("Delete every level above the active one (undoable). A remesh also deletes higher levels.")
+                            .clicked()
+                        {
+                            self.do_delete_higher();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Sculpt at each level; edits on a lower level move the higher levels with it and keep their detail.",
+                        )
+                        .size(11.0)
+                        .color(theme::FAINT),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
                     // ---- Remesh
                     theme::section_label(ui, "Remesh");
                     ui.add_space(2.0);
-                    let has_doc = self.doc.is_some();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Unit").size(12.0).color(theme::MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1335,6 +1583,23 @@ impl EditorApp {
                             .show_value(false)
                             .trailing_fill(true),
                     );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.remesh_snap_grid,
+                        RichText::new("Snap to voxel grid").size(12.0),
+                    )
+                    .on_hover_text("Align the new grid origin to a whole new voxel; moves the shape by at most half a voxel.");
+                    ui.checkbox(
+                        &mut self.remesh_project,
+                        RichText::new("Project detail").size(12.0),
+                    )
+                    .on_hover_text("Project new samples onto the old surface with Newton steps; cost is up to 4 extra field samples per new point.");
+                    ui.checkbox(
+                        &mut self.remesh_fill_holes,
+                        RichText::new("Fill small holes").size(12.0),
+                    )
+                    .on_hover_text("Fill enclosed cavities of at most 64 blocks and mark them solid.");
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::action_button(ui, "refresh-cw", "Remesh", false, has_doc)
@@ -1349,7 +1614,7 @@ impl EditorApp {
                     });
                     ui.label(
                         RichText::new(
-                            "Re-samples the field; detail below the new voxel size is lost.",
+                            "Re-samples the active level and removes higher levels. Detail below the new voxel size is lost.",
                         )
                         .size(11.0)
                         .color(theme::FAINT),
@@ -1399,6 +1664,45 @@ impl EditorApp {
                     ui.separator();
                     ui.add_space(6.0);
 
+                    // ---- Export
+                    theme::section_label(ui, "Export");
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Decimate").size(12.0).color(theme::MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let text = if self.export_decimate >= 0.999 {
+                                "off".to_owned()
+                            } else {
+                                format!("{:.0}% tris", self.export_decimate * 100.0)
+                            };
+                            ui.label(
+                                RichText::new(text)
+                                    .size(12.0)
+                                    .color(theme::TEXT)
+                                    .family(FontFamily::Monospace),
+                            );
+                        });
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut self.export_decimate, 0.05..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .on_hover_text("QEM decimation target ratio for OBJ, PLY and STL exports (boundary and seam aware). 100% = off.");
+                    ui.checkbox(
+                        &mut self.export_quads,
+                        RichText::new("Quad-dominant (OBJ / PLY)").size(12.0),
+                    )
+                    .on_hover_text("Pairs triangles into quads where the pair is nearly planar: about 73% of faces become quads, the rest stay triangles. STL stays triangles.");
+                    ui.label(
+                        RichText::new("Applied to the PLY and Export buttons; STL uses no quads.")
+                            .size(11.0)
+                            .color(theme::FAINT),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
                     // ---- Document
                     theme::section_label(ui, "Document");
                     ui.add_space(4.0);
@@ -1407,6 +1711,15 @@ impl EditorApp {
                         let tris = self.mesh.as_ref().map(|m| m.triangle_count()).unwrap_or(0);
                         let verts = self.mesh.as_ref().map(|m| m.vertex_count()).unwrap_or(0);
                         theme::kv_row(ui, "Resolution", &format!("{:.0} v/unit", stats.res));
+                        theme::kv_row(
+                            ui,
+                            "Multires",
+                            &format!(
+                                "level {} of {}",
+                                doc.active_level(),
+                                doc.level_count() - 1
+                            ),
+                        );
                         theme::kv_row(
                             ui,
                             "Voxel size",

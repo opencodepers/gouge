@@ -2,6 +2,46 @@
 
 All notable changes to Gouge are recorded here. The format follows Keep a Changelog and the project uses semantic versioning.
 
+## [0.3.0] - 2026-12-18
+
+Multires and remesh polish. Sculpt coarse, step up for detail, step back down without losing it; remesh can snap, project and fill holes; exports can be decimated and written quad-dominant. The `.gouge` format is now version 2 and version 1 files still open.
+
+### Added
+
+- **Multires levels** (`gouge-core`): `SculptDoc` keeps a stack of complete sparse levels (`levels[0]` base, each higher level doubles the resolution; at most 6 levels and 8192 voxels per unit). `subdivide()`, `set_level(n)`, `delete_higher_levels()`, `levels_info()`, `level_count()`, `active_level()`; `volume` always equals the active level. A lower-level change propagates its low-frequency delta to every higher level, so detail sculpted high up survives stepping down and back up. Undo/redo records the level; undoing a lower-level stroke restores the propagated blocks on all higher levels; a remesh removes higher levels and undo restores them; `set_level` is not an undo step.
+- **`.gouge` format version 2**: JSON header with `levels: [{res, origin, solid, blocks, masks}]` and `active_level`, payload per level. Version 1 files open as one-level documents and save back as version 2. Future versions are rejected with a message naming the supported versions.
+- **Remesh polish** (`RemeshOptions`): `snap_grid` (origin on a whole new voxel, shape moves at most half a voxel), `project` (up to 4 Newton steps onto the old zero level set, deterministic), `fill_holes` with `hole_limit_blocks` (default 64; enclosed Empty block cavities of that size or smaller become solid). New remesh stats: `snapped_grid`, `projected`, `holes_filled`, `hole_blocks_filled`, `removed_higher_levels`.
+- **Export decimation**: `gouge_mesh::decimate_mesh` (deterministic QEM edge collapse, boundary and seam aware with weight-100 constraint planes), `--decimate <ratio>` in the CLI, `decimate` in MCP and an Export slider in the editor. Works for OBJ, PLY and STL.
+- **Quad-dominant output**: `gouge_mesh::quad_faces`, `write_obj_quads`, `write_ply_quads`; `--quads` in the CLI, `quads` in MCP, a toggle in the editor. Partial: 89% of faces on the stone head became quads undecimated, 73% after 0.25 decimation; STL with quads is an error. Export JSON adds `triangles_before`, `quads`, `decimate` and `write_ms`.
+- **CLI**: `subdivide`, `levels`, `set-level`, `delete-higher`; `remesh --snap-grid --project --fill-holes --hole-limit`; `export --decimate --quads`; `info` adds `active_level` and `level_count`.
+- **MCP**: 4 new tools (`subdivide`, `levels`, `set_level`, `delete_higher_levels`, 20 in total), new `remesh` and `export_mesh` arguments, `active_level`/`level_count` in `sculpt_info`. Server version `0.3.0`.
+- **Editor**: Multires section (active level `N / M`, Subdivide, Up, Down, Delete higher), Remesh checkboxes (Snap to voxel grid, Project detail, Fill small holes), Export section (Decimate slider, Quad-dominant toggle for OBJ/PLY), level row in Document. Meridian look unchanged.
+- **Tests**: `crates/gouge-core/tests/v03.rs` (5 tests: level round trip, detail across down/up with propagation, subdivide/delete/remesh truncation with undo/redo and limits, snap/fill/determinism, projection determinism and accuracy), `crates/gouge-mesh/tests/decimate.rs` and `quads.rs` (5 tests), a headless editor input test for the new controls, new CLI and MCP tests. 66 tests in total.
+- **Showcase and docs**: `assets/showcase/multires-low.png`, `multires-high.png`, `multires-high-after-low.png`, `remesh-project-plain.png`, `remesh-project-projected.png` and a retaken `editor.png`; rewritten [PERFORMANCE.md](PERFORMANCE.md) with v0.2.0 against v0.3.0 numbers; D-28 to D-32 in [DECISIONS.md](DECISIONS.md); SPEC, CLI, MCP and README updated.
+
+### Changed
+
+- **Measured against v0.2.0 on the same VM** (2 vCPU, llvmpipe): the res 1200 draw stroke took 3.97 s (v0.2.0: 5.26 to 5.72 s), undo 20.5 ms (11.2 ms), redo 3.66 s (5.57 s), remesh 600 to 800 3.79 s (5.83 s), stone-head batch 4.97 s (5.3 s), quickstart 0.96 s (0.83 s), editor screenshot 1.55 s (about 1.4 s). The saved 3-level stone head is 36.4 MB.
+- **Saved files grow by the format change**: the res 1200 sphere after its stroke is 491,628,964 bytes (v0.2.0: 491,628,934 bytes).
+- **Remesh costs more with `--project`**: 5.5 times a plain remesh without smoothing (699 ms to 3,849 ms at 224 to 250 v/unit) and 12 to 15 times with one smoothing pass (about 0.97 s to 11.9 s at 64 to 250). Measured surface accuracy gain is small (9.28e-5 to 9.27e-5 world units on a lumpy sphere 96 to 40).
+- **Decimation is slower than writing triangles**: on the 574,696-triangle stone head, `--decimate 0.25` took 4.9 s of write time and cut the OBJ from 42.6 MB to 10.0 MB (143,674 triangles); `--decimate 0.1` gave 57,470 triangles, 3.9 MB.
+
+### Known limitations
+
+- **Adaptive remesh density is not implemented.** The block grid, resampler and dual contouring assume one resolution per level. Listed for a later release.
+- **Quad output is partial.** 73% to 89% of faces became quads; the rest stay triangles. Not an all-quad mesh and not retopology.
+- **Multires propagation is slow at the base level.** A 4-dab inflate on the base of a 3-level head took about 9.1 to 10.1 s on 2 vCPU (77 base blocks changed; the two higher levels also grew). High-level strokes are not affected.
+- **Hole filling only sees holes of at least one block (8 voxels) and at most 64 blocks by default.** No holes were found on the smooth showcase sculpts.
+- **`--snap-grid` is a no-op for starter shapes** because their origin is already zero; it matters for imported meshes with an offset origin.
+- Windowed interaction, native file dialogs on a live desktop, hardware GPU performance and the macOS/Windows binaries are still unverified on the build VM. History is in memory only.
+
+### Measured in this release
+
+- Multires head 64 -> 128 -> 256: subdivide 142 ms then 428 ms; blocks 582, 2,290, 9,146; memory 1.6, 6.4, 25.6 MiB; 3-level file 35.2 MB saved, 63.9 ms to load. Stone strokes at level 2: 2,396 blocks, 240 dabs, 751,390 triangles, 1.32 s wall. Base stroke with propagation: 9.95 s.
+- Remesh polish on head 64 + stone to 250 v/unit with one smoothing pass: plain 925 to 968 ms, snap 998 ms, project 11.9 to 14.0 s, snap+project 13.1 s; all 727,272 to 727,296 triangles.
+- Decimation on the stone head (574,696 triangles): 0.5 -> 287,348 triangles and 20.6 MB OBJ in 2.9 s; 0.25 -> 143,674 triangles and 10.0 MB in 4.9 s; 0.1 -> 57,470 triangles and 3.9 MB in 5.3 s. Quads on the undecimated mesh: 271,245 quads of 303,451 faces (89%).
+- 66 tests pass; format and clippy are clean.
+
 ## [0.2.0] - 2026-12-18
 
 Speed and feel. Faster and lighter sculpting at high resolution, a more native desktop editor, remesh in millimetres with seam smoothing, and matching CLI and MCP options. The `.gouge` format stays version 1 and older files open.

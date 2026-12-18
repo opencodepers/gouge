@@ -38,8 +38,16 @@ enum Commands {
     Info(InfoArgs),
     /// Apply sculpt brush strokes from a JSON spec or inline points
     Brush(BrushArgs),
-    /// Resample the volume to a new resolution
+    /// Resample the active level to a new resolution
     Remesh(RemeshArgs),
+    /// Add a higher multires level at twice the top level resolution
+    Subdivide(LevelReadArgs),
+    /// Show the multires level stack and the active level
+    Levels(LevelReadArgs),
+    /// Switch the active multires level (0 = base)
+    SetLevel(SetLevelArgs),
+    /// Delete every multires level above the active one
+    DeleteHigher(LevelReadArgs),
     /// Voxelize an OBJ mesh into a new .gouge document
     Import(ImportArgs),
     /// Export the extracted mesh as OBJ, PLY or STL
@@ -133,6 +141,38 @@ struct RemeshArgs {
     /// Light Laplacian smoothing passes after resampling, 0 to 4 (softens seams, softens detail)
     #[arg(long, default_value_t = 0)]
     smooth: u32,
+    /// Snap the new grid origin to a whole new voxel (moves the shape by at most half a new voxel)
+    #[arg(long)]
+    snap_grid: bool,
+    /// Project new samples onto the old surface with up to 4 Newton steps (keeps detail sharper;
+    /// costs extra field samples per new grid point)
+    #[arg(long)]
+    project: bool,
+    /// Fill small enclosed holes (at most --hole-limit blocks each) and mark them solid
+    #[arg(long)]
+    fill_holes: bool,
+    /// Largest hole in blocks that --fill-holes fills (default 64)
+    #[arg(long, value_name = "BLOCKS")]
+    hole_limit: Option<usize>,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct LevelReadArgs {
+    path: PathBuf,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SetLevelArgs {
+    path: PathBuf,
+    /// Level index to make active (0 = base)
+    #[arg(long, value_name = "N")]
+    level: usize,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -167,6 +207,12 @@ struct ExportArgs {
     /// Omit vertex normals from OBJ output
     #[arg(long)]
     no_normals: bool,
+    /// QEM decimation target triangle ratio, 0.01 to 1 (for example 0.5 halves the triangles)
+    #[arg(long, value_name = "RATIO")]
+    decimate: Option<f32>,
+    /// Write quad-dominant faces (OBJ and PLY only; about 73% of faces become quads, STL stays triangles)
+    #[arg(long)]
+    quads: bool,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -290,6 +336,8 @@ fn mesh_info_json(doc: &SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms: f64
         "voxel_size_mm": gouge_core::doc::voxel_mm_for_res(stats.res),
         "mm_per_unit": gouge_core::MM_PER_UNIT,
         "symmetry_x": doc.symmetry_x,
+        "active_level": doc.active_level(),
+        "level_count": doc.level_count(),
         "undo_depth": doc.undo_depth(),
         "redo_depth": doc.redo_depth(),
         "threads": gouge_core::threads::count(),
@@ -332,6 +380,10 @@ fn print_info_text(info: &Value) {
         );
     }
     println!("symmetry_x: {}", info["symmetry_x"]);
+    println!(
+        "levels: {} (active {})",
+        info["level_count"], info["active_level"]
+    );
     println!(
         "blocks: {} active, {} solid, {} mask",
         info["volume"]["active_blocks"],
@@ -544,12 +596,145 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn levels_json(doc: &SculptDoc) -> Value {
+    serde_json::to_value(doc.levels_info()).unwrap_or(Value::Null)
+}
+
+fn print_levels_text(info: &Value) {
+    println!(
+        "levels: {} (active level {} of {}, max {})",
+        info["count"],
+        info["active_level"],
+        info["count"].as_u64().unwrap_or(1).saturating_sub(1),
+        info["max_levels"]
+    );
+    if let Some(levels) = info["levels"].as_array() {
+        for l in levels {
+            println!(
+                "  level {}: {:.0} v/unit (voxel {:.3} mm), {} active blocks, {:.1} MiB{}",
+                l["level"],
+                l["res"].as_f64().unwrap_or(0.0),
+                l["voxel_size_mm"].as_f64().unwrap_or(0.0),
+                l["active_blocks"],
+                l["memory_bytes"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0),
+                if l["active"].as_bool().unwrap_or(false) {
+                    "  <- active"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+}
+
+fn cmd_levels(args: LevelReadArgs) -> Result<(), String> {
+    let doc = load_doc(&args.path)?;
+    let info = levels_json(&doc);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
+        );
+    } else {
+        print_levels_text(&info);
+    }
+    Ok(())
+}
+
+fn cmd_subdivide(args: LevelReadArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let t = Instant::now();
+    let stats = doc.subdivide()?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let bytes = save_doc(&doc, &args.path)?;
+    let info = levels_json(&doc);
+    if args.json {
+        let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+        v["ms"] = json!(ms);
+        v["saved_bytes"] = json!(bytes);
+        v["levels"] = info;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Subdivided level {} ({:.0} v/unit) -> level {} ({:.0} v/unit), {} active blocks, {:.1} MiB in {:.1} ms",
+            stats.from_level,
+            stats.from_res,
+            stats.new_level,
+            stats.new_res,
+            stats.active_blocks,
+            stats.memory_bytes as f64 / (1024.0 * 1024.0),
+            ms
+        );
+        println!("active level: {}", doc.active_level());
+        println!("Saved {}", args.path.display());
+    }
+    Ok(())
+}
+
+fn cmd_set_level(args: SetLevelArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.set_level(args.level)?;
+    let bytes = save_doc(&doc, &args.path)?;
+    let value = levels_json(&doc);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "levels": value,
+                "triangles": gouge_mesh::extract_mesh(&doc.volume).triangle_count(),
+                "saved_bytes": bytes
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Active level: {} of {} ({:.0} v/unit)",
+            info.active_level,
+            info.count - 1,
+            info.levels[info.active_level].res
+        );
+        println!("Saved {}", args.path.display());
+    }
+    Ok(())
+}
+
+fn cmd_delete_higher(args: LevelReadArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.delete_higher_levels()?;
+    let bytes = save_doc(&doc, &args.path)?;
+    let value = levels_json(&doc);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "levels": value,
+                "saved_bytes": bytes
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Deleted higher levels; {} level(s) remain, active level {}",
+            info.count, info.active_level
+        );
+        println!("Saved {}", args.path.display());
+    }
+    Ok(())
+}
+
 fn cmd_remesh(args: RemeshArgs) -> Result<(), String> {
     let mut doc = load_doc(&args.path)?;
     let opts = RemeshOptions {
         res: args.res,
         voxel_size_mm: args.voxel_size_mm,
         smooth: args.smooth,
+        snap_grid: args.snap_grid,
+        project: args.project,
+        fill_holes: args.fill_holes,
+        hole_limit_blocks: args.hole_limit.unwrap_or(0),
     };
     if opts.res.is_none() && opts.voxel_size_mm.is_none() {
         return Err("pass --res (voxels per unit) or --voxel-size-mm".to_owned());
@@ -587,6 +772,15 @@ fn cmd_remesh(args: RemeshArgs) -> Result<(), String> {
             stats.new_active_blocks,
             stats.memory_bytes as f64 / (1024.0 * 1024.0),
             doc.history_bytes()
+        );
+        println!(
+            "options: snap_grid={} project={} fill_holes={} (holes filled {}, blocks {}), higher levels removed {}",
+            stats.snapped_grid,
+            stats.projected,
+            opts.fill_holes,
+            stats.holes_filled,
+            stats.hole_blocks_filled,
+            stats.removed_higher_levels
         );
         println!(
             "triangles: {} (vertices {})",
@@ -668,14 +862,22 @@ fn cmd_export(args: ExportArgs) -> Result<(), String> {
             .unwrap_or_default(),
     };
     let t = Instant::now();
-    let bytes = gouge_mcp::export_with_format(&args.output, &mesh, &format, !args.no_normals)?;
+    let export_opts = gouge_mcp::ExportOptions {
+        normals: !args.no_normals,
+        decimate: args.decimate,
+        quads: args.quads,
+    };
+    let outcome = gouge_mcp::export_with_options(&args.output, &mesh, &format, &export_opts)?;
     let write_ms = t.elapsed().as_secs_f64() * 1000.0;
     let out = json!({
         "output": args.output.display().to_string(),
         "format": format,
-        "bytes": bytes,
-        "triangles": mesh.triangle_count(),
-        "vertices": mesh.vertex_count(),
+        "bytes": outcome.bytes,
+        "triangles": outcome.triangles_after,
+        "triangles_before": outcome.triangles_before,
+        "vertices": outcome.vertices,
+        "quads": outcome.quads,
+        "decimate": args.decimate,
         "extraction_ms": extraction_ms,
         "write_ms": write_ms
     });
@@ -686,11 +888,26 @@ fn cmd_export(args: ExportArgs) -> Result<(), String> {
         );
     } else {
         println!(
-            "Exported {} triangles and {} vertices to {} ({format}, {bytes} bytes)",
-            mesh.triangle_count(),
-            mesh.vertex_count(),
-            args.output.display()
+            "Exported {} triangles and {} vertices to {} ({format}, {} bytes)",
+            outcome.triangles_after,
+            outcome.vertices,
+            args.output.display(),
+            outcome.bytes
         );
+        if outcome.triangles_before != outcome.triangles_after {
+            println!(
+                "decimated: {} -> {} triangles (ratio {})",
+                outcome.triangles_before,
+                outcome.triangles_after,
+                args.decimate.unwrap_or(1.0)
+            );
+        }
+        if outcome.quads > 0 {
+            println!(
+                "quad-dominant faces written: {} (the other faces stay triangles)",
+                outcome.quads
+            );
+        }
         println!(
             "extraction_ms: {:.1}, write_ms: {:.1}",
             extraction_ms, write_ms
@@ -923,6 +1140,22 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .and_then(Value::as_f64)
                         .map(|v| v as f32),
                     smooth: step.get("smooth").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    snap_grid: step
+                        .get("snap_grid")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    project: step
+                        .get("project")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    fill_holes: step
+                        .get("fill_holes")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    hole_limit_blocks: step
+                        .get("hole_limit_blocks")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize,
                 };
                 if opts.res.is_none() && opts.voxel_size_mm.is_none() {
                     return Err(step_no(
@@ -943,6 +1176,78 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     stats.new_active_blocks,
                     t.elapsed().as_secs_f64() * 1000.0,
                     d.history_bytes()
+                );
+                if opts.snap_grid || opts.project || opts.fill_holes {
+                    println!(
+                        "[{index}] remesh options snap_grid={} project={} fill_holes={} holes_filled={} removed_higher_levels={}",
+                        stats.snapped_grid,
+                        stats.projected,
+                        opts.fill_holes,
+                        stats.holes_filled,
+                        stats.removed_higher_levels
+                    );
+                }
+            }
+            "subdivide" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let t = Instant::now();
+                let stats = d.subdivide().map_err(step_no)?;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] subdivide {} -> {} new_level={} res={} active_blocks={} ms={:.1}",
+                    stats.from_level,
+                    stats.new_level,
+                    stats.new_level,
+                    stats.new_res,
+                    stats.active_blocks,
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            "set_level" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let level = step
+                    .get("level")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| step_no("\"level\" is required".to_owned()))?
+                    as usize;
+                let info = d.set_level(level).map_err(step_no)?;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] set_level active={} res={}",
+                    info.active_level, info.levels[info.active_level].res
+                );
+            }
+            "delete_higher" | "delete_higher_levels" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let info = d.delete_higher_levels().map_err(step_no)?;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] delete_higher levels={} active={}",
+                    info.count, info.active_level
+                );
+            }
+            "levels" => {
+                let d = doc
+                    .as_ref()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let info = d.levels_info();
+                println!(
+                    "[{index}] levels count={} active={} resolutions={:?}",
+                    info.count,
+                    info.active_level,
+                    d.level_resolutions()
                 );
             }
             "history_budget" => {
@@ -1048,13 +1353,24 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                 };
                 let t = Instant::now();
                 let mesh = gouge_mesh::extract_mesh(&d.volume);
-                let bytes =
-                    gouge_mcp::export_with_format(&full, &mesh, &format, true).map_err(step_no)?;
+                let opts = gouge_mcp::ExportOptions {
+                    normals: true,
+                    decimate: step
+                        .get("decimate")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32),
+                    quads: step.get("quads").and_then(Value::as_bool).unwrap_or(false),
+                };
+                let outcome = gouge_mcp::export_with_options(&full, &mesh, &format, &opts)
+                    .map_err(step_no)?;
                 println!(
-                    "[{index}] export {} triangles to {} ({format}, {bytes} bytes) in {:.1} ms",
-                    mesh.triangle_count(),
+                    "[{index}] export {} -> {} triangles, {} quads, {bytes} bytes to {} ({format}) in {:.1} ms",
+                    outcome.triangles_before,
+                    outcome.triangles_after,
+                    outcome.quads,
                     full.display(),
-                    t.elapsed().as_secs_f64() * 1000.0
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    bytes = outcome.bytes
                 );
             }
             "info" => {
@@ -1177,6 +1493,10 @@ fn main() {
         Commands::Info(a) => cmd_info(a),
         Commands::Brush(a) => cmd_brush(a),
         Commands::Remesh(a) => cmd_remesh(a),
+        Commands::Subdivide(a) => cmd_subdivide(a),
+        Commands::Levels(a) => cmd_levels(a),
+        Commands::SetLevel(a) => cmd_set_level(a),
+        Commands::DeleteHigher(a) => cmd_delete_higher(a),
         Commands::Import(a) => cmd_import(a),
         Commands::Export(a) => cmd_export(a),
         Commands::Render(a) => cmd_render(a),
