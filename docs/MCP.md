@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `0.5.0` |
+| Server version | `0.6.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 46 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 48 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -250,6 +250,33 @@ All mutating tools autosave when the document has a path, are undoable where the
 - `render_viewport` adds `view` and returns `view` and `vertex_color`.
 - `export_mesh` adds `color`; `sculpt_info` adds paint info (`painted`, `painted_cells`, `color_blocks`, `cells`, `color`).
 
+### Blockout tools (v0.6.0)
+
+#### `blockout`
+
+Builds a coarse base volume from a prompt or an image. When no document is open it creates one (named by `name`, default the preset name or `blockout`; optional `path` saves it and makes edits autosave there). When a document is open it adds the blockout as a new active subtool in one undo step. Refine the result with the existing tools (`remesh`, `apply_stroke`, `paint_color`, `mask_*`, subtool tools).
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `prompt` | string | none | Text prompt for the offline grammar (or the hosted provider) |
+| `image` | string | none | PNG, PGM or BMP silhouette/grey image (offline) |
+| `provider` | `"stability"` | none | Optional hosted provider for a text prompt; off by default; needs `GOUGE_STABILITY_KEY`; rejects `image` |
+| `seed` | integer | 0 | Prompt variation and hosted request seed |
+| `res` | number | 96 | Voxels per world unit, 8 to 512 |
+| `smooth` | integer | 1 | Smoothing passes, 0 to 4 |
+| `mirror_x` | boolean | false | Mirror image blockout across X = 0 |
+| `depth_scale` | number | 0.45 | Full thickness at depth 1 as a fraction of the largest image side, (0, 4] |
+| `name` | string | preset / `blockout` | New document or subtool name |
+| `path` | string | none | Optional `.gouge` path for a new document |
+
+Exactly one of `prompt`, `image` or `provider` + `prompt` is required. Returns JSON: `method` (`prompt`, `image` or `provider`), `preset`, `prompt`, `seed`, `res`, `smooth`, `mirrored`, `depth_scale`, `image_width`, `image_height`, `bounds_min`, `bounds_max`, `bounds_size`, `bounds {min, max}`, `active_blocks`, `solid_blocks`, `blocks`, `cells` (active blocks x 512), `triangles`, `vertices`, `added_subtool`, `path`, `active_subtool`, `undo_depth`, `blockout_ms`, `ms`. Errors: `blockout: pass \`prompt\`, \`image\` or \`provider\` with \`prompt\`.`, `blockout: cannot read image ...`, `blockout: image file has a .png name but no PNG signature`, `hosted provider: no API key found. Set GOUGE_STABILITY_KEY ...`, `hosted provider: network request failed: ...`, `blockout: unknown provider 'x' (supported: stability).`
+
+Example: `{"name": "blockout", "arguments": {"prompt": "mushroom house", "seed": 7, "res": 48, "smooth": 1}}`, then `{"name": "remesh", "arguments": {"res": 64}}`, then `{"name": "apply_stroke", "arguments": {"brush": "draw", "points": [[0.0, 0.5, 0.0]], "radius": 0.15}}`.
+
+#### `list_blockout_presets`
+
+No arguments. Returns `presets` (10 objects `{name, prompt}`), `providers` (`["stability"]`), `provider_key_env` (`GOUGE_STABILITY_KEY`), `provider_url_env` (`GOUGE_PROVIDER_URL`), `default_provider_url` (the Stability AI stable-image core endpoint) and `offline_default: true`.
+
 ## Example session
 
 ```json
@@ -287,4 +314,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 46-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 48-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

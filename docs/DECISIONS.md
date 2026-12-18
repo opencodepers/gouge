@@ -357,3 +357,39 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** `grow_mask` now builds a local map of only the blocks it may touch instead of cloning and scanning the whole block map each step, giving 79 to 117 ms per step on the res-256 sphere (v0.4.0: 550.5 ms). Split-by-polygroup voxelization now scatters triangles to target blocks in parallel and scans one band instead of two, giving 57.99 s against 84.30 s at res 192. Low-level multires propagation was not changed and stays slow. Split is still slow (over 55 s) and its cut edge is blocky; both are stated as limits.
 
 **Why.** These two were simple local fixes with measurable wins; propagation and the split's voxelized cut need larger redesigns and were left as documented limits rather than risky rewrites.
+
+## D-47: Offline prompt-to-shape uses a curated shape grammar, not a trained model
+
+**Context.** v0.6.0 needs offline text-prompt blockout with no network, no key and no large weight download. The build VM is a 4-vCPU CPU-only box.
+
+**Decision.** Use a curated, keyword-driven shape grammar in `gouge-core/src/blockout.rs` with 10 hand-built recipes (`mushroom-house`, `dragon-skull`, `round-vase`, `robot-torso`, `stone-tower`, `wooden-boat`, `old-tree`, `chair`, `table-lamp`, `creature`) and a deterministic hash-driven fallback of six abstract families. Recipes are smooth unions and smooth subtractions of ellipsoids, rounded boxes, capsules and tori, sampled directly into the sparse SDF. A seed applies a small non-uniform scale so the same prompt with different seeds changes proportions while staying recognisable.
+
+**Why not a neural text-to-shape model.** No small permissively licensed text-to-SDF model fits in a Rust binary without new runtimes, weights and a GPU; shipping one would break the no-Python, small-binary and offline-first constraints and could not be benchmarked honestly on 4 vCPUs. A grammar is deterministic, inspectable, fast (about 88 to 168 ms for 62k to 82k triangles at res 96 on the build VM) and testable for real prompt-to-prompt difference.
+
+**Consequences.** Arbitrary language is not understood: unknown prompts get abstract forms, and recognised prompts are coarse, smooth, seam-free volumes meant for hand sculpting, not finished assets. Tests prove the four named prompts differ in bounds, volume fraction, active blocks and silhouette IoU (under 0.62); see `crates/gouge-core/tests/v06.rs`.
+
+## D-48: Image blockout is silhouette inflation with contrast depth, not 3D reconstruction
+
+**Context.** A sketch or image must become a coarse volume offline from a single PNG, PGM or BMP on a CPU-only VM.
+
+**Decision.** Decode the image, derive a foreground mask (alpha if present, else pixels differing from the border tone) and a 0..1 depth map from luminance contrast, compute a 2D chamfer signed distance, and inflate into a rounded slab: `max(sdf2d, |z| - half_thickness)` with half-thickness scaled by `depth_scale`, depth^0.7 and a rim factor over 0.14 world units. Largest image side = 1 world unit; X mirror takes the max of left/right partners in mask and depth before the distance transform; smoothing reuses the existing Laplacian passes. Format decoding is hand-written for PGM and uncompressed BMP plus the existing `png` 0.17 crate, keeping the dependency surface small.
+
+**Consequences.** This is single-view inflation, not multi-view or monocular-depth reconstruction. Depth is a heuristic, not metric; thin islands, holes and sharp concavities are approximate; the result is a good starting blockout for brushes, not a faithful 3D scan. Tests check mask coverage, world width, thickness limit, mirror symmetry and smoothing on checked-in fixtures.
+
+## D-49: Optional hosted provider uses Stability AI with env-only key and mock-tested request path
+
+**Context.** Hosted providers are optional in v0.6.0. The user asked for a key-based image or text to depth/volume path that is off by default.
+
+**Decision.** Use a single provider name, `stability`, posting a multipart request to the Stability AI stable-image core endpoint (`https://api.stability.ai/v2beta/stable-image/generate/core`) with `Authorization: Bearer <key>` from `GOUGE_STABILITY_KEY`, `prompt`, `output_format=png`, `aspect_ratio=1:1` and `seed`, via `ureq` 2 with rustls. `GOUGE_PROVIDER_URL` overrides the endpoint. The returned PNG goes through the same offline image inflater, so the hosted path adds a text-to-image step only. The key is read from the environment, never printed, logged or saved; errors name the missing env var, HTTP status or transport failure without echoing the key; responses are capped at 32 MiB. Offline is the default everywhere; the provider is never contacted unless `--provider stability` / `provider: "stability"` / the editor Hosted checkbox is chosen.
+
+**Why Stability.** It is an image API with a documented multipart text-to-image endpoint and PNG output that fits the existing image inflater without a second model runtime. No provider account or key was available on the build VM.
+
+**Consequences and honesty.** A live Stability call is **not verified**. Tests prove the request shape, bearer header, prompt and seed fields, PNG decoding, missing-key error, closed-port network error and that the key never appears in stdout/stderr or the saved document, against a local mock HTTP server in `crates/gouge-cli/tests/cli.rs`. If Stability changes its endpoint or form fields, the default URL or form body needs an update. Hosted image-to-volume is not offered; only local PNG/PGM/BMP images are used for image blockout.
+
+## D-50: Blockout lives in the Subtools tab and adds a subtool with one undo step
+
+**Context.** The editor inspector had five equal-width tabs at 1440 x 900. A sixth tab made the labels overlap in the headless screenshot (`BlockoutTopologySubtools`), so adding a tab would break the 900 px layout rule.
+
+**Decision.** Keep the five tabs and put a **Blockout** section at the top of the Subtools tab, with prompt, optional image path, seed, resolution, smooth passes, Mirror X, Hosted (Stability), Run blockout and a result line. With no document open, Run blockout starts a new document (camera fitted, no undo entry). With a document open, it calls `add_subtool`, which is one undo step and makes the new blockout the active subtool. CLI and MCP follow the same rule: missing output document = new document; existing document = new active subtool.
+
+**Consequences.** The Blockout controls sit with the subtool list, which is a natural home for "make a new subtool", and the tab row and 900 px layout are unchanged. The hosted checkbox is a real control but a live hosted call from the editor was not made; the CLI mock test and core provider path cover the logic.

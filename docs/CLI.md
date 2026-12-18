@@ -23,6 +23,7 @@ Commands:
   insert-mesh  Insert a starter shape or OBJ mesh into the active level
   import  Voxelize an OBJ mesh into a new .gouge document
   export  Export the extracted mesh as OBJ, PLY or STL
+  blockout  Build a coarse base volume from a text prompt or sketch/image
   render  Render the sculpt to a PNG with the wgpu viewport renderer
   batch   Run a JSON batch script of steps in one process
   mcp     Run the built-in MCP server over stdio
@@ -35,7 +36,7 @@ Global options:
 
 Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. Errors go to stderr as `error: <message>`.
 
-`gouge --version` prints `gouge 0.5.0`.
+`gouge --version` prints `gouge 0.6.0`.
 
 ## World space and the `.gouge` format
 
@@ -427,6 +428,63 @@ Masks surface cells whose concave curvature exceeds `--threshold` in inverse wor
 
 Inserts a starter shape (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or a saved OBJ mesh into the active level at world position `--at` (default 0,0,0). `--size` scales the largest source dimension to that many world units (omit to keep the source size); `--rotation` is XYZ Euler in degrees; `--mirror-x` also inserts a copy mirrored across X = 0. The source is voxelized on the active grid and min-unioned into the level (undo step one). By default the level is then remeshed at the same resolution with detail projection (`--no-remesh` skips it; it is undo step two and drops masks, polygroups, colour and higher levels on the active level, which undo restores). JSON: `source`, `mirrored`, `scale`, `target_res`, `merged_active_blocks`, `remesh` (the join remesh stats object, or `null` with `--no-remesh`), `ms`, `triangles`, `active_blocks`. Undoable.
 
+## Blockout (v0.6.0)
+
+### `gouge blockout <PATH> (--prompt TEXT | --image FILE | --provider stability --prompt TEXT) [options]`
+
+Builds a coarse base volume from a text prompt or a sketch/image and writes a `.gouge` v4 document. Offline by default: the prompt grammar and the image inflater use no network and need no API key.
+
+```
+gouge blockout <PATH>
+  --prompt TEXT          Text prompt for the offline shape grammar (or the hosted provider)
+  --image FILE           PNG, PGM or BMP silhouette or grey image (local files only, offline)
+  --provider stability   Optional hosted provider for a text prompt; needs GOUGE_STABILITY_KEY
+  --seed N               Seed for prompt variation and hosted requests (default 0)
+  --res V                Voxels per world unit, 8 to 512 (default 96)
+  --smooth N             Smoothing passes, 0 to 4 (default 1)
+  --mirror-x             Mirror the image blockout across X = 0
+  --depth-scale F        Full thickness at depth 1 as a fraction of the largest image side (default 0.45)
+  --name NAME            Subtool name (default: preset name, "image blockout" or "hosted blockout")
+  --json                 Print JSON instead of text
+```
+
+- **New path:** creates a new document with a "base" subtool holding the blockout. Document name is `--name` or the file stem.
+- **Existing path:** loads that document and adds the blockout as a new active subtool (one undo step, the same as `add_subtool`). Pass `--name` to set the subtool name.
+- **Prompt mode:** keywords pick one of 10 presets: `mushroom house` (mushroom-house), `dragon skull` (dragon-skull), `round vase with handles` (round-vase), `robot torso` (robot-torso), `stone tower` (stone-tower), `wooden boat` (wooden-boat), `old tree` (old-tree), `chair`, `table lamp` (table-lamp), `small creature` (creature). Unknown prompts use a deterministic hash-driven form. Same prompt, seed, res and smooth give the same volume.
+- **Image mode:** the largest image dimension maps to 1 world unit; the foreground is the alpha channel or the pixels that differ from the border tone; grey-level contrast inside gives depth. `--depth-scale` sets full thickness, `--smooth` rounds the rim, `--mirror-x` mirrors mask and depth about the image centre. Depth scale must be greater than 0 and at most 4.
+- **Provider mode:** `--provider stability --prompt TEXT` sends a multipart request to the Stability AI stable-image core endpoint (`GOUGE_PROVIDER_URL` overrides it) with `GOUGE_STABILITY_KEY` from the environment. The key is never printed, logged or written to the document. Missing key, HTTP errors and network failures exit 1 with a clear message. Provider mode rejects `--image`; image blockout stays offline.
+
+JSON fields: `path`, `method` (`prompt`, `image`, `provider`), `preset`, `prompt`, `seed`, `res`, `smooth`, `mirrored`, `depth_scale`, `image_width`, `image_height`, `bounds_min`, `bounds_max`, `bounds_size`, `active_blocks`, `solid_blocks`, `blocks`, `cells` (active blocks x 512), `memory_bytes`, `triangles`, `added_subtool`, `blockout_ms` (grammar/inflation time), `extract_ms`, `total_ms` (and `ms` = `blockout_ms`).
+
+Example:
+
+```bash
+gouge blockout mushroom.gouge --prompt "mushroom house" --seed 7 --res 96 --smooth 1
+gouge brush mushroom.gouge --brush draw --points="-0.24,0.28,0.32;0.22,0.29,0.33" --radius 0.085 --strength 0.65
+gouge paint mushroom.gouge --color "#c24a32" --radius 0.24 --points="-0.16,0.36,0.28;0.16,0.36,0.28"
+gouge blockout mushroom.gouge --image examples/blockout/mushroom.png --res 64 --depth-scale 0.45 --mirror-x
+```
+
+### Batch step `blockout`
+
+```json
+{"cmd": "blockout", "prompt": "mushroom house", "seed": 0, "res": 96, "smooth": 1, "out": "out/mushroom.gouge"}
+{"cmd": "blockout", "prompt": "dragon skull", "res": 64, "name": "skull"}
+{"cmd": "blockout", "image": "examples/blockout/tower.pgm", "res": 64, "mirror_x": true, "depth_scale": 0.4}
+{"cmd": "blockout", "provider": "stability", "prompt": "wooden boat", "res": 64}
+```
+
+Fields: `prompt`, `image` (resolved from the script folder), `provider`, `seed` (default 0), `res` (default 96), `smooth` (default 1), `mirror_x` (default false), `depth_scale` (default 0.45), `name`, `out`. With no document open the step creates one; with a document open it adds a new active subtool. `out` saves and sets the current path. Prints `[i] blockout <method> preset='<preset>' <name> blocks=<n> cells=<n> triangles=<n> added_subtool=<bool> ms=<t>`.
+
+### Errors (v0.6.0 blockout)
+
+- `blockout: pass --prompt <text>, --image <file> or --provider stability --prompt <text>` when neither is given, and `pass exactly one of --prompt or --image` when both are given.
+- `blockout: cannot read image '<path>': ...` for a missing or unreadable image; a failed blockout does not create or change a document.
+- `blockout: image file has a .png name but no PNG signature` (same for `.pgm` and `.bmp`), `unsupported image format (expected PNG, PGM or BMP)`.
+- `image silhouette is empty: no foreground pixels found`, `image has no visible shape: all pixels are one tone`, `blockout: depth scale must be between 0 and 4`.
+- `hosted provider: no API key found. Set GOUGE_STABILITY_KEY ...` and `hosted provider: network request failed: ...`.
+- `blockout: --res must be between 8 and 512 voxels per unit`, `blockout: --smooth must be 0 to 4 passes`, `blockout: unknown provider '<name>' (supported: stability)`.
+
 ## `gouge mcp`
 
 Runs the Model Context Protocol server on stdin and stdout. See [MCP.md](MCP.md).
@@ -449,4 +507,4 @@ gouge-editor --version
 - `--smoke-test` opens the windowed editor, keeps it open for 8 seconds and closes it. CI runs it under Xvfb (`windowed-smoke` job) and checks that the window was mapped.
 - Without `--screenshot`, the app opens a native window with the wgpu backend. Open, Save, Import and Export use the native file dialogs (`rfd`; on Linux through the XDG desktop portal). Drop a `.gouge` document or an `.obj` mesh onto the window to open it.
 - Mesh extraction runs on a worker thread while the viewport keeps drawing. A spinner chip in the viewport and "Extracting mesh" in the status bar show when it is busy. Left-drag strokes only compute the dabs that are new. Until the new mesh arrives you see the mesh from before the stroke.
-- The inspector has a **Multires** section (active level readout `level / highest · v/unit`, Subdivide, Up, Down, Delete higher), a **Remesh** section (voxels per unit or millimetres, 0 to 3 smoothing passes, Snap to voxel grid, Project detail, Fill small holes, last-remesh summary) and an **Export** section (Decimate slider 5% to 100%, off at 100%, and a Quad-dominant toggle for OBJ and PLY). The PLY and Export buttons use these export settings. The document panel shows the level, voxel size in mm, undo memory and the last extraction time. Invalid level steps (Up at the top, Down at the base, Delete higher with no higher level) report in the status bar.
+- The **Subtools** tab starts with a **Blockout** section (v0.6.0: prompt, optional image path, seed, resolution, smooth passes, Mirror X, Hosted (Stability), Run blockout, preset hint, result line with bounds/blocks/cells/triangles) above the subtool list. Run blockout starts a new document when none is open, or adds a new active subtool to the open document as one undo step. The inspector has a **Multires** section (active level readout `level / highest · v/unit`, Subdivide, Up, Down, Delete higher), a **Remesh** section (voxels per unit or millimetres, 0 to 3 smoothing passes, Snap to voxel grid, Project detail, Fill small holes, last-remesh summary) and an **Export** section (Decimate slider 5% to 100%, off at 100%, and a Quad-dominant toggle for OBJ and PLY). The PLY and Export buttons use these export settings. The document panel shows the level, voxel size in mm, undo memory and the last extraction time. Invalid level steps (Up at the top, Down at the base, Delete higher with no higher level) report in the status bar.

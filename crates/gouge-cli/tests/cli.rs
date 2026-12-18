@@ -1,9 +1,13 @@
 //! CLI integration tests: spawn the real `gouge` binary and check end-to-end behaviour.
 
 use serde_json::{json, Value};
+use std::io::Read;
 use std::io::Write;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_gouge");
 
@@ -493,7 +497,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 46);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 48);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);
@@ -1263,5 +1267,443 @@ fn v05_paint_mask_insert_and_view_commands() {
     assert!(out.contains("pick colour"), "{out}");
     assert!(info(&batch_doc)["paint"]["painted"].as_bool().unwrap());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn blockout_fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/blockout")
+        .join(name)
+}
+
+fn run_with_env(args: &[&str], envs: &[(&str, &str)], remove: &[&str]) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args);
+    for key in remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("spawn gouge")
+}
+
+#[test]
+fn v06_blockout_cli_prompt_image_batch_and_errors() {
+    let dir = tmp_dir("v06-blockout");
+    let doc = dir.join("mushroom.gouge");
+    let d = doc.to_str().unwrap();
+
+    // Offline prompt blockout creates a new .gouge document.
+    let cli = run_json(&[
+        "blockout",
+        d,
+        "--prompt",
+        "mushroom house",
+        "--seed",
+        "7",
+        "--res",
+        "48",
+        "--smooth",
+        "1",
+        "--json",
+    ]);
+    let (vol, binfo) = gouge_core::prompt_blockout("mushroom house", 7, 48.0, 1).unwrap();
+    assert_eq!(cli["method"], "prompt");
+    assert_eq!(cli["preset"], "mushroom-house");
+    assert_eq!(cli["seed"], 7);
+    assert_eq!(cli["added_subtool"], false);
+    assert_eq!(
+        cli["active_blocks"].as_u64().unwrap() as usize,
+        binfo.active_blocks
+    );
+    assert_eq!(cli["cells"].as_u64().unwrap() as usize, binfo.cells());
+    for k in 0..3 {
+        let got = cli["bounds_min"][k].as_f64().unwrap() as f32;
+        let want = binfo.bounds_min.unwrap()[k];
+        assert!((got - want).abs() < 1e-4, "bounds_min[{k}] {got} vs {want}");
+    }
+    let tris = cli["triangles"].as_u64().unwrap() as usize;
+    assert_eq!(tris, gouge_mesh::extract_mesh(&vol).triangle_count());
+    assert!(tris > 100);
+    assert!(cli["blockout_ms"].as_f64().unwrap() > 0.0);
+    assert!(doc.exists());
+    assert_eq!(info(&doc)["triangles"].as_u64().unwrap() as usize, tris);
+
+    // Text output also works and reports the same result.
+    let text_doc = dir.join("vase.gouge");
+    let text = run_ok(&[
+        "blockout",
+        text_doc.to_str().unwrap(),
+        "--prompt",
+        "round vase with handles",
+        "--res",
+        "40",
+        "--smooth",
+        "2",
+    ]);
+    assert!(text.contains("round-vase"), "{text}");
+    assert!(text.contains("new document"), "{text}");
+    assert!(text.contains("triangles:"), "{text}");
+    assert!(text.contains("bounds:"), "{text}");
+
+    // Existing file: the blockout becomes a new active subtool.
+    let added = run_json(&[
+        "blockout",
+        d,
+        "--prompt",
+        "robot torso",
+        "--res",
+        "48",
+        "--smooth",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(added["added_subtool"], true);
+    assert_eq!(added["preset"], "robot-torso");
+    let st = run_json(&["subtools", d, "--json"]);
+    assert_eq!(st["count"], 2);
+    assert_eq!(st["active"], 1);
+    assert_eq!(st["subtools"][1]["name"], "robot-torso");
+    assert_eq!(info(&doc)["active_subtool"], 1);
+
+    // Image blockout offline, with mirror and depth scaling.
+    let img_doc = dir.join("mushroom-image.gouge");
+    let img = run_json(&[
+        "blockout",
+        img_doc.to_str().unwrap(),
+        "--image",
+        blockout_fixture("mushroom.png").to_str().unwrap(),
+        "--res",
+        "48",
+        "--smooth",
+        "1",
+        "--mirror-x",
+        "--depth-scale",
+        "0.4",
+        "--json",
+    ]);
+    assert_eq!(img["method"], "image");
+    assert_eq!(img["preset"], "image");
+    assert_eq!(img["mirrored"], true);
+    assert_eq!(img["image_width"], 64);
+    assert_eq!(img["image_height"], 64);
+    assert!((img["depth_scale"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+    assert!(img["triangles"].as_u64().unwrap() > 100);
+    assert!(img["bounds_size"][2].as_f64().unwrap() <= 0.42);
+    let named = run_json(&[
+        "blockout",
+        img_doc.to_str().unwrap(),
+        "--image",
+        blockout_fixture("tower.pgm").to_str().unwrap(),
+        "--res",
+        "32",
+        "--name",
+        "tower sketch",
+        "--json",
+    ]);
+    assert_eq!(named["added_subtool"], true);
+    let st = run_json(&["subtools", img_doc.to_str().unwrap(), "--json"]);
+    assert_eq!(st["count"], 2);
+    assert_eq!(st["subtools"][0]["name"], "base");
+    assert_eq!(st["subtools"][1]["name"], "tower sketch");
+
+    // Batch steps: create from prompt, add prompt, add image, refine with brush and remesh.
+    let batch = dir.join("blockout-batch.json");
+    let batch_doc = dir.join("batch-blockout.gouge");
+    let script = json!({
+        "steps": [
+            {"cmd": "blockout", "prompt": "mushroom house", "seed": 3, "res": 32, "smooth": 1, "out": batch_doc},
+            {"cmd": "blockout", "prompt": "dragon skull", "res": 32, "smooth": 0},
+            {"cmd": "blockout", "image": blockout_fixture("diamond.bmp"), "res": 32, "mirror_x": true},
+            {"cmd": "remesh", "res": 32},
+            {"cmd": "brush", "brush": "draw", "points": [[0.0, 0.0, 0.0], [0.05, 0.0, 0.0]], "radius": 0.2, "strength": 0.4}
+        ]
+    });
+    std::fs::write(&batch, serde_json::to_string_pretty(&script).unwrap()).unwrap();
+    let out = run_ok(&["batch", batch.to_str().unwrap()]);
+    assert!(
+        out.contains("blockout prompt preset='mushroom-house'"),
+        "{out}"
+    );
+    assert!(
+        out.contains("blockout prompt preset='dragon-skull'"),
+        "{out}"
+    );
+    assert!(out.contains("blockout image preset='image'"), "{out}");
+    assert!(out.contains("added_subtool=true"), "{out}");
+    assert!(out.contains("remesh 32 -> 32"), "{out}");
+    let bst = run_json(&["subtools", batch_doc.to_str().unwrap(), "--json"]);
+    assert_eq!(bst["count"], 3);
+    assert!(bst["subtools"][2]["name"]
+        .as_str()
+        .unwrap()
+        .contains("image"));
+
+    // Error cases.
+    let bad_doc = dir.join("never.gouge");
+    let out = run(&[
+        "blockout",
+        bad_doc.to_str().unwrap(),
+        "--image",
+        dir.join("missing.png").to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("cannot read image"), "stderr: {err}");
+    assert!(
+        !bad_doc.exists(),
+        "a failed blockout must not write a document"
+    );
+
+    let junk = dir.join("junk.png");
+    std::fs::write(&junk, b"this is not a png").unwrap();
+    let out = run(&[
+        "blockout",
+        bad_doc.to_str().unwrap(),
+        "--image",
+        junk.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        err.contains("no PNG signature") || err.contains("PNG"),
+        "stderr: {err}"
+    );
+
+    let out = run(&["blockout", bad_doc.to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pass --prompt"));
+    let out = run(&[
+        "blockout",
+        bad_doc.to_str().unwrap(),
+        "--prompt",
+        "cat",
+        "--image",
+        blockout_fixture("mushroom.png").to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exactly one"));
+    let out = run(&[
+        "blockout",
+        bad_doc.to_str().unwrap(),
+        "--prompt",
+        "cat",
+        "--provider",
+        "nope",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown provider"));
+    let out = run(&[
+        "blockout",
+        bad_doc.to_str().unwrap(),
+        "--prompt",
+        "cat",
+        "--smooth",
+        "9",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--smooth"));
+    assert!(!bad_doc.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v06_blockout_provider_missing_key_and_network_errors() {
+    let dir = tmp_dir("v06-provider-errors");
+    let doc = dir.join("hosted.gouge");
+    // No key: clear error, no network attempt, no document written.
+    let out = run_with_env(
+        &[
+            "blockout",
+            doc.to_str().unwrap(),
+            "--prompt",
+            "mushroom house",
+            "--provider",
+            "stability",
+            "--res",
+            "32",
+        ],
+        &[],
+        &["GOUGE_STABILITY_KEY", "GOUGE_PROVIDER_URL"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("no API key"), "stderr: {err}");
+    assert!(err.contains("GOUGE_STABILITY_KEY"), "stderr: {err}");
+    assert!(err.contains("offline"), "stderr: {err}");
+    assert!(!doc.exists());
+
+    // Network failure: a key is set, the endpoint is a closed local port.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let url = format!("http://127.0.0.1:{port}/generate");
+    let secret = "sk-test-NETWORK-secret-77c1";
+    let out = run_with_env(
+        &[
+            "blockout",
+            doc.to_str().unwrap(),
+            "--prompt",
+            "mushroom house",
+            "--provider",
+            "stability",
+            "--res",
+            "32",
+        ],
+        &[
+            ("GOUGE_STABILITY_KEY", secret),
+            ("GOUGE_PROVIDER_URL", &url),
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(err.contains("network request failed"), "stderr: {err}");
+    assert!(
+        !err.contains(secret) && !stdout.contains(secret),
+        "key leaked: {err}"
+    );
+    assert!(!doc.exists());
+
+    // Hosted provider with an image is rejected: local image blockout is offline.
+    let out = run_with_env(
+        &[
+            "blockout",
+            doc.to_str().unwrap(),
+            "--image",
+            blockout_fixture("mushroom.png").to_str().unwrap(),
+            "--prompt",
+            "x",
+            "--provider",
+            "stability",
+        ],
+        &[],
+        &["GOUGE_STABILITY_KEY", "GOUGE_PROVIDER_URL"],
+    );
+    assert!(!out.status.success());
+    assert!(!doc.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v06_blockout_provider_against_local_mock_server() {
+    let dir = tmp_dir("v06-provider-mock");
+    let doc = dir.join("hosted-ok.gouge");
+    let png = std::fs::read(blockout_fixture("mushroom.png")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    for line in head.lines() {
+                        if let Some(v) = line.strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(h) = header_end {
+                if buf.len() >= h + content_len {
+                    break;
+                }
+            }
+        }
+        let h = header_end.unwrap_or(buf.len());
+        let req_head = String::from_utf8_lossy(&buf[..h]).to_string();
+        let body = String::from_utf8_lossy(&buf[h..]).to_string();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png.len()
+        );
+        let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+        let _ = std::io::Write::write_all(&mut stream, &png);
+        let _ = std::io::Write::flush(&mut stream);
+        (req_head, body)
+    });
+    let secret = "sk-test-MOCK-secret-3b9e-DO-NOT-LEAK";
+    let url = format!("http://127.0.0.1:{port}/v2beta/stable-image/generate/core");
+    let out = run_with_env(
+        &[
+            "blockout",
+            doc.to_str().unwrap(),
+            "--prompt",
+            "mushroom house tower",
+            "--provider",
+            "stability",
+            "--seed",
+            "42",
+            "--res",
+            "32",
+            "--smooth",
+            "1",
+            "--json",
+        ],
+        &[
+            ("GOUGE_STABILITY_KEY", secret),
+            ("GOUGE_PROVIDER_URL", &url),
+        ],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        !stdout.contains(secret) && !stderr.contains(secret),
+        "the API key must never be printed"
+    );
+    let v: Value = serde_json::from_str(&stdout).expect("json");
+    assert_eq!(v["method"], "provider");
+    assert_eq!(v["preset"], "stability");
+    assert_eq!(v["prompt"], "mushroom house tower");
+    assert_eq!(v["seed"], 42);
+    assert_eq!(v["image_width"], 64);
+    assert_eq!(v["image_height"], 64);
+    assert!(v["triangles"].as_u64().unwrap() > 100);
+    let saved = std::fs::read(&doc).unwrap();
+    assert!(
+        !saved.windows(secret.len()).any(|w| w == secret.as_bytes()),
+        "the API key must never be written into a document"
+    );
+    let (req, body) = server.join().unwrap();
+    let req_lower = req.to_ascii_lowercase();
+    assert!(
+        req_lower.contains(&format!(
+            "authorization: bearer {}",
+            secret.to_ascii_lowercase()
+        )),
+        "request must carry the bearer key: {req}"
+    );
+    assert!(req_lower.contains("multipart/form-data"), "{req}");
+    assert!(
+        body.contains("name=\"prompt\"") && body.contains("mushroom house tower"),
+        "{body}"
+    );
+    assert!(
+        body.contains("name=\"seed\"") && body.contains("42"),
+        "{body}"
+    );
+    assert!(
+        body.contains("name=\"output_format\"") && body.contains("png"),
+        "{body}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

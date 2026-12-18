@@ -6,12 +6,16 @@
 
 use gouge_core::brush::BrushKind;
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
-use gouge_core::{build_shape, load_doc, save_doc, BrushParams, Falloff, SHAPE_NAMES};
+use gouge_core::{
+    build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout, provider_blockout,
+    save_doc, BlockoutInfo, BrushParams, Falloff, PROMPT_PRESETS, SHAPE_NAMES,
+};
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Newest protocol revision this server implements.
@@ -73,6 +77,8 @@ pub fn tool_names() -> Vec<&'static str> {
         "pick_color",
         "mask_by_cavity",
         "insert_mesh",
+        "blockout",
+        "list_blockout_presets",
     ]
 }
 
@@ -486,6 +492,30 @@ pub fn tool_definitions() -> Value {
                     "remesh_join": {"type": "boolean", "default": true}
                 }
             }
+        },
+        {
+            "name": "blockout",
+            "description": "Build a coarse base volume (blockout) for hand sculpting. Pass `prompt` for the offline text-prompt shape grammar, or `image` for an offline PNG/PGM/BMP silhouette or grey image (silhouette inflation with depth scaling, optional X mirror, smoothing). `provider`:\"stability\" sends the prompt to the optional hosted Stability AI image API (needs the GOUGE_STABILITY_KEY environment variable; off by default). Creates a new document when none is open (optional `path` saves it); with a document open it adds a new active subtool as one undo step. Returns bounds, cells, blocks, triangles and timing. Refine the result with the existing tools (remesh, apply_stroke, paint_color, mask tools, subtools).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "Text prompt for the offline grammar (or the hosted provider)."},
+                    "image": {"type": "string", "description": "Path to a PNG, PGM or BMP silhouette or grey image (local files only, offline)."},
+                    "provider": {"type": "string", "enum": ["stability"], "description": "Optional hosted provider for a text prompt; off by default."},
+                    "seed": {"type": "integer", "default": 0, "minimum": 0, "description": "Seed for prompt variation and hosted requests."},
+                    "res": {"type": "number", "default": 96, "description": "Voxels per world unit for the coarse blockout (8 to 512)."},
+                    "smooth": {"type": "integer", "default": 1, "minimum": 0, "maximum": 4, "description": "Smoothing passes after building."},
+                    "mirror_x": {"type": "boolean", "default": false, "description": "Mirror the image blockout across X = 0."},
+                    "depth_scale": {"type": "number", "default": 0.45, "description": "Full thickness at depth 1 as a fraction of the largest image side."},
+                    "name": {"type": "string", "description": "New document or subtool name (default: preset name or 'blockout')."},
+                    "path": {"type": "string", "description": "Optional .gouge path for a new document created by this call."}
+                }
+            }
+        },
+        {
+            "name": "list_blockout_presets",
+            "description": "List the built-in blockout prompt presets (name and example prompt) and the optional hosted provider contract.",
+            "inputSchema": {"type": "object", "properties": {}}
         }
     ]);
     if let (Some(a), Some(b)) = (tools.as_array_mut(), more.as_array()) {
@@ -1305,6 +1335,131 @@ impl Server {
                 }
                 Ok(v)
             }
+            "blockout" => {
+                let prompt = args.get("prompt").and_then(Value::as_str);
+                let image = args.get("image").and_then(Value::as_str);
+                let provider = args.get("provider").and_then(Value::as_str);
+                let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(0);
+                let res = args.get("res").and_then(Value::as_f64).unwrap_or(96.0) as f32;
+                let smooth = args.get("smooth").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let mirror_x = args
+                    .get("mirror_x")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let depth_scale = args
+                    .get("depth_scale")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.45) as f32;
+                if !(res.is_finite() && (8.0..=512.0).contains(&res)) {
+                    return Err(
+                        "blockout: `res` must be between 8 and 512 voxels per unit.".to_owned()
+                    );
+                }
+                if smooth > 4 {
+                    return Err("blockout: `smooth` must be 0 to 4 passes.".to_owned());
+                }
+                let t = Instant::now();
+                let (vol, info): (gouge_core::Volume, BlockoutInfo) = if let Some(provider) =
+                    provider
+                {
+                    if !provider.eq_ignore_ascii_case("stability") {
+                        return Err(format!(
+                            "blockout: unknown provider '{provider}' (supported: stability)."
+                        ));
+                    }
+                    if image.is_some() {
+                        return Err("blockout: `provider` is only for text prompts; local image blockout is offline.".to_owned());
+                    }
+                    let prompt =
+                        prompt.ok_or_else(|| "blockout: `provider` needs `prompt`.".to_owned())?;
+                    let (vol, info, _img) =
+                        provider_blockout(prompt, seed, res, smooth, depth_scale, mirror_x)?;
+                    (vol, info)
+                } else {
+                    match (prompt, image) {
+                        (Some(prompt), None) => prompt_blockout(prompt, seed, res, smooth)?,
+                        (None, Some(image)) => {
+                            let img = load_blockout_image(Path::new(image))
+                                .map_err(|e| format!("blockout: {e}"))?;
+                            image_blockout(&img, res, depth_scale, smooth, mirror_x)?
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(
+                                "blockout: pass exactly one of `prompt` or `image`.".to_owned()
+                            )
+                        }
+                        (None, None) => {
+                            return Err(
+                                "blockout: pass `prompt`, `image` or `provider` with `prompt`."
+                                    .to_owned(),
+                            )
+                        }
+                    }
+                };
+                let blockout_ms = t.elapsed().as_secs_f64() * 1000.0;
+                let explicit = args.get("name").and_then(Value::as_str);
+                let name = if let Some(n) = explicit {
+                    n.to_owned()
+                } else if info.method == "prompt" {
+                    info.preset.clone()
+                } else if info.method == "provider" {
+                    "hosted blockout".to_owned()
+                } else {
+                    "image blockout".to_owned()
+                };
+                let added_subtool = self.doc.is_some();
+                if let Some(d) = self.doc.as_mut() {
+                    d.add_subtool(&name, vol, "clay")?;
+                } else {
+                    self.doc = Some(SculptDoc::new(name, vol));
+                    self.path = args.get("path").and_then(Value::as_str).map(PathBuf::from);
+                }
+                self.autosave()?;
+                let doc = self
+                    .doc
+                    .as_ref()
+                    .ok_or_else(|| "No document is open after blockout.".to_owned())?;
+                let mesh = gouge_mesh::extract_mesh(&doc.volume);
+                Ok(json!({
+                    "method": info.method,
+                    "preset": info.preset,
+                    "prompt": info.prompt,
+                    "seed": info.seed,
+                    "res": info.res,
+                    "smooth": info.smooth,
+                    "mirrored": info.mirrored,
+                    "depth_scale": info.depth_scale,
+                    "image_width": info.image_width,
+                    "image_height": info.image_height,
+                    "bounds_min": info.bounds_min,
+                    "bounds_max": info.bounds_max,
+                    "bounds_size": info.bounds_size,
+                    "bounds": info.bounds_min.zip(info.bounds_max).map(|(lo, hi)| json!({"min": lo, "max": hi})),
+                    "active_blocks": info.active_blocks,
+                    "solid_blocks": info.solid_blocks,
+                    "blocks": info.active_blocks + info.solid_blocks,
+                    "cells": info.cells(),
+                    "triangles": mesh.triangle_count(),
+                    "vertices": mesh.vertex_count(),
+                    "added_subtool": added_subtool,
+                    "path": self.path.as_ref().map(|p| p.display().to_string()),
+                    "active_subtool": doc.active_subtool(),
+                    "undo_depth": doc.undo_depth(),
+                    "blockout_ms": blockout_ms,
+                    "ms": blockout_ms
+                }))
+            }
+            "list_blockout_presets" => Ok(json!({
+                "presets": PROMPT_PRESETS
+                    .iter()
+                    .map(|(name, prompt)| json!({"name": name, "prompt": prompt}))
+                    .collect::<Vec<_>>(),
+                "providers": gouge_core::provider::PROVIDERS,
+                "provider_key_env": gouge_core::PROVIDER_KEY_ENV,
+                "provider_url_env": gouge_core::PROVIDER_URL_ENV,
+                "default_provider_url": gouge_core::provider::STABILITY_URL,
+                "offline_default": true
+            })),
             "list_brushes" => Ok(json!({
                 "brushes": BrushKind::ALL.iter().map(|b| b.name()).collect::<Vec<_>>(),
                 "falloffs": Falloff::ALL.iter().map(|f| f.name()).collect::<Vec<_>>(),

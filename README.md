@@ -10,12 +10,12 @@ Rust and wgpu. Native on Linux, macOS and Windows, with a headless CLI and a bui
 <p align="center">
   <a href="https://github.com/opencodepers/gouge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/opencodepers/gouge/ci.yml?branch=main&style=flat-square&label=ci&labelColor=141415&color=F4F4F5" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F4F4F5?style=flat-square&labelColor=141415" alt="MIT license"></a>
-  <a href="https://github.com/opencodepers/gouge/releases/tag/v0.5.0"><img src="https://img.shields.io/badge/version-v0.5.0-F4F4F5?style=flat-square&labelColor=141415" alt="Version v0.5.0"></a>
+  <a href="https://github.com/opencodepers/gouge/releases/tag/v0.6.0"><img src="https://img.shields.io/badge/version-v0.6.0-F4F4F5?style=flat-square&labelColor=141415" alt="Version v0.6.0"></a>
   <img src="https://img.shields.io/badge/rust-1.100.1%20tested-F4F4F5?style=flat-square&labelColor=141415" alt="Tested with Rust 1.100.1">
   <img src="https://img.shields.io/badge/platforms-linux%20%7C%20macOS%20%7C%20windows-F4F4F5?style=flat-square&labelColor=141415" alt="Platforms: Linux, macOS, Windows">
 </p>
 
-> **v0.5.0 is the paint and masks release.** Surfaces now carry **polypaint** (per-cell colour stored in the document, painted with colour brushes, filled by surface or by polygroup, picked, cleared) and the viewport renders colour: switch between **clay**, **painted**, **mask** and **polygroup** views. The protection mask is drawn as a blue overlay and can be grown, shrunk, inverted, cleared, masked by polygroup or **masked by cavity curvature**. **Insert mesh** drops a starter shape or a saved OBJ into the active level with position, size, rotation and X mirror, and remeshes the join. OBJ and PLY export carry vertex colour; STL has no colour. The `.gouge` format is version 4 and version 1, 2 and 3 files still open. **Layer-like morph targets are not built** in this release; they stay planned. Split by polygroup was made faster but is still slow and blocky (58.0 s at res 192), insert with remesh is slow on dense levels (4.7 to 7.5 s), and low-level multires propagation was not fixed. The windowed desktop app, hardware GPU performance and macOS/Windows binaries could not be run on the build VM and are marked unverified below.
+> **v0.6.0 is the AI-to-base-sculpt release (offline first).** Turn a **text prompt**, a **sketch** or an **image** into a coarse base volume (blockout) and keep sculpting with the existing brushes, masks, polypaint and subtools. The offline prompt path is a curated **shape grammar** with 10 presets (`mushroom house`, `dragon skull`, `round vase with handles`, `robot torso`, `stone tower`, `wooden boat`, `old tree`, `chair`, `table lamp`, `small creature`) plus deterministic fallback forms; the same prompt and seed give the same volume. The offline image path reads **PNG, PGM or BMP** silhouettes/grey images and inflates them with depth scaling, optional X mirror and smoothing. A blockout becomes the active subtool of a `.gouge` v4 document in one undo step. An optional **hosted provider** (Stability AI, key from `GOUGE_STABILITY_KEY`) is off by default and was tested only against a local mock server; no live provider call was made without a key. New in the CLI, MCP (48 tools) and editor (Blockout section in the Subtools tab). Morph targets are still not built, split/join remesh and low-level multires limits from v0.5.0 are unchanged, and the windowed desktop app, hardware GPU timings and macOS/Windows binaries remain unverified below.
 
 ## What it is
 
@@ -28,11 +28,37 @@ The same engine powers four front ends:
 | `gouge-core` | library | Sparse voxel/SDF volume, multires level stack, subtools, polygroups, masks, polypaint, cavity masks, insert mesh, brushes, strokes, symmetry, undo/redo, remesh polish, `.gouge` format v4, starter shapes |
 | `gouge-mesh` | library | Dual-contouring extraction with colour/mask/group attributes, normals, view colour modes, QEM decimation (plain and weighted), quad-dominant pairing, curvature/guide retopology, split by polygroup, merged subtool extraction, OBJ/PLY/STL export with vertex colour, OBJ import, voxelization |
 | `gouge-render` | library | wgpu viewport renderer: orbit camera, clay/stone/terracotta/graphite materials with optional vertex colour, studio floor, optional wireframe overlay, PNG output on software Vulkan |
-| `gouge-app` | `gouge-editor` | Desktop editor (eframe/egui 0.31 + wgpu 24): viewport, inspector tabs (Sculpt, Paint, Topology, Subtools, Export), view switch, colour brushes and palette, masks, insert mesh, multires, remesh polish, retopology, subtools, file dialogs, headless `--screenshot` |
+| `gouge-app` | `gouge-editor` | Desktop editor (eframe/egui 0.31 + wgpu 24): viewport, inspector tabs (Sculpt, Paint, Topology, Subtools, Export), Blockout section in Subtools, view switch, colour brushes and palette, masks, insert mesh, multires, remesh polish, retopology, subtools, file dialogs, headless `--screenshot` |
 | `gouge-cli` | `gouge` | Headless commands: `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `groups`, `group-*`, `mask-*`, `paint`, `paint-fill`, `paint-clear`, `pick-color`, `insert-mesh`, `subtools`, `subtool-*`, `import`, `export`, `render`, `batch`, `mcp` |
-| `gouge-mcp` | library | Built-in Model Context Protocol server over stdio (46 tools) |
+| `gouge-mcp` | library | Built-in Model Context Protocol server over stdio (48 tools) |
 
 ## Showcase
+
+### v0.6.0 blockout images (script `scripts/build-blockout-showcase.sh`)
+
+![Mushroom house blockout from the offline prompt grammar](examples/renders/v06-mushroom-blockout.png)
+
+*Prompt blockout: `gouge blockout mushroom.gouge --prompt "mushroom house" --seed 7 --res 96 --smooth 1`, rendered at 1200 x 1200 with clay material. The grammar builds a domed cap with a chimney, a thick stem, two window bumps, a door and a base step as one smooth signed-distance union (72,704 triangles).*
+
+![The same mushroom blockout after brush strokes and polypaint](examples/renders/v06-mushroom-refined.png)
+
+*The same generated volume after real sculpting on the blockout: draw passes raised a ridge around the front of the cap and a band on top, an inflate stroke thickened the stem, a smooth pass softened the cap edge, and polypaint coloured the cap red, the stem pale and the door dark (72,784 triangles, painted view).*
+
+![Dragon skull blockout from the offline prompt grammar](examples/renders/v06-dragon-skull-blockout.png)
+
+*`gouge blockout --prompt "dragon skull" --res 96 --smooth 1` in stone material: cranium, snout, lower jaw, brow ridges, cheeks and two swept horns, with subtracted eye sockets, nostrils and a mouth gap (62,356 triangles). It shows a different prompt producing a clearly different volume from the mushroom house.*
+
+![Mushroom silhouette image inflated into a blockout](examples/renders/v06-image-mushroom-blockout.png)
+
+*Image blockout from the checked-in 64 x 64 `examples/blockout/mushroom.png` silhouette (`gouge blockout --image ... --res 96 --smooth 1 --depth-scale 0.45`), terracotta material. The silhouette is inflated into a rounded slab with the cap thicker than the stem; the blocky rim is the coarse res-96 voxel grid, ready for remeshing or brushes (26,220 triangles).*
+
+![Asymmetric arrow image mirrored across X](examples/renders/v06-image-arrow-mirrored.png)
+
+*`gouge blockout --image examples/blockout/arrow.png --res 96 --smooth 1 --depth-scale 0.45 --mirror-x`: the asymmetric arrow PNG is mirrored across X = 0, so the inflated slab is symmetric left to right (17,532 triangles).*
+
+![Editor Blockout section on the Subtools tab](examples/renders/v06-editor-blockout.png)
+
+*The editor after opening the refined mushroom: the **Blockout** section sits at the top of the **Subtools** tab with the prompt, image path hint, seed, resolution, smooth passes, Mirror X, Hosted (Stability), the **Run blockout** button and the preset hint, above the subtool list. The five-tab row is unchanged. The stored prompt shows "mushroom house" because the document was created by the CLI; Run blockout starts a new document or adds a new active subtool.*
 
 All images below are real output from this repository. The 3D renders come from `gouge render` on the wgpu renderer using Mesa lavapipe (llvmpipe, CPU). The editor image comes from `gouge-editor --screenshot`, which runs the real editor UI through an offscreen wgpu target. The cloud build VM has no display server, so no image was captured from a live desktop window. `scripts/build-showcase.sh` regenerates every image; the **Showcase** GitHub Actions workflow runs that script on a runner and commits the result to `assets/showcase/` (it also restores the binary font files with `scripts/fetch-fonts.sh`).
 
@@ -271,7 +297,7 @@ A session: call `create_document` with `{"shape": "sphere", "res": 96}`, then `a
 
 ## Downloads
 
-Release **v0.5.0** on the [releases page](https://github.com/opencodepers/gouge/releases/tag/v0.5.0) has 9 assets:
+Release **v0.5.0** on the [releases page](https://github.com/opencodepers/gouge/releases/tag/v0.6.0) has 9 assets:
 
 | Asset | Contents |
 | --- | --- |
@@ -295,11 +321,33 @@ Verified on the build VM (Freebuff cloud VM, Linux 7.0.0-38-generic x86_64, no d
 - **Split by polygroup** (sphere res 192 + cube res 128 subtool, batch): 6,572 new and 340,384 remaining triangles in **57,993.0 ms** (v0.4.0: 84,299.5 ms; the cut edge is still blocky); merge 461.7 ms; add subtool 16.7 ms; duplicate 0.6 ms.
 - **Other**: remesh 600 to 800 v/unit 3,410.9 ms (71,095 blocks; v0.4.0 measured 4,102.1 ms on the same VM type); quickstart (new blob 128 + info) 63.4 ms, file 5,332,799 bytes; editor screenshot 1440 x 900 in painted view on the Paint tab 607.5 ms (v0.4.0 demo screenshot 1.26 s). Extrapolations are not used.
 - **Format v4**: round trips of colour blocks, masks, groups and subtools; v1, v2 and v3 files open and rewrite as v4; unsupported versions rejected; history not saved. Tested in core, CLI and MCP.
-- **Showcase**: `polypaint-head.png`, `mask-overlay.png`, `polygroups.png`, `insert-mesh.png` and a retaken `editor.png` in painted view on the Paint tab were generated from release binaries and checked by eye.
+- **Showcase**: `polypaint-head.png`, `mask-overlay.png`, `polygroups.png`, `insert-mesh.png` and a retaken `editor.png` in painted view on the Paint tab were generated from release binaries and checked by eye. v0.6.0 adds six blockout images in `examples/renders/v06-*.png` (prompt blockouts, a refined blockout with paint, two image blockouts and an editor screenshot), generated by `scripts/build-blockout-showcase.sh` and checked by eye.
+
+## Blockout (v0.6.0)
+
+```bash
+# Offline text prompt -> coarse base volume (.gouge v4, active subtool)
+gouge blockout mushroom.gouge --prompt "mushroom house" --seed 7 --res 96 --smooth 1
+
+# Refine it with the existing brushes and polypaint
+gouge brush mushroom.gouge --brush draw --points="-0.24,0.28,0.32;-0.10,0.34,0.38;0.06,0.35,0.38" --radius 0.085 --strength 0.65
+gouge paint mushroom.gouge --color "#c24a32" --radius 0.24 --points="-0.16,0.36,0.28;0.16,0.36,0.28"
+
+# Offline image/sketch -> blockout (PNG, PGM or BMP), mirrored across X
+gouge blockout sketch.gouge --image examples/blockout/mushroom.png --res 96 --smooth 1 --depth-scale 0.45 --mirror-x
+
+# Existing document: adds a new active subtool (one undo step)
+gouge blockout mushroom.gouge --prompt "dragon skull" --res 64
+
+# Optional hosted provider (off by default; needs GOUGE_STABILITY_KEY; not live-tested)
+GOUGE_STABILITY_KEY=... gouge blockout hosted.gouge --provider stability --prompt "wooden boat" --res 96
+```
+
+MCP: `blockout` (prompt or image, stats back) and `list_blockout_presets`; then refine with `remesh`, `apply_stroke`, `paint_color`, mask and subtool tools. Editor: **Blockout** section at the top of the **Subtools** tab (prompt, optional image path, seed, resolution, smooth, Mirror X, Hosted, Run blockout, result stats).
 
 Not verified on the build VM:
 
-- **Windowed desktop interaction and native dialogs.** `gouge-editor` builds, its UI renders through the headless path, the 7 headless input tests drive the real UI code (including painting by a colour-brush drag and the tabs at 900 px), and CI runs a windowed smoke test under Xvfb. No live window was opened on the build VM, and native dialog opening is not automated.
+- **Windowed desktop interaction and native dialogs.** `gouge-editor` builds, its UI renders through the headless path, the 8 headless input tests drive the real UI code (including painting by a colour-brush drag, the tabs at 900 px, and typing a prompt and clicking Run blockout), and CI runs a windowed smoke test under Xvfb. No live window was opened on the build VM, and native dialog opening is not automated.
 - **Drag-and-drop from a real file manager.** Covered by a headless egui drop-event test; the desktop gesture was not tried on the build VM.
 - **Hardware GPU performance.** All render timings come from llvmpipe on the CPU. No GPU was present.
 - **macOS arm64 and Windows x86_64 binaries.** Built by the release workflow only; the CI test matrix covers macOS and Windows but has not run the binaries on those systems here.
@@ -314,7 +362,7 @@ Not verified on the build VM:
 - [docs/CLI.md](docs/CLI.md): every command, flag, JSON shape, stroke spec and batch step.
 - [docs/MCP.md](docs/MCP.md): MCP tools, schemas, errors, client config.
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the 10M+ triangle proof, named machine, method, limits.
-- [docs/ROADMAP.md](docs/ROADMAP.md): v0.1.0 to v0.5.0 (done) and planned releases (v0.6.0 AI to base sculpt is next).
+- [docs/ROADMAP.md](docs/ROADMAP.md): v0.1.0 to v0.6.0 (done) and planned releases (v1.0.0 parity push is next).
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) and [docs/DECISIONS.md](docs/DECISIONS.md): release notes and numbered design decisions.
 - [docs/BRAND.md](docs/BRAND.md): Meridian tokens, the Gouge mark, voice and asset rules.
 - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): build, test, style, release steps.

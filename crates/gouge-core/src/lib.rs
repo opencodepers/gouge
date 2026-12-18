@@ -4,16 +4,22 @@
 //! the surface. Brushes edit the field directly, remesh resamples it onto a new resolution, and
 //! `gouge-mesh` extracts the triangle surface with dual contouring.
 
+pub mod blockout;
 pub mod brush;
 pub mod doc;
 pub mod fileio;
 pub mod paint;
+pub mod provider;
 pub mod remesh;
 pub mod shapes;
 pub mod threads;
 pub mod volume;
 pub mod voxelize;
 
+pub use blockout::{
+    decode_blockout_image, image_blockout, load_blockout_image, preset_names, prompt_blockout,
+    tight_solid_bounds, BlockoutImage, BlockoutInfo, PROMPT_PRESETS,
+};
 pub use brush::{BrushKind, BrushParams, Falloff};
 pub use doc::{
     union_volumes, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats, MergeStats,
@@ -22,6 +28,7 @@ pub use doc::{
 };
 pub use fileio::{load_doc, save_doc};
 pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};
+pub use provider::{hosted_image, provider_blockout, PROVIDER_KEY_ENV, PROVIDER_URL_ENV};
 pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};
 pub use volume::{Block, BlockSnapshot, Volume, VolumeStats, BAND, BLOCK, BLOCK_POINTS};
 pub use voxelize::voxelize_mesh;

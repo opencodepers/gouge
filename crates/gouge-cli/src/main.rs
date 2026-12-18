@@ -5,7 +5,8 @@ use glam::Vec3;
 use gouge_core::brush::BrushKind;
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
-    build_shape, load_doc, save_doc, voxelize_mesh, BrushParams, Falloff, SHAPE_NAMES,
+    build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout, provider_blockout,
+    save_doc, voxelize_mesh, BlockoutInfo, BrushParams, Falloff, Volume, SHAPE_NAMES,
 };
 use gouge_mesh::{Mesh, RetopoOptions};
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -96,6 +97,8 @@ enum Commands {
     MaskCavity(MaskCavityArgs),
     /// Insert a starter shape or OBJ mesh into the active level
     InsertMesh(InsertMeshArgs),
+    /// Build a coarse base volume from a text prompt or a sketch/image (offline; hosted optional)
+    Blockout(BlockoutArgs),
     /// Build a curvature-driven quad-dominant retopology mesh from the active level
     Retopo(RetopoArgs),
     /// Voxelize an OBJ mesh into a new .gouge document
@@ -389,6 +392,42 @@ struct MaskCavityArgs {
     /// Mask every other surface cell instead of the concave ones
     #[arg(long)]
     invert: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct BlockoutArgs {
+    /// Output .gouge path; if it exists the blockout is added as a new active subtool
+    path: PathBuf,
+    /// Text prompt for the offline shape grammar (or the hosted provider)
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Sketch or image file (PNG, PGM or BMP silhouette or grey image)
+    #[arg(long)]
+    image: Option<PathBuf>,
+    /// Hosted provider for a text prompt (only "stability"; needs GOUGE_STABILITY_KEY)
+    #[arg(long, value_name = "NAME")]
+    provider: Option<String>,
+    /// Seed for prompt variation and hosted requests
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Voxels per world unit
+    #[arg(long, default_value_t = 96.0)]
+    res: f32,
+    /// Smoothing passes after building, 0 to 4
+    #[arg(long, default_value_t = 1)]
+    smooth: u32,
+    /// Mirror the image blockout across X = 0
+    #[arg(long)]
+    mirror_x: bool,
+    /// Full thickness at depth 1 as a fraction of the largest image side (image mode)
+    #[arg(long, default_value_t = 0.45)]
+    depth_scale: f32,
+    /// Subtool name (default: preset name or "blockout")
+    #[arg(long)]
+    name: Option<String>,
+    /// Print JSON instead of text
     #[arg(long)]
     json: bool,
 }
@@ -1700,6 +1739,230 @@ fn cmd_mask_cavity(args: MaskCavityArgs) -> Result<(), String> {
     })
 }
 
+struct BlockoutSpec {
+    prompt: Option<String>,
+    image: Option<PathBuf>,
+    provider: Option<String>,
+    seed: u64,
+    res: f32,
+    smooth: u32,
+    mirror_x: bool,
+    depth_scale: f32,
+}
+
+fn build_blockout_volume(spec: &BlockoutSpec) -> Result<(Volume, BlockoutInfo, f64), String> {
+    if !(spec.res.is_finite() && (8.0..=512.0).contains(&spec.res)) {
+        return Err("blockout: --res must be between 8 and 512 voxels per unit".to_owned());
+    }
+    if spec.smooth > 4 {
+        return Err("blockout: --smooth must be 0 to 4 passes".to_owned());
+    }
+    let t = Instant::now();
+    let (vol, info) = if let Some(provider) = &spec.provider {
+        if !provider.eq_ignore_ascii_case("stability") {
+            return Err(format!(
+                "blockout: unknown provider '{provider}' (supported: stability)"
+            ));
+        }
+        if spec.image.is_some() {
+            return Err(
+                "blockout: --provider is only for text prompts; local image blockout is offline"
+                    .to_owned(),
+            );
+        }
+        let prompt = spec
+            .prompt
+            .as_deref()
+            .ok_or_else(|| "blockout: --provider needs --prompt".to_owned())?;
+        let (vol, info, _img) = provider_blockout(
+            prompt,
+            spec.seed,
+            spec.res,
+            spec.smooth,
+            spec.depth_scale,
+            spec.mirror_x,
+        )?;
+        (vol, info)
+    } else {
+        match (&spec.prompt, &spec.image) {
+            (Some(prompt), None) => prompt_blockout(prompt, spec.seed, spec.res, spec.smooth)?,
+            (None, Some(image)) => {
+                let img = load_blockout_image(image)
+                    .map_err(|e| format!("blockout: {e}"))?;
+                image_blockout(
+                    &img,
+                    spec.res,
+                    spec.depth_scale,
+                    spec.smooth,
+                    spec.mirror_x,
+                )?
+            }
+            (Some(_), Some(_)) => {
+                return Err("blockout: pass exactly one of --prompt or --image".to_owned())
+            }
+            (None, None) => {
+                return Err(
+                    "blockout: pass --prompt <text>, --image <file> or --provider stability --prompt <text>"
+                        .to_owned(),
+                )
+            }
+        }
+    };
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    Ok((vol, info, ms))
+}
+
+fn default_blockout_name(info: &BlockoutInfo, explicit: Option<&str>) -> String {
+    if let Some(n) = explicit {
+        return n.to_owned();
+    }
+    match info.method.as_str() {
+        "prompt" => info.preset.clone(),
+        "provider" => "hosted blockout".to_owned(),
+        _ => "image blockout".to_owned(),
+    }
+}
+
+fn blockout_json(
+    info: &BlockoutInfo,
+    triangles: usize,
+    added_subtool: bool,
+    blockout_ms: f64,
+    extract_ms: f64,
+    total_ms: f64,
+    path: &Path,
+) -> Value {
+    json!({
+        "path": path.display().to_string(),
+        "method": info.method,
+        "preset": info.preset,
+        "prompt": info.prompt,
+        "seed": info.seed,
+        "res": info.res,
+        "smooth": info.smooth,
+        "mirrored": info.mirrored,
+        "depth_scale": info.depth_scale,
+        "image_width": info.image_width,
+        "image_height": info.image_height,
+        "bounds_min": info.bounds_min,
+        "bounds_max": info.bounds_max,
+        "bounds_size": info.bounds_size,
+        "active_blocks": info.active_blocks,
+        "solid_blocks": info.solid_blocks,
+        "blocks": info.active_blocks + info.solid_blocks,
+        "cells": info.cells(),
+        "memory_bytes": info.memory_bytes,
+        "triangles": triangles,
+        "added_subtool": added_subtool,
+        "blockout_ms": blockout_ms,
+        "extract_ms": extract_ms,
+        "total_ms": total_ms,
+        "ms": blockout_ms,
+    })
+}
+
+fn cmd_blockout(args: BlockoutArgs) -> Result<(), String> {
+    let total = Instant::now();
+    let spec = BlockoutSpec {
+        prompt: args.prompt.clone(),
+        image: args.image.clone(),
+        provider: args.provider.clone(),
+        seed: args.seed,
+        res: args.res,
+        smooth: args.smooth,
+        mirror_x: args.mirror_x,
+        depth_scale: args.depth_scale,
+    };
+    let (vol, info, blockout_ms) = build_blockout_volume(&spec)?;
+    let existed = args.path.exists();
+    let default_name = default_blockout_name(&info, args.name.as_deref());
+    let doc_name = if existed {
+        String::new()
+    } else if let Some(n) = args.name.clone() {
+        n
+    } else {
+        args.path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| default_name.clone())
+    };
+    let mut doc = if existed {
+        load_doc(&args.path)?
+    } else {
+        SculptDoc::new(doc_name, vol.clone())
+    };
+    if existed {
+        doc.add_subtool(&default_name, vol, "clay")?;
+    }
+    let te = Instant::now();
+    let mesh = gouge_mesh::extract_mesh(&doc.volume);
+    let triangles = mesh.triangle_count();
+    let extract_ms = te.elapsed().as_secs_f64() * 1000.0;
+    save_doc(&doc, &args.path)?;
+    let total_ms = total.elapsed().as_secs_f64() * 1000.0;
+    let v = blockout_json(
+        &info,
+        triangles,
+        existed,
+        blockout_ms,
+        extract_ms,
+        total_ms,
+        &args.path,
+    );
+    json_out(&v, args.json, || {
+        println!(
+            "blockout from {} ({}) -> {}: {}",
+            info.method,
+            info.preset,
+            args.path.display(),
+            if existed {
+                "added as new active subtool"
+            } else {
+                "new document"
+            }
+        );
+        if let Some(p) = &info.prompt {
+            println!("prompt: {p} (seed {})", info.seed);
+        }
+        if let (Some(w), Some(h)) = (info.image_width, info.image_height) {
+            println!(
+                "image: {w} x {h} px, depth_scale {:.2}, mirrored {}{}",
+                info.depth_scale,
+                info.mirrored,
+                if info.method == "provider" {
+                    " (hosted provider)"
+                } else {
+                    ""
+                }
+            );
+        }
+        println!(
+            "bounds: [{:.3}, {:.3}, {:.3}] to [{:.3}, {:.3}, {:.3}] size [{:.3}, {:.3}, {:.3}]",
+            info.bounds_min.unwrap_or([0.0; 3])[0],
+            info.bounds_min.unwrap_or([0.0; 3])[1],
+            info.bounds_min.unwrap_or([0.0; 3])[2],
+            info.bounds_max.unwrap_or([0.0; 3])[0],
+            info.bounds_max.unwrap_or([0.0; 3])[1],
+            info.bounds_max.unwrap_or([0.0; 3])[2],
+            info.bounds_size[0],
+            info.bounds_size[1],
+            info.bounds_size[2]
+        );
+        println!(
+            "res: {} voxels/unit, smooth {}; {} active blocks, {} solid blocks, {} cells",
+            info.res,
+            info.smooth,
+            info.active_blocks,
+            info.solid_blocks,
+            info.cells()
+        );
+        println!(
+            "triangles: {triangles}; blockout {:.1} ms, extract {:.1} ms, total {:.1} ms",
+            blockout_ms, extract_ms, total_ms
+        );
+    })
+}
+
 fn cmd_insert_mesh(args: InsertMeshArgs) -> Result<(), String> {
     let mut doc = load_doc(&args.path)?;
     let at = parse_vec3(&args.at, "at")?;
@@ -2557,6 +2820,61 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     st.protected_cells, st.mask_blocks
                 );
             }
+            "blockout" => {
+                let spec = BlockoutSpec {
+                    prompt: step
+                        .get("prompt")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    image: step.get("image").and_then(Value::as_str).map(resolve),
+                    provider: step
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    seed: step.get("seed").and_then(Value::as_u64).unwrap_or(0),
+                    res: step.get("res").and_then(Value::as_f64).unwrap_or(96.0) as f32,
+                    smooth: step.get("smooth").and_then(Value::as_u64).unwrap_or(1) as u32,
+                    mirror_x: step
+                        .get("mirror_x")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    depth_scale: step
+                        .get("depth_scale")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.45) as f32,
+                };
+                let (vol, info, blockout_ms) = build_blockout_volume(&spec).map_err(step_no)?;
+                let explicit = step.get("name").and_then(Value::as_str);
+                let name = default_blockout_name(&info, explicit);
+                let added = doc.is_some();
+                if let Some(d) = doc.as_mut() {
+                    d.add_subtool(&name, vol, "clay").map_err(step_no)?;
+                } else {
+                    doc = Some(SculptDoc::new(name.clone(), vol));
+                }
+                if let Some(out) = step.get("out").and_then(Value::as_str) {
+                    let full = resolve(out);
+                    let d = doc.as_ref().expect("doc exists after blockout");
+                    save_doc(d, &full).map_err(step_no)?;
+                    path = Some(full);
+                } else if let Some(p) = &path {
+                    let d = doc.as_ref().expect("doc exists after blockout");
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                let tris =
+                    gouge_mesh::extract_mesh(&doc.as_ref().expect("doc").volume).triangle_count();
+                println!(
+                    "[{index}] blockout {} preset='{}' {} blocks={} cells={} triangles={} added_subtool={} ms={:.1}",
+                    info.method,
+                    info.preset,
+                    name,
+                    info.active_blocks,
+                    info.cells(),
+                    tris,
+                    added,
+                    blockout_ms
+                );
+            }
             "insert_mesh" => {
                 let d = doc
                     .as_mut()
@@ -2875,6 +3193,7 @@ fn main() {
         Commands::PickColor(a) => cmd_pick_color(a),
         Commands::MaskCavity(a) => cmd_mask_cavity(a),
         Commands::InsertMesh(a) => cmd_insert_mesh(a),
+        Commands::Blockout(a) => cmd_blockout(a),
         Commands::Retopo(a) => cmd_retopo(a),
         Commands::Import(a) => cmd_import(a),
         Commands::Export(a) => cmd_export(a),

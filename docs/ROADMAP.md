@@ -122,10 +122,24 @@ Not done in v0.5.0 (stated plainly, not hidden behind controls):
 - **Explicit edge-loop flow in retopology, adaptive remesh density, ZSphere-like blockout.** Still open from earlier releases.
 - **Windowed interaction and native dialogs on a live desktop, hardware GPU timings and macOS/Windows binaries on the VM.** Still unverified.
 
-## v0.6.0: AI to base sculpt (next)
+## v0.6.0: AI to base sculpt (done)
 
-- **AI prompt, sketch or image to base sculpt**: generate a coarse volume (blockout) locally or through an optional provider, then voxelize it into a Gouge document for hand sculpting. Offline path first (silhouette inflation and depth estimation), hosted providers optional and key-based
-- MCP tools for the generated blockout flow so an agent can prompt, inspect and refine
+- [x] Offline text prompt to blockout with a curated shape grammar (10 presets + deterministic hash fallback); same prompt and seed are bit-for-bit identical, and `mushroom house`, `dragon skull`, `round vase with handles` and `robot torso` give clearly different bounds, volume fractions, block counts and silhouettes (IoU under 0.62)
+- [x] Offline sketch/image to blockout from PNG, PGM or BMP: silhouette mask + contrast depth, chamfer 2D SDF, rounded-slab inflation with `depth_scale`, optional X mirror and Laplacian smoothing; 64 x 64 `mushroom.png` at res 96 makes 26,220 triangles in 28.7 ms on the build VM
+- [x] Writes `.gouge` v4: a new path creates a document; an existing document gets the blockout as a new active subtool (one undo step); brushes, masks, polypaint and subtools work on it at once
+- [x] CLI `gouge blockout` (prompt or `--image`), batch step `blockout`, MCP `blockout` and `list_blockout_presets` (48 tools), editor Blockout section in the Subtools tab; headless input test types a prompt and clicks Run blockout at 900 px
+- [x] Tests: 95 in total (13 new: 8 core `tests/v06.rs`, 1 editor, 3 CLI, 1 MCP), including determinism, prompt difference, mirror, smoothing, round trip and error cases
+- [x] Showcase: six new images in `examples/renders/` from `scripts/build-blockout-showcase.sh`
+- [x] Measured blockout times and triangle counts on the named VM (see PERFORMANCE.md)
+- [x] Release v0.6.0 with 9 assets, verified Linux binary and source archive
+
+Not done in v0.6.0 (stated plainly, not hidden behind controls):
+
+- **Hosted provider not verified live.** `--provider stability` / MCP `provider: "stability"` / the editor Hosted checkbox call the Stability AI stable-image core endpoint with `GOUGE_STABILITY_KEY`; the request and response path, missing-key and network errors and key non-leak were tested only against a local mock HTTP server. No live call was made (no key on the build VM).
+- **Prompt grammar is curated, not a trained language model.** Keywords pick one of 10 hand-built recipes; other prompts get one of six abstract forms. It builds coarse, smooth primitive unions, not detailed or scene-composed meshes.
+- **Image blockout is single-view inflation, not 3D reconstruction.** Depth comes from grey-level contrast; thin features, holes and sharp concavities are approximate. PNG (8-bit grey/RGB/RGBA), PGM (P2/P5) and uncompressed BMP (8/24/32-bit) only.
+- **Blockout edited only from the Subtools tab.** A sixth inspector tab did not fit the 1440 px layout without overlapping labels; the Blockout section lives at the top of Subtools instead.
+- **No mesh export of the prompt recipe itself.** Blockout always goes through the voxel volume; it is not a parametric mesh generator.
 
 ## v1.0.0: Full parity push
 

@@ -681,3 +681,177 @@ fn v05_editor_paint_mask_insert_and_tabs_at_900_px() {
     }
     assert!(!app.set_inspector_tab("nope"));
 }
+
+#[test]
+fn v06_editor_blockout_controls_and_run_at_900_px() {
+    let ctx = new_ctx();
+    let mut app = EditorApp::new();
+    frame(&mut app, &ctx, vec![]);
+
+    // Blockout lives in the Subtools tab so the five-tab layout stays unchanged at 900 px.
+    // A real pointer click on the Subtools tab (fourth of five) switches to it.
+    let tab = Pos2::new(1351.0, 80.0);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(tab)]);
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerButton {
+                pos: tab,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    assert_eq!(
+        app.inspector_tab(),
+        "subtools",
+        "clicking the Subtools tab must show it: {}",
+        app.status_text()
+    );
+    frame(&mut app, &ctx, vec![]);
+
+    // Typing in the Prompt field with real key events updates the prompt.
+    let prompt_pos = Pos2::new(1290.0, 199.0);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(prompt_pos)]);
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerButton {
+                pos: prompt_pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    // Select all and replace with a new prompt.
+    frame_mod(&mut app, &ctx, vec![key(Key::A, true)], Modifiers::COMMAND);
+    frame_mod(&mut app, &ctx, vec![key(Key::A, false)], Modifiers::NONE);
+    frame(&mut app, &ctx, vec![Event::Text("robot torso".to_owned())]);
+    frame(&mut app, &ctx, vec![]);
+
+    // With no document open, a real pointer click on Run blockout starts a new document with
+    // a coarse volume built from the typed prompt.
+    app.set_blockout_image("");
+    app.set_blockout_seed(5);
+    app.set_blockout_res(40.0);
+    app.set_blockout_smooth(1);
+    app.set_blockout_mirror(false);
+    app.set_blockout_hosted(false);
+    let run_pos = Pos2::new(1207.0, 356.0);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(run_pos)]);
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerButton {
+                pos: run_pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    app.wait_for_mesh();
+    let result = app.blockout_result().unwrap_or("").to_owned();
+    assert!(
+        result.contains("robot-torso"),
+        "typed prompt must reach the run: {result}"
+    );
+    assert!(result.contains("new document"), "result: {result}");
+    assert!(result.contains("active blocks"), "result: {result}");
+    assert!(result.contains("cells"), "result: {result}");
+    assert!(result.contains("triangles"), "result: {result}");
+    assert!(
+        app.status_text().contains("Blockout ready"),
+        "status: {}",
+        app.status_text()
+    );
+    assert!(app.triangle_count() > 100, "mesh must exist after blockout");
+    let tris_a = app.triangle_count();
+    assert_eq!(app.undo_depth(), 0, "new document has no history yet");
+    frame(&mut app, &ctx, vec![]);
+
+    // Determinism through the editor: the same fields give the same triangle count.
+    let ctx2 = new_ctx();
+    let mut app2 = EditorApp::new();
+    frame(&mut app2, &ctx2, vec![]);
+    app2.set_blockout_prompt("robot torso");
+    app2.set_blockout_seed(5);
+    app2.set_blockout_res(40.0);
+    app2.set_blockout_smooth(1);
+    app2.run_blockout();
+    app2.wait_for_mesh();
+    assert_eq!(
+        app2.triangle_count(),
+        tris_a,
+        "same seed must give the same blockout"
+    );
+
+    // With a document open, the blockout is added as a new active subtool: one undo step.
+    app.set_blockout_prompt("round vase with handles");
+    app.run_blockout();
+    app.wait_for_mesh();
+    assert_eq!(app.subtool_count(), 2);
+    let result = app.blockout_result().unwrap_or("").to_owned();
+    assert!(result.contains("round-vase"), "result: {result}");
+    assert!(
+        result.contains("active subtool (one undo step)"),
+        "result: {result}"
+    );
+    assert!(app.undo_depth() >= 1);
+    frame(&mut app, &ctx, vec![]);
+
+    // One real Ctrl+Z undoes the blockout subtool.
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, true)], Modifiers::COMMAND);
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, false)], Modifiers::NONE);
+    app.wait_for_mesh();
+    assert_eq!(
+        app.subtool_count(),
+        1,
+        "one undo must remove the blockout subtool"
+    );
+
+    // Image blockout from a checked-in PNG, mirrored, added as a subtool.
+    let img =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/blockout/arrow.png");
+    app.set_blockout_image(img.to_str().unwrap());
+    app.set_blockout_mirror(true);
+    app.set_blockout_res(40.0);
+    app.run_blockout();
+    app.wait_for_mesh();
+    let result = app.blockout_result().unwrap_or("").to_owned();
+    assert!(result.contains("image blockout"), "result: {result}");
+    assert_eq!(app.subtool_count(), 2);
+    frame(&mut app, &ctx, vec![]);
+
+    // Error path: missing image file reports an error and adds no subtool.
+    app.set_blockout_image("/no/such/sketch.png");
+    app.run_blockout();
+    assert_eq!(
+        app.subtool_count(),
+        2,
+        "failed blockout must not add a subtool"
+    );
+    let result = app.blockout_result().unwrap_or("").to_owned();
+    assert!(result.contains("Blockout failed"), "result: {result}");
+    assert!(result.contains("cannot read image"), "result: {result}");
+    assert!(
+        app.status_text().contains("Blockout failed"),
+        "status: {}",
+        app.status_text()
+    );
+    app.set_blockout_image("");
+
+    // All five inspector tabs draw at 1440 x 900 without panicking.
+    for tab in ["sculpt", "paint", "topology", "subtools", "export"] {
+        assert!(app.set_inspector_tab(tab));
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+    }
+    assert!(!app.set_inspector_tab("nope"));
+}

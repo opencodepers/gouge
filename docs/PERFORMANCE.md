@@ -1,6 +1,34 @@
 # Performance
 
-This page records what was measured for v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v0.6.0 on the build VM (measured 2026-12-18)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X (**4 vCPUs visible**), **7,936 MiB RAM (7.9 GiB)**, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`, `gouge 0.6.0` release binary (`cargo build --release --locked -p gouge-cli -p gouge-app`), rustc 1.100.1. All numbers below are from real runs in this session. Each blockout was three runs with fresh output paths; median and range are reported.
+
+### Blockout generation (res 96, seed 0, smooth 1; offline, no network)
+
+The CLI JSON reports `blockout_ms` (parse/decode + grammar or inflation + smoothing, before mesh extraction) and `extract_ms` (dual-contouring mesh). `cells` = active blocks x 512.
+
+| Input | blockout_ms median (range) | extract_ms median | triangles | active + solid blocks | cells | bounds size (X, Y, Z world units) |
+| --- | --- | --- | --- | --- | --- | --- |
+| prompt `mushroom house` | 118.3 (112.0 to 128.1) | 22.8 | 72,704 | 971 + 160 | 497,152 | 0.958 x 1.208 x 0.896 |
+| prompt `dragon skull` | 168.0 (149.2 to 206.6) | 23.3 | 62,356 | 754 + 48 | 386,048 | 0.833 x 0.917 x 1.094 |
+| prompt `round vase with handles` | 87.9 (85.5 to 127.5) | 26.1 | 63,884 | 840 + 136 | 430,080 | 1.042 x 1.042 x 0.708 |
+| prompt `robot torso` | 165.8 (145.7 to 174.7) | 18.5 | 81,792 | 992 + 72 | 507,904 | 1.167 x 1.250 x 0.375 |
+| image `examples/blockout/mushroom.png` (64 x 64, depth 0.45) | 28.7 (28.5 to 29.9) | 8.1 | 26,220 | 392 + 28 | 200,704 | 0.667 x 0.594 x 0.438 |
+
+Image blockout is about 3 to 6 times faster than the prompt path because the field evaluation is a bilinear lookup in the decoded mask/depth maps instead of a smooth union of primitives. Prompt recipes with more primitives (robot torso, dragon skull) take longer than the vase. `extract_ms` is 8 to 26 ms at res 96, so the whole command stays under about 0.3 s including process start, file save and JSON output.
+
+### Showcase renders and editor screenshot
+
+Script `scripts/build-blockout-showcase.sh` on this VM, 1200 x 1200, supersample 2, llvmpipe: each `gouge render` took about 209 ms render time (mushroom blockout run: extraction 23.8 ms, render 209.1 ms, 465,721 PNG bytes; peak memory 198.6 MiB). The refined mushroom (4 brush passes and 4 polypaint passes on the blockout) extracted 72,784 triangles and rendered in the same range. Editor screenshot `--width 1440 --height 900` of the Blockout section with the refined model: 592,333 PNG bytes.
+
+### Not measured in v0.6.0
+
+- **Hosted provider latency.** Not measured: no key and no live call. Only a local mock server on 127.0.0.1 in the CLI test.
+- **Editor run button timing inside the UI.** The result line reports its own elapsed time (includes synchronous mesh extraction for the triangle count), but no separate benchmark was taken; the CLI `blockout_ms` + `extract_ms` above cover the same work.
+- **Higher resolutions.** res 96 (the default) was benchmarked; res 192 and above were not.
 
 ## v0.5.0 on the build VM (measured 2026-12-18)
 

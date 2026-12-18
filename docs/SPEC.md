@@ -1,17 +1,17 @@
-# Gouge specification (v0.5.0)
+# Gouge specification (v0.6.0)
 
-This document describes what v0.5.0 is, how the parts fit, and the formats and invariants the code keeps.
+This document describes what v0.6.0 is, how the parts fit, and the formats and invariants the code keeps.
 
 ## Goal
 
 A free, MIT-licensed sculpting engine that holds tens of millions of polygons in a normal amount of memory, works headless for automation, and ships a native desktop editor. Rust, wgpu, one Cargo workspace, no network access at runtime.
 
-## Non-goals for v0.5.0
+## Non-goals for v0.6.0
 
 These are planned for later releases (see [ROADMAP.md](ROADMAP.md)) and are not hidden behind dead buttons:
 
-- **Layer-like morph targets.** Not built in v0.5.0. There is no layer/morph control, tool or file field.
-- AI prompt, sketch or image to base sculpt (v0.6.0).
+- **Layer-like morph targets.** Not built in v0.5.0 or v0.6.0. There is no layer/morph control, tool or file field.
+- **Trained AI models or live-verified hosted providers.** v0.6.0 ships an offline curated shape grammar and silhouette inflation; the optional hosted provider is mock-tested only.
 - ZRemesher-style edge-loop retopology. Retopology is quad-dominant; curvature and guides only steer density, and the measured quad share is 59% to 61% on the stone head and 81% on a sphere.
 - Adaptive remesh density (local voxel size where strokes happened). The block engine and dual contouring assume one resolution per level.
 - True all-quad output. Quad-dominant output pairs triangles where the pair is nearly planar; the rest stay triangles.
@@ -28,7 +28,7 @@ crates/
   gouge-render/  wgpu viewport renderer: camera, materials, scene, PNG
   gouge-app/     gouge-editor: library (theme, icons, app UI, demo, screenshot) plus binary
   gouge-cli/     gouge binary: clap commands, batch runner
-  gouge-mcp/     MCP server over stdio: JSON-RPC, 46 tools
+  gouge-mcp/     MCP server over stdio: JSON-RPC, 48 tools
 docs/            this spec, CLI, MCP, performance, roadmap, brand, decisions, changelog
 examples/        stroke specs and batch scripts
 assets/          brand SVGs, showcase renders
@@ -167,7 +167,7 @@ JSON header:
 {
   "format": "gouge",
   "format_version": 4,
-  "gouge_version": "0.5.0",
+  "gouge_version": "0.6.0",
   "name": "head",
   "symmetry_x": false,
   "active_subtool": 0,
@@ -203,13 +203,13 @@ JSON header:
 
 ### MCP
 
-`gouge mcp`, JSON-RPC 2.0 over stdio, 46 tools: the 39 v0.4.0 tools plus `paint_color`, `fill_color`, `fill_group_color`, `clear_color`, `pick_color`, `mask_by_cavity` and `insert_mesh`; `render_viewport` takes `view` and reports `view` and `vertex_color`; `export_mesh` reports `color`; `sculpt_info` reports paint info. See [MCP.md](MCP.md).
+`gouge mcp`, JSON-RPC 2.0 over stdio, 48 tools: the 46 v0.5.0 tools plus `blockout` and `list_blockout_presets`; `render_viewport` takes `view` and reports `view` and `vertex_color`; `export_mesh` reports `color`; `sculpt_info` reports paint info. See [MCP.md](MCP.md).
 
 ### Editor
 
 `gouge-editor` with optional `--open`, `--demo stone`, `--view MODE`, `--tab NAME`, `--screenshot`, `--social-card`, `--width`, `--height`, `--smoke-test`, `--version`. See [CLI.md](CLI.md#gouge-editor-desktop-app-binary).
 
-- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector with a tab row (**Sculpt**, **Paint**, **Topology**, **Subtools**, **Export**) so each tab fits at 1440 x 900 without scrolling below the fold, status bar with resolution, triangles, volume memory and undo history memory. Sculpt holds brush controls, Multires, Remesh and material; Paint holds the view switch, colour palette/hex/Pick, colour brush toggle, Fill/Fill group/Clear paint, painted cell readout, Insert mesh and Mask cavity; Topology holds Polygroups, mask ops, Retopology and Split group; Subtools holds the subtool list and actions; Export holds decimation, quad-dominant toggle and export buttons.
+- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector with a tab row (**Sculpt**, **Paint**, **Topology**, **Subtools**, **Export**) so each tab fits at 1440 x 900 without scrolling below the fold, status bar with resolution, triangles, volume memory and undo history memory. Sculpt holds brush controls, Multires, Remesh and material; Paint holds the view switch, colour palette/hex/Pick, colour brush toggle, Fill/Fill group/Clear paint, painted cell readout, Insert mesh and Mask cavity; Topology holds Polygroups, mask ops, Retopology and Split group; Subtools holds the Blockout section (v0.6.0: prompt, optional image path, seed, resolution, smooth passes, Mirror X, Hosted (Stability), Run blockout, preset hint, result line) above the subtool list and actions; Export holds decimation, quad-dominant toggle and export buttons.
 - Viewport interaction: left drag sculpts (or paints colour when the colour brush is on); right drag orbits; Shift + right drag or middle drag pans; wheel zooms. Each live drag opens a `StrokeSession` at press, sends only new dabs per step, and commits one undo step on release. With the Retopology Guide tool on, a left drag records a guide polyline snapped to the surface instead. The viewport shows the active subtool; merged visible subtools are used for export `--all` and renders.
 - Mesh extraction runs on a worker thread with a generation counter; the previous mesh stays visible and the busy chip shows while a new mesh is built. `wait_for_mesh()` blocks for screenshots and exports.
 - Dropping `.gouge` or `.obj` files on the window opens or imports them, with a drop overlay while files hover.
@@ -237,6 +237,13 @@ JSON header:
 - **Format v4.** Per-level header adds `colors: [[bx, by, bz], ...]`; payload per subtool per level is blocks (f32), masks (u8), groups (u8) and colour blocks (u8 RGB, 2,187 bytes each). Readers accept versions 1, 2, 3 and 4 and rewrite as 4; versions above 4 are rejected with a message naming the supported versions; trailing bytes or truncation are errors. Unpainted documents have no colour blocks and are the same size as v3.
 - **Rules across operations.** Colour, masks and polygroups: kept on level switch, save/load and undo/redo; new subdivided levels start empty; remesh drops them on the remeshed level. Split and merge transfer colour; split keeps only the active level on both parts and loses masks and polygroups.
 
+## v0.6.0 blockout and optional hosted provider
+
+- **Prompt grammar** (`gouge-core/src/blockout.rs`). `PROMPT_PRESETS` holds 10 `(name, prompt)` pairs: `mushroom-house`, `dragon-skull`, `round-vase`, `robot-torso`, `stone-tower`, `wooden-boat`, `old-tree`, `chair`, `table-lamp`, `creature`. `prompt_blockout(prompt, seed, res, smooth)` normalises the prompt (lowercase, collapsed spaces), picks a recipe by keyword (`has()` word matching: mushroom/toadstool/fungus, dragon/skull, vase/pot/urn/amphora/jug, robot/mech/android/torso/golem, tower/castle/fort/keep/turret, boat/ship/yacht/canoe/sailboat, tree/oak/pine, chair/stool/throne, lamp/lantern, creature/animal/cat/dog/bear/fox/mouse/rabbit/bunny), or builds a fallback recipe from the FNV-1a hash of the prompt. Each recipe is a list of added and subtracted primitives (ellipsoid, rounded box, capsule, torus with axis X/Y/Z) combined with smooth union (`smin`, k = 0.04 to 0.10 world units) and smooth subtraction (`smax` with k x 0.45), then a seed-driven non-uniform scale of 1 +/- 5% / 3% and an optional yaw and anisotropic scale for fallback prompts. The field is sampled on the same sparse block layout as starter shapes: blocks whose centre is more than `1.6 * 4 * sqrt(3) + BAND` voxels away are empty or solid; active blocks store 729 samples clamped to +/- BAND; `smooth_volume` runs 0 to 4 times. `tight_solid_bounds` scans negative grid samples in active blocks for geometry bounds (block-aligned bounds would be up to one block larger).
+- **Image blockout** (`image_blockout`). `decode_blockout_image(bytes, source)` detects PNG (signature), BMP (`BM`) or PGM (`P2`/`P5`) from bytes, and rejects name/bytes mismatches. PNG uses `png` 0.17 with `normalize_to_color8` and supports grey, grey+alpha, RGB and RGBA. PGM reads ASCII or binary samples up to 16-bit; BMP reads uncompressed BI_RGB 8-bit palette, 24-bit and 32-bit, top-down or bottom-up. If any alpha is below 0.99, alpha > 0.5 is the silhouette and luminance inside (if it varies by more than 0.12) gives depth 0..1 (otherwise uniform 1). Otherwise the border-average luminance is the background, `c = |lum - bg| / maxdiff`, `c > 0.2` is the silhouette and depth is `c`; a flat image (maxdiff < 0.06) or an empty silhouette is an error. A two-pass 8-neighbour chamfer transform gives the signed distance in pixels (`-(din - 0.5)` inside, `dout - 0.5` outside); the largest image dimension maps to 1 world unit (`s = 1 / max(w, h)`), image X/Y are centred. Mirror X takes `max` of each pixel and its left-right partner in both mask and depth. Half-thickness is `0.5 * depth_scale * depth^0.7 * sqrt(clamp(distance_inside_rim / rim, 0, 1))` with rim = 0.14 world units; the 3D field is `max(sdf2d, |z| - half_thickness)`, sampled on the sparse blocks and smoothed 0 to 4 times. `depth_scale` must be in (0, 4]. Default 0.45.
+- **Hosted provider** (`gouge-core/src/provider.rs`). Off by default. `hosted_image(prompt, seed)` requires `GOUGE_STABILITY_KEY` (trimmed, non-empty; never logged or stored) and POSTs multipart form fields `prompt`, `output_format=png`, `aspect_ratio=1:1`, `seed` (seed mod 2^32-1) to `GOUGE_PROVIDER_URL` or `https://api.stability.ai/v2beta/stable-image/generate/core` with `Authorization: Bearer <key>` and `Accept: image/png` via `ureq` 2 (rustls). Responses are limited to 32 MiB and must be an image the blockout decoder accepts. Errors distinguish a missing key, HTTP status codes and transport failures; no error includes the key. `provider_blockout` runs the image blockout path on the returned PNG with `method = "provider"`, `preset = "stability"`. `PROVIDER_KEY_ENV = "GOUGE_STABILITY_KEY"`, `PROVIDER_URL_ENV = "GOUGE_PROVIDER_URL"`, `PROVIDERS = ["stability"]`. A live Stability call is **not verified**; tests use a local mock HTTP server.
+- **Documents.** `SculptDoc::new(name, volume)` wraps a blockout in a new document (one "base" subtool); `add_subtool(name, volume, material)` adds it to an open document as one undo step and makes it active. `.gouge` stays format version 4.
+
 ## Determinism
 
 - Blocks, masks and columns are kept in sorted order and visited in that order in extraction, remesh and file writing.
@@ -253,12 +260,13 @@ JSON header:
 | `crates/gouge-core/tests/v03.rs` | 5 | Multires level round trip through save/load, detail kept across down/up, low-level edits propagate upward, delete higher and remesh truncation with undo/redo, level limits, snap grid, hole filling with limits, deterministic projection, projection accuracy |
 | `crates/gouge-core/tests/v04.rs` | 2 | Polygroup paint/fill, mask by group/grow/shrink/invert/clear, format v3 save/load, survival across level switches, dropped by remesh and restored by undo; subtool add/rename/visible/material/duplicate/switch/merge/remove with undo and persistence |
 | `crates/gouge-core/tests/v05.rs` | 2 | Polypaint stroke with X symmetry, pick, mask protection, polygroup fill colour, whole-surface fill, undo/redo, clear, format v4 save/load round trip, remesh drops colour and undo restores it; cavity mask counts and invert, insert mesh (shape, OBJ, remesh, no-remesh, mirror, rotation) and new starter shapes |
+| `crates/gouge-core/tests/v06.rs` | 8 | Prompt determinism for a seed and seed variation; four named prompts give different bounds, volume fractions, block counts and silhouettes (IoU under 0.62); all 10 presets and fallback prompts differ; PNG/PGM/BMP decode and inflation (coverage, bounds, thickness); X mirror symmetry and asymmetry of the plain image; smoothing changes the field, keeps the silhouette and lowers the near-surface gradient; document round trip with one-step subtool undo/redo; error cases (empty prompt, missing file, bad format, short PGM, bad BMP, empty silhouette, zero depth scale) |
 | `crates/gouge-mesh/tests/mesh.rs` + `golden.rs` | 8 | Cube faces, extraction determinism and scaling, OBJ round trip and parser, PLY/STL layout, triangle counts, mesh hash against v0.1.0 |
 | `crates/gouge-mesh/tests/decimate.rs` + `quads.rs` | 5 | QEM decimation ratio, boundary and seam preservation, error bound, volume drift; quad-dominant pairing on a plane and on a sphere, mixed faces in OBJ and PLY |
 | `crates/gouge-mesh/tests/topology.rs` | 4 | Retopology determinism, closure, quad share, surface distance, guides and option limits; weighted decimation; split by polygroup with undo and merged extraction; mesh merge |
 | `crates/gouge-mesh/tests/v05.rs` | 2 | Mesh colour/mask/group extraction attributes (only when blocks exist), view colours for all modes and unknown mode error, decimation attribute carry, retopology colour, OBJ/PLY vertex colour output, split colour transfer |
-| `crates/gouge-app/tests/input.rs` | 7 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files, multires and remesh/export controls; guide drag, retopo stats and export, polygroup/mask controls, subtool split/rename/select/merge/duplicate/remove/undo at 900 px; v0.5.0 Paint tab, tabs at 900 px, view switch, colour-brush drag painting, Fill, mask cavity, insert shape |
-| `crates/gouge-mcp/tests/protocol.rs` | 10 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options, v0.3 multires/polish/export options, v0.4 retopo, polygroups, masks, subtools, merged export and undo; v0.5 paint, fill, fill by group, pick, clear, cavity mask, insert mesh, render view, colour export and format v4 round trip |
-| `crates/gouge-cli/tests/cli.rs` | 12 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism, v0.3 multires, remesh polish and export options, v0.4 retopo, polygroups, masks, subtools, split, merged export and decimation; v0.5 paint, fill, clear, pick, mask cavity, insert mesh, render views, colour export, batch steps and format v4 round trip |
+| `crates/gouge-app/tests/input.rs` | 8 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files, multires and remesh/export controls; guide drag, retopo stats and export, polygroup/mask controls, subtool split/rename/select/merge/duplicate/remove/undo at 900 px; v0.5.0 Paint tab, tabs at 900 px, view switch, colour-brush drag painting, Fill, mask cavity, insert shape; v0.6.0 Blockout section: real pointer click on the Subtools tab, typing the prompt, clicking Run blockout, determinism, subtool add plus one-step Ctrl+Z undo, image blockout, error line and all five tabs at 900 px |
+| `crates/gouge-mcp/tests/protocol.rs` | 11 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options, v0.3 multires/polish/export options, v0.4 retopo, polygroups, masks, subtools, merged export and undo; v0.5 paint, fill, fill by group, pick, clear, cavity mask, insert mesh, render view, colour export and format v4 round trip; v0.6 list_blockout_presets, prompt and image blockout parity with core, refine with remesh/apply_stroke/paint_color, one-step subtool undo and blockout errors |
+| `crates/gouge-cli/tests/cli.rs` | 15 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism, v0.3 multires, remesh polish and export options, v0.4 retopo, polygroups, masks, subtools, split, merged export and decimation; v0.5 paint, fill, clear, pick, mask cavity, insert mesh, render views, colour export, batch steps and format v4 round trip; v0.6 blockout prompt/image/batch/errors, provider missing key and closed port, provider mock HTTP server with key non-leak |
 
-Total: 82 tests. `cargo test --workspace` runs them all.
+Total: 95 tests. `cargo test --workspace` runs them all. `cargo run -p gouge-core --example make_blockout_fixtures` regenerates the checked-in blockout fixtures under `examples/blockout/`.

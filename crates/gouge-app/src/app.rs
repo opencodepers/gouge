@@ -262,6 +262,14 @@ pub struct EditorApp {
     insert_rot: [f32; 3],
     insert_mirror: bool,
     insert_remesh: bool,
+    blockout_prompt: String,
+    blockout_image: String,
+    blockout_seed: u64,
+    blockout_res: f32,
+    blockout_smooth: u32,
+    blockout_mirror: bool,
+    blockout_hosted: bool,
+    blockout_result: Option<String>,
     smoke_deadline: Option<Instant>,
     smoke_armed: bool,
     drag: Option<StrokeDrag>,
@@ -337,6 +345,14 @@ impl EditorApp {
             insert_rot: [0.0, 0.0, 0.0],
             insert_mirror: false,
             insert_remesh: true,
+            blockout_prompt: "mushroom house".to_owned(),
+            blockout_image: String::new(),
+            blockout_seed: 0,
+            blockout_res: 96.0,
+            blockout_smooth: 1,
+            blockout_mirror: false,
+            blockout_hosted: false,
+            blockout_result: None,
             smoke_deadline: None,
             smoke_armed: false,
             drag: None,
@@ -1800,6 +1816,10 @@ impl EditorApp {
                         self.ui_polygroups(ui);
                     }
                     InspectorTab::Subtools => {
+                        self.ui_blockout(ui);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
                         self.ui_subtools(ui);
                     }
                     InspectorTab::Export => {
@@ -2370,6 +2390,132 @@ impl EditorApp {
         );
     }
 
+    // ------------------------------------------------------ blockout
+
+    pub fn set_blockout_prompt(&mut self, prompt: &str) {
+        self.blockout_prompt = prompt.to_owned();
+    }
+
+    pub fn set_blockout_image(&mut self, path: &str) {
+        self.blockout_image = path.to_owned();
+    }
+
+    pub fn set_blockout_seed(&mut self, seed: u64) {
+        self.blockout_seed = seed;
+    }
+
+    pub fn set_blockout_res(&mut self, res: f32) {
+        self.blockout_res = res;
+    }
+
+    pub fn set_blockout_smooth(&mut self, passes: u32) {
+        self.blockout_smooth = passes;
+    }
+
+    pub fn set_blockout_mirror(&mut self, on: bool) {
+        self.blockout_mirror = on;
+    }
+
+    pub fn set_blockout_hosted(&mut self, on: bool) {
+        self.blockout_hosted = on;
+    }
+
+    /// Result line of the last blockout run (stats or error text).
+    pub fn blockout_result(&self) -> Option<&str> {
+        self.blockout_result.as_deref()
+    }
+
+    /// Run the blockout with the current Blockout tab fields. With a document open the result is
+    /// added as a new active subtool (one undo step); with no document it starts a new one.
+    pub fn run_blockout(&mut self) {
+        let started = Instant::now();
+        let prompt = self.blockout_prompt.trim().to_owned();
+        let image = self.blockout_image.trim().to_owned();
+        let res = self.blockout_res;
+        let smooth = self.blockout_smooth.min(4);
+        let seed = self.blockout_seed;
+        let built = if self.blockout_hosted {
+            if !image.is_empty() {
+                Err("hosted provider is only for text prompts; clear the image path for offline image blockout".to_owned())
+            } else {
+                gouge_core::provider_blockout(
+                    &prompt,
+                    seed,
+                    res,
+                    smooth,
+                    0.45,
+                    self.blockout_mirror,
+                )
+                .map(|(vol, info, _img)| (vol, info))
+            }
+        } else if !image.is_empty() {
+            gouge_core::load_blockout_image(std::path::Path::new(&image)).and_then(|img| {
+                gouge_core::image_blockout(&img, res, 0.45, smooth, self.blockout_mirror)
+            })
+        } else {
+            gouge_core::prompt_blockout(&prompt, seed, res, smooth)
+        };
+        let (vol, info) = match built {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("Blockout failed: {e}");
+                self.blockout_result = Some(msg.clone());
+                self.set_status(StatusKind::Error, msg);
+                return;
+            }
+        };
+        let name = match info.method.as_str() {
+            "prompt" => info.preset.clone(),
+            "provider" => "hosted blockout".to_owned(),
+            _ => "image blockout".to_owned(),
+        };
+        let added = self.doc.is_some();
+        if added {
+            let material = self.material.name().to_owned();
+            let Some(doc) = self.doc.as_mut() else {
+                return;
+            };
+            if let Err(e) = doc.add_subtool(&name, vol, &material) {
+                let msg = format!("Blockout failed: {e}");
+                self.blockout_result = Some(msg.clone());
+                self.set_status(StatusKind::Error, msg);
+                return;
+            }
+            self.request_mesh();
+        } else {
+            let doc = SculptDoc::new(name.clone(), vol);
+            self.set_document(
+                doc,
+                None,
+                &format!("New {} blockout at {:.0} voxels per unit.", name, res),
+            );
+        }
+        let tris = self
+            .doc
+            .as_ref()
+            .map(|d| gouge_mesh::extract_mesh(&d.volume).triangle_count())
+            .unwrap_or(0);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mn = info.bounds_min.unwrap_or([0.0; 3]);
+        let mx = info.bounds_max.unwrap_or([0.0; 3]);
+        let stats = format!(
+            "{} ({}) added as {} in {:.0} ms: bounds [{:.2}, {:.2}, {:.2}] to [{:.2}, {:.2}, {:.2}]; {} active blocks, {} cells, {} triangles",
+            name,
+            info.preset,
+            if added { "active subtool (one undo step)" } else { "new document" },
+            ms,
+            mn[0], mn[1], mn[2], mx[0], mx[1], mx[2],
+            info.active_blocks,
+            info.cells(),
+            tris
+        );
+        self.blockout_result = Some(stats);
+        self.set_status(
+            StatusKind::Good,
+            format!("Blockout ready: {} ({} triangles).", name, tris),
+        );
+    }
+
     // ------------------------------------------------------ paint, masks, insert mesh
 
     /// Switch the inspector tab by name ("sculpt", "paint", "topology", "subtools", "export").
@@ -2829,6 +2975,87 @@ impl EditorApp {
                 .size(10.5)
                 .color(theme::FAINT),
         );
+    }
+
+    fn ui_blockout(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Blockout");
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Offline prompt to coarse base volume. Shape grammar; deterministic for a seed.",
+            )
+            .size(10.5)
+            .color(theme::FAINT),
+        );
+        ui.label(RichText::new("Prompt").size(11.0).color(theme::MUTED));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.blockout_prompt)
+                .desired_width(f32::INFINITY)
+                .hint_text("mushroom house"),
+        );
+        ui.label(
+            RichText::new("Image file (optional; PNG, PGM or BMP; overrides prompt)")
+                .size(11.0)
+                .color(theme::MUTED),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut self.blockout_image)
+                .desired_width(f32::INFINITY)
+                .hint_text("path/to/sketch.png"),
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Seed").size(11.0).color(theme::MUTED));
+            ui.add(egui::DragValue::new(&mut self.blockout_seed).speed(1.0));
+            ui.label(RichText::new("Res").size(11.0).color(theme::MUTED));
+            ui.add(
+                egui::DragValue::new(&mut self.blockout_res)
+                    .range(8.0..=256.0)
+                    .speed(1.0)
+                    .fixed_decimals(0),
+            );
+            ui.label(RichText::new("Smooth").size(11.0).color(theme::MUTED));
+            ui.add(
+                egui::DragValue::new(&mut self.blockout_smooth)
+                    .range(0..=4)
+                    .speed(0.1),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.blockout_mirror,
+                RichText::new("Mirror X").size(12.0),
+            )
+            .on_hover_text("Mirror the image blockout across X = 0.");
+            ui.checkbox(
+                &mut self.blockout_hosted,
+                RichText::new("Hosted (Stability)").size(12.0),
+            )
+            .on_hover_text("Optional hosted provider for text prompts; needs GOUGE_STABILITY_KEY. Off = offline.");
+        });
+        if ui.button("Run blockout").clicked() {
+            self.run_blockout();
+        }
+        ui.label(
+            RichText::new(format!(
+                "Presets: {}",
+                gouge_core::PROMPT_PRESETS
+                    .iter()
+                    .map(|(_, p)| *p)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .size(10.5)
+            .color(theme::FAINT),
+        );
+        ui.label(
+            RichText::new("Adds a new active subtool when a document is open (one undo step), or starts a new document.")
+                .size(10.5)
+                .color(theme::FAINT),
+        );
+        if let Some(result) = &self.blockout_result {
+            ui.add_space(4.0);
+            ui.label(RichText::new(result).size(11.0).color(theme::TEXT));
+        }
     }
 
     fn ui_insert(&mut self, ui: &mut Ui) {

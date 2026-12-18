@@ -672,13 +672,15 @@ fn v04_topology_tools_cover_retopo_polygroups_masks_and_subtools() {
         "remove_subtool",
         "merge_subtool",
         "split_subtool",
+        "blockout",
+        "list_blockout_presets",
     ] {
         assert!(
             names.contains(&tool.to_owned()),
             "tools/list must include {tool}"
         );
     }
-    assert_eq!(names.len(), 46);
+    assert_eq!(names.len(), 48);
 
     call_ok(
         &mut s,
@@ -993,4 +995,177 @@ fn v05_paint_mask_insert_tools_and_round_trip() {
     assert!(bad_col.contains("colour"), "{bad_col}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn blockout_fixture(name: &str) -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/blockout")
+        .join(name)
+}
+
+#[test]
+fn v06_mcp_blockout_presets_flow_refine_and_errors() {
+    let mut server = Server::new();
+    let presets = call_ok(&mut server, "list_blockout_presets", json!({}));
+    let list = presets["presets"].as_array().expect("presets array");
+    assert_eq!(list.len(), 10);
+    assert!(list
+        .iter()
+        .any(|p| p["name"] == "mushroom-house" && p["prompt"] == "mushroom house"));
+    assert!(list.iter().any(|p| p["prompt"] == "dragon skull"));
+    assert_eq!(presets["offline_default"], true);
+    assert_eq!(presets["providers"], json!(["stability"]));
+    assert_eq!(presets["provider_key_env"], "GOUGE_STABILITY_KEY");
+
+    // Prompt blockout with no open document creates one, with the same numbers as the CLI/core.
+    let r = call_ok(
+        &mut server,
+        "blockout",
+        json!({"prompt": "mushroom house", "seed": 7, "res": 48, "smooth": 1}),
+    );
+    let (_, info) = gouge_core::prompt_blockout("mushroom house", 7, 48.0, 1).unwrap();
+    assert_eq!(r["method"], "prompt");
+    assert_eq!(r["preset"], "mushroom-house");
+    assert_eq!(r["seed"], 7);
+    assert_eq!(r["added_subtool"], false);
+    assert_eq!(
+        r["active_blocks"].as_u64().unwrap() as usize,
+        info.active_blocks
+    );
+    assert_eq!(
+        r["solid_blocks"].as_u64().unwrap() as usize,
+        info.solid_blocks
+    );
+    assert_eq!(r["cells"].as_u64().unwrap() as usize, info.cells());
+    assert_eq!(
+        r["blocks"].as_u64().unwrap() as usize,
+        info.active_blocks + info.solid_blocks
+    );
+    assert!(r["triangles"].as_u64().unwrap() > 100);
+    for k in 0..3 {
+        let got = r["bounds_min"][k].as_f64().unwrap() as f32;
+        let want = info.bounds_min.unwrap()[k];
+        assert!((got - want).abs() < 1e-4, "bounds_min[{k}] {got} vs {want}");
+        let got = r["bounds_max"][k].as_f64().unwrap() as f32;
+        let want = info.bounds_max.unwrap()[k];
+        assert!((got - want).abs() < 1e-4, "bounds_max[{k}] {got} vs {want}");
+    }
+    let sculpt = call_ok(&mut server, "sculpt_info", json!({}));
+    assert!(sculpt["triangles"].as_u64().unwrap() > 100);
+    assert_eq!(sculpt["subtools"]["count"], 1);
+
+    // Refine the blockout with the existing tools: remesh, brush stroke and polypaint.
+    let rem = call_ok(&mut server, "remesh", json!({"res": 48}));
+    assert_eq!(rem["remesh"]["new_res"], 48.0);
+    let stroke = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({
+            "brush": "draw",
+            "points": [[0.0, 0.5, 0.0], [0.05, 0.48, 0.0]],
+            "radius": 0.15,
+            "strength": 0.5
+        }),
+    );
+    assert!(
+        stroke["blocks_changed"].as_u64().unwrap() > 0,
+        "stroke: {stroke}"
+    );
+    let paint = call_ok(
+        &mut server,
+        "paint_color",
+        json!({"points": [[0.0, 0.5, 0.0]], "radius": 0.15, "color": "#e6331a"}),
+    );
+    let col = paint["color"].as_array().expect("color array");
+    assert!(
+        (col[0].as_f64().unwrap() - 0.902).abs() < 0.01,
+        "paint: {paint}"
+    );
+
+    // A second blockout adds a new active subtool as one undo step.
+    let r2 = call_ok(
+        &mut server,
+        "blockout",
+        json!({"prompt": "dragon skull", "res": 48, "smooth": 0}),
+    );
+    assert_eq!(r2["preset"], "dragon-skull");
+    assert_eq!(r2["added_subtool"], true);
+    assert_eq!(r2["active_subtool"], 1);
+    assert!(r2["undo_depth"].as_u64().unwrap() >= 1);
+    let st = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(st["subtools"]["count"], 2);
+    let undone = call_ok(&mut server, "undo", json!({}));
+    assert!(
+        undone["undone"]
+            .as_str()
+            .unwrap_or("")
+            .contains("add subtool"),
+        "undo: {undone}"
+    );
+    let st = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(st["subtools"]["count"], 1);
+
+    // Image blockout, mirrored, added as a subtool.
+    let img = blockout_fixture("mushroom.png");
+    let ri = call_ok(
+        &mut server,
+        "blockout",
+        json!({"image": img.to_str().unwrap(), "res": 40, "mirror_x": true, "depth_scale": 0.4}),
+    );
+    assert_eq!(ri["method"], "image");
+    assert_eq!(ri["mirrored"], true);
+    assert_eq!(ri["image_width"], 64);
+    assert_eq!(ri["image_height"], 64);
+    assert!((ri["depth_scale"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+    assert_eq!(ri["added_subtool"], true);
+    assert!(ri["bounds_size"][2].as_f64().unwrap() <= 0.42);
+    let st = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(st["subtools"]["count"], 2);
+    assert_eq!(st["subtools"]["subtools"][1]["name"], "image blockout");
+
+    // Errors: missing image, wrong format, bad args, unknown provider.
+    let e = call_err(
+        &mut server,
+        "blockout",
+        json!({"image": "/no/such/file.png"}),
+    );
+    assert!(e.contains("cannot read image"), "error: {e}");
+    let bad = std::env::temp_dir().join(format!("gouge-mcp-bad-{}.png", std::process::id()));
+    std::fs::write(&bad, b"junk").unwrap();
+    let e = call_err(
+        &mut server,
+        "blockout",
+        json!({"image": bad.to_str().unwrap()}),
+    );
+    assert!(e.contains("PNG") || e.contains(".png"), "error: {e}");
+    let _ = std::fs::remove_file(&bad);
+    let e = call_err(
+        &mut server,
+        "blockout",
+        json!({"prompt": "cat", "image": img.to_str().unwrap()}),
+    );
+    assert!(e.contains("exactly one"), "error: {e}");
+    let e = call_err(&mut server, "blockout", json!({}));
+    assert!(e.contains("pass `prompt`"), "error: {e}");
+    let e = call_err(
+        &mut server,
+        "blockout",
+        json!({"prompt": "cat", "smooth": 9}),
+    );
+    assert!(e.contains("`smooth`"), "error: {e}");
+    let e = call_err(
+        &mut server,
+        "blockout",
+        json!({"prompt": "cat", "provider": "nope"}),
+    );
+    assert!(e.contains("unknown provider"), "error: {e}");
+    if std::env::var_os("GOUGE_STABILITY_KEY").is_none() {
+        let e = call_err(
+            &mut server,
+            "blockout",
+            json!({"prompt": "cat", "provider": "stability"}),
+        );
+        assert!(e.contains("no API key"), "error: {e}");
+        assert!(e.contains("GOUGE_STABILITY_KEY"), "error: {e}");
+    }
 }
