@@ -1,0 +1,43 @@
+name: Showcase
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  showcase:
+    name: Restore fonts and regenerate showcase images
+    runs-on: ubuntu-24.04
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa lavapipe and X libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libx11-6 \
+            libxcursor1 libxrandr2 libxi6 libx11-xcb1 libgl1 libwayland-client0
+      - name: Restore bundled fonts (Inter, JetBrains Mono)
+        run: bash scripts/fetch-fonts.sh
+      - name: Build release binaries
+        run: cargo build --release --locked -p gouge-cli -p gouge-app
+      - name: Render showcase images
+        run: bash scripts/build-showcase.sh assets/showcase
+      - name: Commit fonts and showcase images
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add crates/gouge-app/assets/fonts assets/showcase
+          if git diff --cached --quiet; then
+            echo "Assets are unchanged."
+          else
+            git commit -m "Add bundled fonts and showcase renders from the engine and editor"
+            git push
+          fi
