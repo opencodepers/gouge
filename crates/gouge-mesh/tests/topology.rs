@@ -14,6 +14,7 @@ fn retopo_sphere_is_quad_dominant_close_deterministic_and_closed() {
         target_quads: 800,
         guides: Vec::new(),
         curvature: 0.5,
+        loops: true,
     };
     let a = retopo_volume(&vol, &opts).unwrap();
     let b = retopo_volume(&vol, &opts).unwrap();
@@ -66,6 +67,7 @@ fn retopo_guides_steer_density_and_options_validate() {
             target_quads: 600,
             guides: Vec::new(),
             curvature: 0.5,
+            loops: true,
         },
     )
     .unwrap();
@@ -83,6 +85,7 @@ fn retopo_guides_steer_density_and_options_validate() {
             target_quads: 600,
             guides,
             curvature: 0.5,
+            loops: true,
         },
     )
     .unwrap();
@@ -100,6 +103,7 @@ fn retopo_guides_steer_density_and_options_validate() {
             target_quads: 600,
             guides: vec![guide],
             curvature: 0.5,
+            loops: true,
         },
     )
     .unwrap();

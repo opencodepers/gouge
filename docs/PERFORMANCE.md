@@ -1,6 +1,80 @@
 # Performance
 
-This page records what was measured for v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v1.0.0 on the build VM (measured 2026-12-18)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X (**4 vCPUs visible**), **7,936 MiB RAM (7.9 GiB)**, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`, `gouge 1.0.0` release binary (`cargo build --release --locked -p gouge-cli -p gouge-app`), rustc 1.100.1. All numbers below are from real runs in this session. Bench script: `scripts/bench-v10.sh` (sections `vm`, `layers`, `split`, `prop`, `insert`, `retopo`). Core timings are in-process `Instant` values from `gouge batch` or one CLI invocation including process start, load and save; where a number is a whole CLI call it says so. The v0.5.0 and earlier comparisons are the recorded numbers from the earlier sections of this file (same VM type; older sessions had 2 vCPUs for some rows).
+
+### Morph layers (stone head res 256, 750,576 triangles, 9,214 blocks)
+
+Built: `gouge new --shape head --res 224` 1,372.5 ms; `remesh 256` 513.3 ms (7,180 -> 9,214 active blocks); `info` load 51.6 ms, extraction 186.4 to 270.7 ms.
+
+| Operation (one CLI call unless noted) | Result | Time |
+| --- | --- | --- |
+| `layer-add --name "brow ridge"` | 1 layer, selected, recording | 92.1 ms (mostly load) |
+| 4-dab inflate recorded into the layer (`brush ... --json`) | 1,271 blocks changed, 768,918 triangles, extraction 205.1 ms, saved file 32,646,050 B | 117.6 ms sim |
+| `layer-strength 0.5` / `0.25` / `1.0` | level re-evaluated from the exact base | 125.2 / 116.6 / 121.5 ms |
+| `layer-mute true` / `false` | level re-evaluated from the exact base | 135.4 / 142.8 ms |
+| `layer-bake 0` | 0 layers left, base holds the effect | 146.6 ms |
+| `layer-add` then `layer-remove 0` | removed layer, effect taken out | 110.1 ms (remove) |
+
+Saved file sizes: stone head without layers 20,473,345 B (v1.0.0 `new` + `brush` + `remesh`); with the recorded layer 32,646,050 B (the layer delta holds the 1,271 changed blocks); after bake 29,117,752 B (no layer payload, the baked base is denser than the plain head because of the stroke). A layer stores only the blocks it touched; layer strength and mute cost is a re-evaluation of the layer's blocks plus load and save of the 256-level file.
+
+### Split by polygroup (sphere res 192, group paint 38,567 cells, batch)
+
+| Case | v0.5.0 | v1.0.0 |
+| --- | --- | --- |
+| Single-level sphere res 192 (346,956 triangles) | 57,993.0 ms, 6,572 new / 340,384 remaining triangles, single-level parts, masks and groups lost | **2,079.9 ms**, 42,768 new / 376,460 remaining triangles, all attributes kept |
+| Three-level sphere 96 / 192 / 384, group + colour + mask painted on level 1 | not supported (single level only) | **2,463.4 ms**, both parts keep 3 levels; new part reports 105 mask blocks, 105 colour blocks, 106 group blocks |
+
+The v1.0.0 single-level split is **27.9x faster** than v0.5.0. Both parts together have 419,228 triangles against 346,956 in the source (+20.8%): the two cut faces are new surface. The three-level case includes building the dense reference grid and classifying 16,384 blocks on the res-384 level; `subdivide` 96 -> 192 took 248.0 ms and 192 -> 384 took 930.0 ms in the same batch. The cut follows the voxel-grid polygroup boundary (six-neighbour breadth-first labelling of the interior from the surface regions), so it is a voxel staircase, and the removed cap can be wider inside than its surface patch; see the showcase images `examples/renders/v10-split-source.png` and `v10-split-part.png`.
+
+### Low-level multires propagation (head 64 -> 128 -> 256, level 0, same stroke as the v0.3.0 / v0.5.0 rows)
+
+`gouge new --shape head --res 64` (104.4 ms), `subdivide` to 128 (108.8 ms, 2,290 blocks), `subdivide` to 256 (399.1 ms, 9,146 blocks), `set-level 0`, then the 4-dab inflate (`--brush inflate --points "0.0,-0.35,0.35;0.1,-0.3,0.38" --radius 0.22 --strength 0.6`), three fresh copies:
+
+| Run | Brush time (in-process) | Result |
+| --- | --- | --- |
+| 1 | 266.4 ms | 77 base blocks changed, 46,928 triangles, history 2,714,988 B |
+| 2 | 276.6 ms | same |
+| 3 | 241.4 ms | same |
+
+Before (v0.3.0 session on 2 vCPU): 9,949.9 ms in the brush JSON, 9,086.3 ms in the showcase run. Saved file 35,513,360 B. The pass visits only higher-level blocks above the 77 changed low blocks and caches the low-field patch per high block; `crates/gouge-core/tests/v10.rs` checks the result against the full propagation pass sample by sample.
+
+### Join remesh (insert mesh with remesh join)
+
+| Case | v0.5.0 | v1.0.0 |
+| --- | --- | --- |
+| Sphere res 192 (346,956 triangles, 4,144 blocks) + cylinder at (0.55,0,0), size 0.4, rotation (0,0,25), join remesh | 4,706.2 ms, 493,248 triangles, 6,203 blocks; masks, polygroups, colour and higher levels dropped | **3,560.3 ms**, 493,248 triangles, 6,203 active blocks |
+| Two-level sphere 96 / 192 (level 0 has polygroup 3, colour and mask) + cylinder insert, join remesh at res 96 | not supported (dropped) | **1,365.8 ms**; `higher_levels_kept: 1`, `masks_kept: 45`, `groups_kept: 45`, `colors_kept: 45`; level 0 1,252 -> 1,380 blocks, 114,048 triangles; level 1 still present at res 192 with 347,544 triangles |
+
+The join remesh is faster than v0.5.0 because attributes are carried by the nearest old grid point in the resampler instead of being dropped, and the higher-level pass uses the changed-block propagation.
+
+### Retopology with edge loops (stone head res 128 with the stone strokes, 188,080 triangles)
+
+| Target | Mode | Quads | Triangles | Faces | Quad % | Plain baseline % | Loops | Mean loop length | Quads on loops of 4+ | Before mean / max distance | After mean / max distance | Time |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2000 | loop-guided (default) | 1,807 | 354 | 2,161 | **83.62** | 87.44 | 433 | 8.25 | 99.11% | 0.0015 / 0.0181 | 0.0015 / 0.0181 | 394.4 to 514.7 ms |
+| 2000 | `--no-loops` | 1,851 | 266 | 2,117 | 87.44 | 87.44 | 0 | - | - | 0.0015 / 0.0181 | 0.0015 / 0.0181 | 386.1 to 492.2 ms |
+| 5000 | loop-guided (default) | - | - | - | **82.78** | 85.98 | 1,085 | 8.23 | 98.39% | 0.0 / 0.007 | 0.0 / 0.007 | 246.9 to 256.2 ms |
+| 5000 | `--no-loops` | - | - | - | 85.98 | 85.98 | 0 | - | - | 0.0 / 0.007 | 0.0 / 0.007 | 211.6 to 242.1 ms |
+
+Both runs use 1,986 vertices, 3,968 extracted triangles, `retopo_res` 18.73 v/unit from `source_res` 128, 0 boundary edges. Distances are in world units (1 unit = 100 mm) from output vertices and face centres to the active level's SDF surface; before is the extracted mesh, after is the decimated mesh. They are equal because pairing triangles into quads does not move vertices. Loop-guided pairing takes the alignment-ranked pairs first and then augments with alternating paths, so it keeps almost all quads the plain pairing makes; on the stone head it ends 3.8 points below the plain pairing (83.62% against 87.44%) while 99% of its quads sit on loops of four or more quads (mean loop length 8.25). The exported OBJ/PLY faces come from the same pairing as the stats (`write_obj_faces`, `write_ply_faces`), so the exported quad count equals `quads`.
+
+### Checks
+
+- 106 tests pass with `cargo test --workspace --locked` (core 48, mesh 21, editor 9, CLI 16, MCP 12); `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean; `cargo check --workspace --locked` clean.
+- Editor Morph layers section at 1440 x 900: measured button rect `[[1156.0, 714.0] - [1235.0, 730.0]]` for Add layer, inside the 900 px viewport without scrolling; headless input test `v10_editor_layers_controls_work_at_900_px` clicks it and the layer row with real pointer events.
+- Showcase script `scripts/build-v10-showcase.sh` wrote 7 PNGs (1200 x 1200, supersample 2, or the 1440 x 900 editor screenshot) on llvmpipe.
+
+### Not measured in v1.0.0
+
+- **Adaptive remesh density.** Not implemented, so nothing to measure; reason in [ROADMAP.md](ROADMAP.md).
+- **Split at res 384 as the reference level, or levels above 3.** Measured on res 192 single level and a 96/192/384 stack with the group on level 1. A reference level at the top of a deep stack was not benchmarked.
+- **Layer operations on a full 3-level head.** Measured on the res-256 single-level stone head; a layer lives on one level, so the per-block cost is the same, but the file size with several layers on a multi-level document was not measured.
+- **Retopology with guide polylines under loop guidance.** Measured without guides; the guide tangent seeding and the loop stats are unit tested, not benchmarked on a guide-heavy model.
+- **Windowed interaction, hardware GPU timings and the macOS/Windows binaries** remain unverified, as in every earlier release.
 
 ## v0.6.0 on the build VM (measured 2026-12-18)
 

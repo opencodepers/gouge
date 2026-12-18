@@ -523,6 +523,15 @@ impl Volume {
         self.blocks.get(&b).map(|d| **d)
     }
 
+    /// Samples of any block as a plain field array (Active data, Solid = -BAND, Empty = +BAND).
+    pub fn block_values_at(&self, b: BCoord) -> [f32; BLOCK_POINTS] {
+        match self.block_at(b) {
+            Block::Active(d) => *d,
+            Block::Solid => [-BAND; BLOCK_POINTS],
+            Block::Empty => [BAND; BLOCK_POINTS],
+        }
+    }
+
     pub fn mask_block_at(&self, b: BCoord) -> Option<Box<[u8; BLOCK_POINTS]>> {
         self.mask.get(&b).cloned()
     }

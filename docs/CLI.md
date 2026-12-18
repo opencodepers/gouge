@@ -20,6 +20,13 @@ Commands:
   paint-clear  Remove every polypaint colour block on the active level
   pick-color  Read the polypaint colour at a point on the surface
   mask-cavity  Mask surface cells with concave curvature above a threshold
+  layers  List the morph layers of the active subtool
+  layer-add  Add a morph layer on the active level and select it for stroke recording
+  layer-select  Select the layer that records strokes (omit --layer to select none)
+  layer-strength  Set a layer's strength (-1 to 1) and re-evaluate its level
+  layer-mute  Mute or unmute a layer
+  layer-remove  Remove a layer and take its effect out of the level
+  layer-bake  Bake a layer's effect into the base field and remove the layer
   insert-mesh  Insert a starter shape or OBJ mesh into the active level
   import  Voxelize an OBJ mesh into a new .gouge document
   export  Export the extracted mesh as OBJ, PLY or STL
@@ -45,7 +52,7 @@ Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. E
 - One world unit is 100 mm (`mm_per_unit: 100`). A voxel at resolution 224 is 100 / 224 = 0.446 mm; a 2 mm voxel target equals 50 voxels per unit.
 - Field edits, remesh resampling and mesh extraction run on several threads (`--threads N` or `GOUGE_THREADS=N`). The result never depends on the thread count: the same input gives byte-identical output with 1 or 8 threads.
 - Brush radius is in world units. Points passed to a stroke snap onto the nearest surface; points further than the active band from the surface are ignored.
-- A `.gouge` file (format version 3) stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask blocks (`u8`), solid z-ranges per block column, resolution and origin, plus the document name, symmetry flag, active subtool, and for each subtool its name, visibility, material and active level; mask and polygroup bytes are stored per block per level. Version 1 files (v0.1.0 and v0.2.0) still open and become one-level documents. Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh.
+- A `.gouge` file (format version 5 since v1.0.0) stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask, polygroup and RGB colour blocks, solid z-ranges per block column, resolution and origin, plus the document name, symmetry flag, active subtool, and for each subtool its name, visibility, material, active level, selected morph layer and morph layers (name, level, strength, muted, delta block list and 729-float delta blocks after the subtool's level payloads; see [SPEC.md](SPEC.md)). Versions 1 to 4 still open and rewrite as version 5. Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh. A file without layers has the same layout and size as under version 4 apart from the version number.
 - Files are deterministic: the same shape and resolution produce byte-identical files.
 
 ## `gouge new`
@@ -224,7 +231,7 @@ gouge remesh [OPTIONS] <PATH>
   --json                    Print JSON instead of text
 ```
 
-Pass `--res` or `--voxel-size-mm`; they are mutually exclusive on the command line and must agree if both are sent through a batch script or MCP. Resamples the active level to the new grid by trilinear interpolation and saves the document. Higher multires levels are removed by a remesh (the undo entry keeps them). The shape is kept. Detail finer than the new voxel size is lost when you lower the resolution; raising it increases the triangle count.
+Pass `--res` or `--voxel-size-mm`; they are mutually exclusive on the command line and must agree if both are sent through a batch script or MCP. Resamples the active level to the new grid by trilinear interpolation and saves the document. Since v1.0.0 a remesh **keeps higher multires levels** (the remesh delta is propagated into them), **carries masks, polygroups and colour** to the new grid by the nearest old grid point, and prunes morph layers on the remeshed level (undo restores them). The shape is kept. Detail finer than the new voxel size is lost when you lower the resolution; raising it increases the triangle count.
 
 What the polish options do and cost:
 
@@ -238,13 +245,13 @@ Text output:
 
 ```
 remeshed 224 -> 256 voxels/unit (voxel size 0.391 mm, 1 smoothing passes) in 501.2 ms
-options: snap_grid=false project=false fill_holes=false (holes filled 0, blocks 0), higher levels removed 0
+options: snap_grid=false project=false fill_holes=false (holes filled 0, blocks 0), higher levels kept 0, masks kept 0, groups kept 0, colors kept 0
 blocks: 6988 -> 9256 active, memory 19.4 MiB, undo memory 20316672 bytes
 triangles: 757472 (vertices 378738)
 extraction_ms: 180.4
 ```
 
-JSON output: `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes", "snapped_grid", "projected", "holes_filled", "hole_blocks_filled", "removed_higher_levels"}, "ms", "threads", "history_bytes", "triangles", "vertices", "extraction_ms", "saved_bytes"}`.
+JSON output: `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes", "snapped_grid", "projected", "holes_filled", "hole_blocks_filled", "removed_higher_levels" (always 0 since v1.0.0), "higher_levels_kept", "masks_kept", "groups_kept", "colors_kept"}, "ms", "threads", "history_bytes", "triangles", "vertices", "extraction_ms", "saved_bytes"}`. `higher_levels_kept` is the number of higher levels that received the propagated delta; `masks_kept`, `groups_kept` and `colors_kept` are the attribute block counts carried to the new grid.
 
 ## `gouge import`
 
@@ -344,7 +351,7 @@ Runs steps in order inside one process, so undo history spans steps. Relative pa
 | `open` | `path` | Loads a document and makes it current |
 | `brush` | `points` (array of `[x,y,z]`), `brush`, `radius`, `strength`, `falloff`, `spacing`, `symmetry_x` | One stroke, one undo step |
 | `stroke` | `file` or `spec` | Applies a stroke spec. Each path is one undo step |
-| `remesh` | `res` or `voxel_size_mm`, `smooth` (default 0), `snap_grid`, `project`, `fill_holes`, `hole_limit_blocks` | Resamples the active level and removes higher levels. Undoable in-process (one entry stores the levels before the remesh) |
+| `remesh` | `res` or `voxel_size_mm`, `smooth` (default 0), `snap_grid`, `project`, `fill_holes`, `hole_limit_blocks` | Resamples the active level, carries masks, polygroups and colour to the new grid and keeps higher levels (propagated delta; since v1.0.0). Undoable in-process (one entry stores the levels before the remesh) |
 | `subdivide` | none | Adds a higher level at twice the top resolution and makes it active. Undoable |
 | `set_level` | `level` (integer) | Makes that level active. Not an undo step |
 | `delete_higher` (alias `delete_higher_levels`) | none | Deletes every level above the active one. Undoable |
@@ -370,9 +377,11 @@ Every step prints one line `[n] ...` so a batch log reads like a transcript. Bat
 
 ## Topology commands (v0.4.0)
 
-### `gouge retopo <PATH> --target-quads N [--guides "x,y,z;x,y,z"]... [--curvature 0..1] [--out FILE.obj|.ply] [--json]`
+### `gouge retopo <PATH> --target-quads N [--guides "x,y,z;x,y,z"]... [--curvature 0..1] [--no-loops] [--out FILE.obj|.ply] [--json]`
 
-Builds a curvature- and guide-weighted quad-dominant retopology mesh from the active level. It does not modify the document. `--target-quads` is 50 to 500000 (default 2000); the quad count lands near the target (about 80% of it on a sphere, 59% to 61% on a detailed stone head). Guide polylines keep vertices near them (density steer only, no edge loops). JSON fields: `target_quads`, `quads`, `triangles`, `faces`, `quad_percent`, `vertices`, `source_res`, `retopo_res`, `extracted_triangles`, `mean_surface_distance`, `max_surface_distance`, `boundary_edges`, `guides`, `curvature`, `ms`, `output`, `load_ms`.
+Builds a curvature- and guide-weighted quad-dominant retopology mesh from the active level. It does not modify the document. `--target-quads` is 50 to 500000 (default 2000). Since v1.0.0 quad pairing is **loop-guided** by default: a tangent direction field seeded by guide tangents near guides and by curvature elsewhere steers which triangles pair, and quad strips follow that field; `--no-loops` uses the plain greedy pairing. Guide polylines still keep vertices near them through the weighted collapse. `--out` writes the faces chosen by this run (loop-guided or plain), so the number of 4-sided `f` lines equals `quads`.
+
+JSON fields: `target_quads`, `quads`, `triangles`, `faces`, `quad_percent`, `quad_percent_baseline` (plain greedy pairing on the same decimated mesh), `vertices`, `source_res`, `retopo_res`, `extracted_triangles`, `mean_surface_distance`, `max_surface_distance` (after retopology, world units), `mean_surface_distance_before`, `max_surface_distance_before` (on the extracted pre-retopology mesh, world units), `boundary_edges`, `guides`, `curvature`, `edge_loops`, `loops`, `mean_loop_length`, `loop_quad_percent`, `ms`, `output`, `load_ms`. Measured on the stone head at 128 v/unit with target 2000: 83.62% quads loop-guided against 87.44% plain, 433 loops, mean loop length 8.25 quads, 99.11% of quads on loops of four or more quads, mean surface distance 0.0015 before and after (pairing does not move vertices).
 
 ### Polygroups and masks
 
@@ -390,8 +399,8 @@ Each mutating command saves the document. Mask JSON: `action`, `protected_cells`
 - `gouge subtool-add <PATH> --shape sphere| cube|head|blob --res R [--name N] [--material clay|stone|terracotta|graphite] [--offset "x,y,z"] [--json]`: add from a built-in shape and make it active. `--offset` moves the new subtool in world units.
 - `gouge subtool-select <PATH> --index N`, `subtool-rename <PATH> --index N --name NEW`, `subtool-visible <PATH> --index N --visible true|false`.
 - `gouge subtool-duplicate <PATH>` (copy named `<name> copy`, becomes active), `subtool-remove <PATH> --index N` (the last one cannot be removed).
-- `gouge subtool-merge <PATH> --index N [--json]`: merge subtool N into the active subtool (boolean union on the active level, pointwise minimum). The source is resampled when its resolution or origin differs; the active subtool's higher levels are dropped. JSON adds `source`, `target`, `target_res`, `source_resampled`, `merged_active_blocks`, `memory_bytes`, `removed_subtool`.
-- `gouge subtool-split <PATH> --group G [--json]`: split the polygroup off the active subtool into a new subtool `<name> · group <id>`. Both parts are voxelized at the active resolution, become single-level and lose higher levels, masks and polygroups; the cut edge is blocky. JSON: `group`, `new_subtool`, `new_triangles`, `remaining_triangles`, `subtools`.
+- `gouge subtool-merge <PATH> --index N [--json]`: merge subtool N into the active subtool (boolean union on the active level, pointwise minimum). The source is resampled when its resolution or origin differs; the active subtool's higher levels are dropped and its layers on the merged level are kept with a refreshed base. JSON adds `source`, `target`, `target_res`, `source_resampled`, `merged_active_blocks`, `memory_bytes`, `removed_subtool`.
+- `gouge subtool-split <PATH> --group G [--json]`: split the polygroup off the active subtool into a new subtool `<name> · group <id>` as one undo step. Since v1.0.0 the split works on the voxel grids of every level: both parts keep the full level stack, masks, polygroups and polypaint are copied to both parts on every level, and morph layers are cleared on both parts. The cut follows the voxel-grid polygroup boundary (six-neighbour breadth-first labelling of the solid interior from the surface regions), so the cut wall is a voxel staircase and the removed cap can be wider inside than its surface patch. Fast: 2,079.9 ms at res 192 (346,956 triangles) against 57,993.0 ms in v0.5.0. JSON: `group`, `new_subtool`, `new_triangles`, `remaining_triangles`, `subtools`, `levels`, `masks_kept`, `groups_kept`, `colors_kept`.
 
 ### Export, render and batch changes
 
@@ -426,13 +435,38 @@ Masks surface cells whose concave curvature exceeds `--threshold` in inverse wor
 
 ### `gouge insert-mesh <PATH> (--shape SHAPE | --file OBJ) [--at "x,y,z"] [--size S] [--rotation "rx,ry,rz"] [--mirror-x] [--no-remesh] [--json]`
 
-Inserts a starter shape (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or a saved OBJ mesh into the active level at world position `--at` (default 0,0,0). `--size` scales the largest source dimension to that many world units (omit to keep the source size); `--rotation` is XYZ Euler in degrees; `--mirror-x` also inserts a copy mirrored across X = 0. The source is voxelized on the active grid and min-unioned into the level (undo step one). By default the level is then remeshed at the same resolution with detail projection (`--no-remesh` skips it; it is undo step two and drops masks, polygroups, colour and higher levels on the active level, which undo restores). JSON: `source`, `mirrored`, `scale`, `target_res`, `merged_active_blocks`, `remesh` (the join remesh stats object, or `null` with `--no-remesh`), `ms`, `triangles`, `active_blocks`. Undoable.
+Inserts a starter shape (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or a saved OBJ mesh into the active level at world position `--at` (default 0,0,0). `--size` scales the largest source dimension to that many world units (omit to keep the source size); `--rotation` is XYZ Euler in degrees; `--mirror-x` also inserts a copy mirrored across X = 0. The source is voxelized on the active grid and min-unioned into the level (undo step one). By default the level is then remeshed at the same resolution with detail projection (`--no-remesh` skips it; it is undo step two). Since v1.0.0 that join remesh keeps higher levels and carries masks, polygroups and colour to the new grid (`higher_levels_kept`, `masks_kept`, `groups_kept`, `colors_kept` in its stats object); in v0.5.0 it dropped them. JSON: `source`, `mirrored`, `scale`, `target_res`, `merged_active_blocks`, `remesh` (the join remesh stats object, or `null` with `--no-remesh`), `ms`, `triangles`, `active_blocks`. Undoable.
+
+## Morph layers (v1.0.0)
+
+Morph layers store non-destructive field offsets on one multires level of the active subtool. The evaluated level is the clamped base plus every unmuted layer's strength times its delta. Layers are level-local: a recorded stroke is not propagated to higher levels. Strength, mute, remove and bake re-evaluate from the exact base and are undoable; selecting a layer is not an undo step. Every command loads and saves the document.
+
+```
+gouge layers <PATH> [--json]
+gouge layer-add <PATH> [--name NAME] [--json]
+gouge layer-select <PATH> [--layer N | --none] [--json]
+gouge layer-strength <PATH> --layer N --strength S [--json]
+gouge layer-mute <PATH> --layer N --muted true|false [--json]
+gouge layer-remove <PATH> --layer N [--json]
+gouge layer-bake <PATH> --layer N [--json]
+```
+
+- `layers`: JSON `{layers: [{index, name, level, strength, muted, blocks, selected, recording, on_active_level}], active_level, active_layer}`.
+- `layer-add`: adds an empty layer on the active level and selects it (default name `layer N`). With a layer selected, sculpt and mask strokes on that level (when the layer is unmuted and its strength is not 0) are recorded into the layer delta divided by the strength instead of changing the base. If the layer is empty, muted or at strength 0, strokes edit the base field.
+- `layer-select`: `--layer N` selects layer N; omit `--layer` or pass `--none` to select no layer (strokes edit the base again).
+- `layer-strength`: sets the strength (-1 to 1; negative inverts the layer, 0 turns it off) and re-evaluates the level.
+- `layer-mute`: mutes or unmutes and re-evaluates the level.
+- `layer-remove`: removes the layer and takes its current effect out of the level.
+- `layer-bake`: adds the layer's current visible effect to the base field and removes the layer.
+- Errors: unknown layer index (`layer N does not exist (layers 0..M)`), strength outside -1..1 (`layer strength must be between -1.0 and 1.0`).
+- Batch steps: `layers` (no fields), `layer_add` (`name`), `layer_select` (`layer`, optional; omit for none), `layer_strength` (`layer`, `strength`), `layer_mute` (`layer`, `muted`), `layer_remove` (`layer`), `layer_bake` (`layer`). Each prints the layer count and selected index.
+- Prune rules: `delete-higher` drops layers on removed levels; `remesh` drops layers on the remeshed level; `subtool-split` clears layers on both parts; `subtool-merge` keeps layers on the merged level with a refreshed base; undo and redo restore layers with their levels. Files are `.gouge` format version 5.
 
 ## Blockout (v0.6.0)
 
 ### `gouge blockout <PATH> (--prompt TEXT | --image FILE | --provider stability --prompt TEXT) [options]`
 
-Builds a coarse base volume from a text prompt or a sketch/image and writes a `.gouge` v4 document. Offline by default: the prompt grammar and the image inflater use no network and need no API key.
+Builds a coarse base volume from a text prompt or a sketch/image and writes a `.gouge` v5 document. Offline by default: the prompt grammar and the image inflater use no network and need no API key.
 
 ```
 gouge blockout <PATH>
@@ -507,4 +541,4 @@ gouge-editor --version
 - `--smoke-test` opens the windowed editor, keeps it open for 8 seconds and closes it. CI runs it under Xvfb (`windowed-smoke` job) and checks that the window was mapped.
 - Without `--screenshot`, the app opens a native window with the wgpu backend. Open, Save, Import and Export use the native file dialogs (`rfd`; on Linux through the XDG desktop portal). Drop a `.gouge` document or an `.obj` mesh onto the window to open it.
 - Mesh extraction runs on a worker thread while the viewport keeps drawing. A spinner chip in the viewport and "Extracting mesh" in the status bar show when it is busy. Left-drag strokes only compute the dabs that are new. Until the new mesh arrives you see the mesh from before the stroke.
-- The **Subtools** tab starts with a **Blockout** section (v0.6.0: prompt, optional image path, seed, resolution, smooth passes, Mirror X, Hosted (Stability), Run blockout, preset hint, result line with bounds/blocks/cells/triangles) above the subtool list. Run blockout starts a new document when none is open, or adds a new active subtool to the open document as one undo step. The inspector has a **Multires** section (active level readout `level / highest · v/unit`, Subdivide, Up, Down, Delete higher), a **Remesh** section (voxels per unit or millimetres, 0 to 3 smoothing passes, Snap to voxel grid, Project detail, Fill small holes, last-remesh summary) and an **Export** section (Decimate slider 5% to 100%, off at 100%, and a Quad-dominant toggle for OBJ and PLY). The PLY and Export buttons use these export settings. The document panel shows the level, voxel size in mm, undo memory and the last extraction time. Invalid level steps (Up at the top, Down at the base, Delete higher with no higher level) report in the status bar.
+- The **Subtools** tab starts with a **Blockout** section (v0.6.0: prompt, optional image path, seed, resolution, smooth passes, Mirror X, Hosted (Stability), Run blockout, preset hint, result line with bounds/blocks/cells/triangles) above the subtool list, and ends with the **Morph layers** section (v1.0.0): one row per layer (select button, mute checkbox, strength drag value, **B** bake, **x** remove), **Add layer** and **Base** buttons, and a hint line; the Add layer button sits at y = 714..730 at 1440 x 900, inside the viewport without scrolling. Run blockout starts a new document when none is open, or adds a new active subtool to the open document as one undo step. The inspector has a **Multires** section (active level readout `level / highest · v/unit`, Subdivide, Up, Down, Delete higher), a **Remesh** section (voxels per unit or millimetres, 0 to 3 smoothing passes, Snap to voxel grid, Project detail, Fill small holes, last-remesh summary) and an **Export** section (Decimate slider 5% to 100%, off at 100%, and a Quad-dominant toggle for OBJ and PLY). The PLY and Export buttons use these export settings. The document panel shows the level, voxel size in mm, undo memory and the last extraction time. Invalid level steps (Up at the top, Down at the base, Delete higher with no higher level) report in the status bar.

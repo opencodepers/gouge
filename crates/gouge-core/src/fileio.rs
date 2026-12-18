@@ -1,31 +1,35 @@
 //! `.gouge` document file format: a small JSON header followed by raw little-endian samples.
 //!
-//! Layout (format version 4, written by v0.5.0 and later):
-//! - magic `GOUGE\0` + format version `u16` (little endian) = 4
+//! Layout (format version 5, written by v1.0.0 and later):
+//! - magic `GOUGE\0` + format version `u16` (little endian) = 5
 //! - header length `u32` (little endian)
 //! - UTF-8 JSON header: format tag, version, writer version, name, symmetry flag,
 //!   `active_subtool`, and `subtools`: one entry per subtool with `name`, `visible`,
-//!   `material`, `active_level` and `levels` (one entry per multires level: `res`, `origin`,
-//!   `solid` columns, `blocks`, `masks`, `groups`, `colors`)
+//!   `material`, `active_level`, `levels` (one entry per multires level: `res`, `origin`,
+//!   `solid` columns, `blocks`, `masks`, `groups`, `colors`), `layers` (one entry per morph
+//!   layer: `name`, `level`, `strength`, `muted`, `deltas` block coordinates) and
+//!   `active_layer`
 //! - for each subtool, for each level in order: 729 `f32` samples per active block, 729 `u8`
 //!   mask values per mask block, 729 `u8` polygroup labels per group block, 729 RGB triples
-//!   (3 x `u8`) per colour block
+//!   (3 x `u8`) per colour block; then for each layer of the subtool in order: 729 `f32`
+//!   delta samples per listed delta block
 //!
-//! Format version 3 (v0.4.0) has no colour blocks; version 2 (v0.3.0) has one level stack and
-//! no groups or colours; version 1 (v0.1.0, v0.2.0) has one flat level. All still load as a
-//! one-subtool document with no polypaint.
+//! Format version 4 (v0.5.0, v0.6.0) has the same header without layers; version 3 (v0.4.0)
+//! has no colour blocks; version 2 (v0.3.0) has one level stack and no groups or colours;
+//! version 1 (v0.1.0, v0.2.0) has one flat level. All still load.
 
-use crate::doc::{SculptDoc, SubTool};
+use crate::doc::{Layer, SculptDoc, SubTool};
 use crate::volume::{BlockSnapshot, Volume, BLOCK_POINTS, COLOR_BLOCK_BYTES};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
 /// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 4;
+pub const FORMAT_VERSION: u16 = 5;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -76,12 +80,31 @@ struct HeaderV2 {
 }
 
 #[derive(Serialize, Deserialize)]
+struct LayerHeader {
+    name: String,
+    level: usize,
+    #[serde(default = "default_strength")]
+    strength: f32,
+    #[serde(default)]
+    muted: bool,
+    deltas: Vec<[i32; 3]>,
+}
+
+fn default_strength() -> f32 {
+    1.0
+}
+
+#[derive(Serialize, Deserialize)]
 struct SubToolHeader {
     name: String,
     visible: bool,
     material: String,
     active_level: usize,
     levels: Vec<LevelHeader>,
+    #[serde(default)]
+    layers: Vec<LayerHeader>,
+    #[serde(default)]
+    active_layer: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,18 +129,25 @@ fn solid_columns_json(vol: &Volume) -> Vec<SolidColumn> {
         .collect()
 }
 
-/// Serialize a document into bytes (always format version 3, with every subtool and level).
+/// Serialize a document into bytes (always the current format version, with every subtool,
+/// level and morph layer).
 pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
     let meta = doc.subtool_meta();
     let mut sub_headers = Vec::with_capacity(meta.len());
     let mut payload: Vec<u8> = Vec::new();
     for (si, (name, visible, material)) in meta.into_iter().enumerate() {
-        let owned;
-        let (levels, active_level): (&[Volume], usize) = if si == doc.active_subtool() {
-            (doc.levels(), doc.active_level())
+        let owned = if si == doc.active_subtool() {
+            None
         } else {
-            owned = doc.subtool_snapshot(si).expect("subtool exists");
-            (&owned.levels, owned.active_level)
+            Some(doc.subtool_snapshot(si).expect("subtool exists"))
+        };
+        let (levels, active_level): (&[Volume], usize) = match &owned {
+            Some(st) => (&st.levels, st.active_level),
+            None => (doc.levels(), doc.active_level()),
+        };
+        let (layers, active_layer) = match &owned {
+            Some(st) => (st.layers.as_slice(), st.active_layer),
+            None => doc.active_layers(),
         };
         let mut level_headers = Vec::with_capacity(levels.len());
         for vol in levels {
@@ -153,12 +183,30 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 colors,
             });
         }
+        let mut layer_headers = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let deltas: Vec<[i32; 3]> = layer.deltas.keys().copied().collect();
+            for data in layer.deltas.values() {
+                for v in data.iter() {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            layer_headers.push(LayerHeader {
+                name: layer.name.clone(),
+                level: layer.level,
+                strength: layer.strength,
+                muted: layer.muted,
+                deltas,
+            });
+        }
         sub_headers.push(SubToolHeader {
             name,
             visible,
             material,
             active_level,
             levels: level_headers,
+            layers: layer_headers,
+            active_layer,
         });
     }
     let header = HeaderV3 {
@@ -230,7 +278,7 @@ fn read_level(bytes: &[u8], cursor: &mut usize, lh: &LevelHeader) -> Result<Volu
     Ok(vol)
 }
 
-/// Parse a document from bytes. Reads format versions 1, 2, 3 and 4.
+/// Parse a document from bytes. Reads format versions 1, 2, 3, 4 and 5.
 pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
     if bytes.len() < 12 || &bytes[..6] != MAGIC {
         return Err("not a Gouge document (bad magic)".to_owned());
@@ -314,12 +362,45 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
         for lh in &sh.levels {
             levels.push(read_level(bytes, &mut cursor, lh)?);
         }
+        let mut layers = Vec::new();
+        if version >= 5 {
+            for lh in &sh.layers {
+                let need = lh.deltas.len() * BLOCK_POINTS * 4;
+                if bytes.len() < cursor + need {
+                    return Err("truncated .gouge data section".to_owned());
+                }
+                let mut deltas = BTreeMap::new();
+                for b in &lh.deltas {
+                    let mut data = [0.0f32; BLOCK_POINTS];
+                    for v in data.iter_mut() {
+                        *v = f32::from_le_bytes([
+                            bytes[cursor],
+                            bytes[cursor + 1],
+                            bytes[cursor + 2],
+                            bytes[cursor + 3],
+                        ]);
+                        cursor += 4;
+                    }
+                    deltas.insert(*b, data);
+                }
+                layers.push(Layer {
+                    name: lh.name.clone(),
+                    level: lh.level,
+                    strength: lh.strength,
+                    muted: lh.muted,
+                    deltas,
+                });
+            }
+        }
         subtools.push(SubTool {
             name: sh.name.clone(),
             levels,
             active_level: sh.active_level,
             visible: sh.visible,
             material: sh.material.clone(),
+            layers,
+            active_layer: if version >= 5 { sh.active_layer } else { None },
+            layer_bases: BTreeMap::new(),
         });
     }
     if cursor != bytes.len() {

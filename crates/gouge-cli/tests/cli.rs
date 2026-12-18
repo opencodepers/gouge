@@ -497,7 +497,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 48);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 55);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);
@@ -1705,5 +1705,229 @@ fn v06_blockout_provider_against_local_mock_server() {
         body.contains("name=\"output_format\"") && body.contains("png"),
         "{body}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v10_layers_split_remesh_and_retopo_loops() {
+    let dir = tmp_dir("v10");
+    let doc = dir.join("layers.gouge");
+    let d = doc.to_str().unwrap();
+
+    // Layers: empty list, add, record a stroke, strength, mute, select, bake, remove, format 5.
+    run_ok(&["new", d, "--shape", "sphere", "--res", "24", "--force"]);
+    let l = run_json(&["layers", d, "--json"]);
+    assert!(l["layers"].as_array().unwrap().is_empty());
+    assert!(l["active_layer"].is_null());
+    let l = run_json(&["layer-add", d, "--name", "bump", "--json"]);
+    assert_eq!(l["layers"][0]["name"], "bump");
+    assert_eq!(l["layers"][0]["selected"], true);
+    assert_eq!(l["layers"][0]["recording"], true);
+    let stroke = run_json(&[
+        "brush",
+        d,
+        "--brush",
+        "draw",
+        "--points",
+        "0.40,0.0,0.0;0.44,0.02,0.02",
+        "--radius",
+        "0.12",
+        "--strength",
+        "0.6",
+        "--json",
+    ]);
+    assert_eq!(stroke["undo_depth"], 1, "recorded stroke is one undo step");
+    let l = run_json(&["layers", d, "--json"]);
+    assert!(
+        l["layers"][0]["blocks"].as_u64().unwrap() > 0,
+        "layer recorded deltas"
+    );
+    let l = run_json(&[
+        "layer-strength",
+        d,
+        "--layer",
+        "0",
+        "--strength",
+        "0.5",
+        "--json",
+    ]);
+    assert_eq!(l["layers"][0]["strength"], 0.5);
+    let bad = run(&[
+        "layer-strength",
+        d,
+        "--layer",
+        "0",
+        "--strength",
+        "2",
+        "--json",
+    ]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("between -1.0 and 1.0"));
+    let l = run_json(&["layer-mute", d, "--layer", "0", "--muted", "true", "--json"]);
+    assert_eq!(l["layers"][0]["muted"], true);
+    assert_eq!(l["layers"][0]["recording"], false);
+    let l = run_json(&[
+        "layer-mute",
+        d,
+        "--layer",
+        "0",
+        "--muted",
+        "false",
+        "--json",
+    ]);
+    assert_eq!(l["layers"][0]["muted"], false);
+    let l = run_json(&["layer-select", d, "--none", "--json"]);
+    assert!(l["active_layer"].is_null());
+    let l = run_json(&["layer-select", d, "--layer", "0", "--json"]);
+    assert_eq!(l["active_layer"], 0);
+    let bad = run(&["layer-select", d, "--layer", "7", "--json"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("layer 7"));
+    let bytes = std::fs::read(&doc).unwrap();
+    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 5, "format v5");
+    let l = run_json(&["layer-bake", d, "--layer", "0", "--json"]);
+    assert!(l["layers"].as_array().unwrap().is_empty());
+    let l = run_json(&["layer-add", d, "--json"]);
+    assert_eq!(
+        l["layers"][0]["name"], "layer 1",
+        "default name counts existing layers"
+    );
+    let l = run_json(&["layer-remove", d, "--layer", "0", "--json"]);
+    assert!(l["layers"].as_array().unwrap().is_empty());
+
+    // A batch script with layer steps.
+    let batch = dir.join("layers-batch.json");
+    let body = json!({"steps": [
+        {"cmd": "new", "shape": "sphere", "res": 16, "path": doc},
+        {"cmd": "layer_add", "name": "via batch"},
+        {"cmd": "layer_strength", "layer": 0, "strength": -0.25},
+        {"cmd": "layer_mute", "layer": 0, "muted": true},
+        {"cmd": "layer_bake", "layer": 0},
+        {"cmd": "save"}
+    ]});
+    std::fs::write(&batch, serde_json::to_string(&body).unwrap()).unwrap();
+    let out = run_ok(&["batch", batch.to_str().unwrap()]);
+    assert!(
+        out.contains("[2] layer_add layers=1 selected=Some(0)"),
+        "{out}"
+    );
+    assert!(out.contains("[3] layer_strength layers=1"), "{out}");
+    assert!(out.contains("[4] layer_mute layers=1"), "{out}");
+    assert!(
+        out.contains("[5] layer_bake layers=0 selected=None"),
+        "{out}"
+    );
+    assert!(run_json(&["layers", d, "--json"])["layers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Split by polygroup keeps both levels, polygroups, mask and colour on both parts.
+    let split_doc = dir.join("split.gouge");
+    let s = split_doc.to_str().unwrap();
+    run_ok(&["new", s, "--shape", "sphere", "--res", "20", "--force"]);
+    run_json(&[
+        "group-paint",
+        s,
+        "--points",
+        "0.40,0.0,0.0;0.44,0.0,0.0;0.40,0.2,0.0;0.40,-0.2,0.0",
+        "--radius",
+        "0.25",
+        "--group",
+        "3",
+        "--json",
+    ]);
+    run_json(&[
+        "paint-fill",
+        s,
+        "--group",
+        "3",
+        "--color",
+        "#e6331a",
+        "--json",
+    ]);
+    run_json(&["mask-group", s, "--group", "3", "--json"]);
+    run_ok(&["subdivide", s]);
+    run_ok(&["set-level", s, "--level", "0"]);
+    let res = run_json(&["subtool-split", s, "--group", "3", "--json"]);
+    assert_eq!(res["levels"], 2);
+    assert!(res["masks_kept"].as_u64().unwrap() > 0);
+    assert!(res["groups_kept"].as_u64().unwrap() > 0);
+    assert!(res["colors_kept"].as_u64().unwrap() > 0);
+    assert_eq!(res["subtools"]["count"], 2);
+    let lv = run_json(&["levels", s, "--json"]);
+    assert_eq!(lv["count"], 2, "source keeps its level stack");
+    assert!(!run_json(&["groups", s, "--json"])["groups"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    run_json(&["subtool-select", s, "--index", "1", "--json"]);
+    assert_eq!(run_json(&["levels", s, "--json"])["count"], 2);
+    assert!(!run_json(&["groups", s, "--json"])["groups"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Remesh keeps the higher level and attributes.
+    let rem = dir.join("remesh.gouge");
+    let r = rem.to_str().unwrap();
+    run_ok(&["new", r, "--shape", "sphere", "--res", "24", "--force"]);
+    run_json(&[
+        "group-paint",
+        r,
+        "--points",
+        "0.40,0.0,0.0;0.44,0.0,0.0",
+        "--radius",
+        "0.2",
+        "--group",
+        "2",
+        "--json",
+    ]);
+    run_json(&[
+        "paint",
+        r,
+        "--points",
+        "0.40,0.0,0.0",
+        "--radius",
+        "0.2",
+        "--color",
+        "#e6331a",
+        "--json",
+    ]);
+    run_json(&["mask-group", r, "--group", "2", "--json"]);
+    run_ok(&["subdivide", r]);
+    run_ok(&["set-level", r, "--level", "0"]);
+    let m = run_json(&["remesh", r, "--res", "28", "--json"]);
+    assert_eq!(m["remesh"]["removed_higher_levels"], 0);
+    assert_eq!(m["remesh"]["higher_levels_kept"], 1);
+    assert!(m["remesh"]["masks_kept"].as_u64().unwrap() > 0);
+    assert!(m["remesh"]["groups_kept"].as_u64().unwrap() > 0);
+    assert!(m["remesh"]["colors_kept"].as_u64().unwrap() > 0);
+    assert_eq!(run_json(&["levels", r, "--json"])["count"], 2);
+    assert!(!run_json(&["groups", r, "--json"])["groups"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Retopology: loop stats, baseline quad percent, before/after distance, --no-loops.
+    let topo_doc = dir.join("retopo.gouge");
+    let t = topo_doc.to_str().unwrap();
+    run_ok(&["new", t, "--shape", "sphere", "--res", "32", "--force"]);
+    let r1 = run_json(&["retopo", t, "--target-quads", "300", "--json"]);
+    assert_eq!(r1["edge_loops"], true);
+    assert!(r1["loops"].as_u64().unwrap() > 0, "{r1}");
+    assert!(r1["loop_quad_percent"].as_f64().unwrap() > 10.0);
+    assert!(r1["quad_percent"].as_f64().unwrap() >= 70.0);
+    assert!(r1["quad_percent_baseline"].is_number());
+    assert!(r1["mean_surface_distance_before"].is_number());
+    assert!(r1["max_surface_distance_before"].is_number());
+    let r2 = run_json(&["retopo", t, "--target-quads", "300", "--no-loops", "--json"]);
+    assert_eq!(r2["edge_loops"], false);
+    assert_eq!(r2["loops"], 0);
+    assert_eq!(r2["quad_percent"], r2["quad_percent_baseline"]);
+    let text = run_ok(&["retopo", t, "--target-quads", "300"]);
+    assert!(text.contains("edge loops:"), "{text}");
+    assert!(text.contains("before retopo:"), "{text}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

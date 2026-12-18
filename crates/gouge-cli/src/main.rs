@@ -49,6 +49,20 @@ enum Commands {
     SetLevel(SetLevelArgs),
     /// Delete every multires level above the active one
     DeleteHigher(LevelReadArgs),
+    /// List the morph layers of the active subtool
+    Layers(JsonPathArgs),
+    /// Add a morph layer on the active level and select it for stroke recording
+    LayerAdd(LayerAddArgs),
+    /// Select the layer that records strokes (omit --layer to select none)
+    LayerSelect(LayerSelectArgs),
+    /// Set a layer's strength (-1 to 1) and re-evaluate its level
+    LayerStrength(LayerStrengthArgs),
+    /// Mute or unmute a layer
+    LayerMute(LayerMuteArgs),
+    /// Remove a layer and take its effect out of the level
+    LayerRemove(LayerIndexArgs),
+    /// Bake a layer's current effect into the base field and remove the layer
+    LayerBake(LayerIndexArgs),
     /// List the subtools of a document
     Subtools(JsonPathArgs),
     /// Add a subtool from a built-in shape and make it active
@@ -234,6 +248,65 @@ struct SetLevelArgs {
 #[derive(Args, Debug)]
 struct JsonPathArgs {
     path: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct LayerAddArgs {
+    path: PathBuf,
+    /// Layer name (default: "layer N")
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct LayerSelectArgs {
+    path: PathBuf,
+    /// Layer index to select and record strokes into
+    #[arg(long, value_name = "N")]
+    layer: Option<usize>,
+    /// Select no layer: strokes edit the base field again
+    #[arg(long)]
+    none: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct LayerStrengthArgs {
+    path: PathBuf,
+    /// Layer index
+    #[arg(long, value_name = "N")]
+    layer: usize,
+    /// Strength from -1.0 to 1.0
+    #[arg(long, allow_hyphen_values = true)]
+    strength: f32,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct LayerMuteArgs {
+    path: PathBuf,
+    /// Layer index
+    #[arg(long, value_name = "N")]
+    layer: usize,
+    /// True mutes the layer, false unmutes it
+    #[arg(long, action = clap::ArgAction::Set)]
+    muted: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct LayerIndexArgs {
+    path: PathBuf,
+    /// Layer index
+    #[arg(long, value_name = "N")]
+    layer: usize,
     #[arg(long)]
     json: bool,
 }
@@ -473,6 +546,9 @@ struct RetopoArgs {
     /// Curvature weighting, 0 (uniform) to 1 (strong)
     #[arg(long, default_value_t = 0.5)]
     curvature: f32,
+    /// Disable edge-loop guidance for quad pairing (plain greedy pairing)
+    #[arg(long)]
+    no_loops: bool,
     /// Write the quad-dominant mesh to this .obj or .ply file
     #[arg(long)]
     out: Option<PathBuf>,
@@ -1493,15 +1569,149 @@ fn cmd_subtool_split(args: GroupArgs) -> Result<(), String> {
         "group": res.group,
         "new_subtool": res.new_subtool,
         "new_triangles": res.new_triangles,
-        "remaining_triangles": res.remaining_triangles
+        "remaining_triangles": res.remaining_triangles,
+        "levels": res.levels,
+        "masks_kept": res.masks_kept,
+        "groups_kept": res.groups_kept,
+        "colors_kept": res.colors_kept
     });
     v["subtools"] = subtools_value(&mut doc);
     json_out(&v, args.json, || {
         println!(
-            "Split polygroup {} into '{}': {} triangles split off, {} triangles remain in the source",
-            res.group, res.new_subtool, res.new_triangles, res.remaining_triangles
+            "Split polygroup {} into '{}': {} triangles split off, {} triangles remain in the source; {} level(s), {} mask / {} group / {} colour blocks kept on each part",
+            res.group, res.new_subtool, res.new_triangles, res.remaining_triangles,
+            res.levels, res.masks_kept, res.groups_kept, res.colors_kept
         );
         print_subtools_text(&v["subtools"]);
+    })
+}
+
+fn print_layers_text(v: &Value) {
+    let list = v["layers"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("no morph layers on the active subtool");
+    }
+    let active = match v["active_layer"].as_u64() {
+        Some(i) => i.to_string(),
+        None => "none".to_owned(),
+    };
+    println!(
+        "layers: {} on level {} (selected: {})",
+        list.len(),
+        v["active_level"],
+        active
+    );
+    for l in list {
+        let flags = format!(
+            "{}{}{}",
+            if l["selected"].as_bool().unwrap_or(false) {
+                " selected"
+            } else {
+                ""
+            },
+            if l["recording"].as_bool().unwrap_or(false) {
+                " recording"
+            } else {
+                ""
+            },
+            if l["on_active_level"].as_bool().unwrap_or(false) {
+                ""
+            } else {
+                " other-level"
+            }
+        );
+        println!(
+            "  layer {}: '{}' level={} strength={:.2} muted={} blocks={}{}",
+            l["index"], l["name"], l["level"], l["strength"], l["muted"], l["blocks"], flags
+        );
+    }
+}
+
+fn layers_json(info: &gouge_core::doc::LayersInfo) -> Value {
+    serde_json::to_value(info).unwrap_or(Value::Null)
+}
+
+fn cmd_layers(args: JsonPathArgs) -> Result<(), String> {
+    let doc = load_doc(&args.path)?;
+    let v = layers_json(&doc.layers_info());
+    json_out(&v, args.json, || print_layers_text(&v))
+}
+
+fn cmd_layer_add(args: LayerAddArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let name = args.name.clone().unwrap_or_default();
+    let info = doc.add_layer(&name)?;
+    save_after(&doc, &args.path)?;
+    let v = layers_json(&info);
+    json_out(&v, args.json, || {
+        println!("added morph layer and selected it");
+        print_layers_text(&v);
+    })
+}
+
+fn cmd_layer_select(args: LayerSelectArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let index = if args.none { None } else { args.layer };
+    let info = doc.select_layer(index)?;
+    save_after(&doc, &args.path)?;
+    let v = layers_json(&info);
+    json_out(&v, args.json, || {
+        match index {
+            Some(i) => println!("selected layer {i}"),
+            None => println!("selected no layer: strokes edit the base field"),
+        }
+        print_layers_text(&v);
+    })
+}
+
+fn cmd_layer_strength(args: LayerStrengthArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.set_layer_strength(args.layer, args.strength)?;
+    save_after(&doc, &args.path)?;
+    let v = layers_json(&info);
+    json_out(&v, args.json, || {
+        println!("layer {} strength = {:.2}", args.layer, args.strength);
+        print_layers_text(&v);
+    })
+}
+
+fn cmd_layer_mute(args: LayerMuteArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.set_layer_muted(args.layer, args.muted)?;
+    save_after(&doc, &args.path)?;
+    let v = layers_json(&info);
+    json_out(&v, args.json, || {
+        println!(
+            "layer {} {}",
+            args.layer,
+            if args.muted { "muted" } else { "unmuted" }
+        );
+        print_layers_text(&v);
+    })
+}
+
+fn cmd_layer_remove(args: LayerIndexArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.remove_layer(args.layer)?;
+    save_after(&doc, &args.path)?;
+    let v = layers_json(&info);
+    json_out(&v, args.json, || {
+        println!(
+            "removed layer {} and took its effect out of the level",
+            args.layer
+        );
+        print_layers_text(&v);
+    })
+}
+
+fn cmd_layer_bake(args: LayerIndexArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.bake_layer(args.layer)?;
+    save_after(&doc, &args.path)?;
+    let v = layers_json(&info);
+    json_out(&v, args.json, || {
+        println!("baked layer {} into the base field", args.layer);
+        print_layers_text(&v);
     })
 }
 
@@ -2038,15 +2248,22 @@ fn retopo_json(res: &gouge_mesh::RetopoResult, ms: f64, out: Option<&Path>) -> V
         "triangles": st.triangles,
         "faces": st.faces,
         "quad_percent": st.quad_percent,
+        "quad_percent_baseline": st.quad_percent_baseline,
         "vertices": st.vertices,
         "source_res": st.source_res,
         "retopo_res": st.retopo_res,
         "extracted_triangles": st.extracted_triangles,
         "mean_surface_distance": st.mean_surface_distance,
         "max_surface_distance": st.max_surface_distance,
+        "mean_surface_distance_before": st.mean_surface_distance_before,
+        "max_surface_distance_before": st.max_surface_distance_before,
         "boundary_edges": st.boundary_edges,
         "guides": st.guides,
         "curvature": st.curvature,
+        "edge_loops": st.edge_loops,
+        "loops": st.loops,
+        "mean_loop_length": st.mean_loop_length,
+        "loop_quad_percent": st.loop_quad_percent,
         "ms": ms,
         "output": out.map(|p| p.display().to_string())
     })
@@ -2058,6 +2275,7 @@ fn cmd_retopo(args: RetopoArgs) -> Result<(), String> {
         target_quads: args.target_quads,
         guides: parse_guides(&args.guides)?,
         curvature: args.curvature,
+        loops: !args.no_loops,
     };
     let (res, ms) = run_retopo(&doc, &opts)?;
     if let Some(out) = &args.out {
@@ -2067,10 +2285,10 @@ fn cmd_retopo(args: RetopoArgs) -> Result<(), String> {
             .unwrap_or_default();
         match fmt.as_str() {
             "obj" => {
-                gouge_mesh::write_obj_quads(out, &res.mesh, true, true)?;
+                gouge_mesh::write_obj_faces(out, &res.mesh, true, &res.faces)?;
             }
             "ply" => {
-                gouge_mesh::write_ply_quads(out, &res.mesh, true)?;
+                gouge_mesh::write_ply_faces(out, &res.mesh, &res.faces)?;
             }
             _ => return Err("retopo --out must end in .obj or .ply".to_owned()),
         }
@@ -2079,15 +2297,23 @@ fn cmd_retopo(args: RetopoArgs) -> Result<(), String> {
     v["load_ms"] = json!(load_ms);
     json_out(&v, args.json, || {
         println!(
-            "retopo: {} quads + {} triangles = {} faces ({:.1}% quads), {} vertices, target {} quads",
-            v["quads"], v["triangles"], v["faces"], v["quad_percent"].as_f64().unwrap_or(0.0), v["vertices"], v["target_quads"]
+            "retopo: {} quads + {} triangles = {} faces ({:.1}% quads, {:.1}% with plain pairing), {} vertices, target {} quads",
+            v["quads"], v["triangles"], v["faces"], v["quad_percent"].as_f64().unwrap_or(0.0), v["quad_percent_baseline"].as_f64().unwrap_or(0.0), v["vertices"], v["target_quads"]
         );
         println!(
-            "surface distance to active level: mean {:.6}, max {:.6} world units; boundary edges {}; guides {}",
+            "edge loops: {} (mean {:.1} quads, {:.1}% of quads on loops of 4+); guides {}",
+            v["loops"],
+            v["mean_loop_length"].as_f64().unwrap_or(0.0),
+            v["loop_quad_percent"].as_f64().unwrap_or(0.0),
+            v["guides"]
+        );
+        println!(
+            "surface distance to active level before retopo: mean {:.6}, max {:.6}; after: mean {:.6}, max {:.6} world units; boundary edges {}",
+            v["mean_surface_distance_before"].as_f64().unwrap_or(0.0),
+            v["max_surface_distance_before"].as_f64().unwrap_or(0.0),
             v["mean_surface_distance"].as_f64().unwrap_or(0.0),
             v["max_surface_distance"].as_f64().unwrap_or(0.0),
-            v["boundary_edges"],
-            v["guides"]
+            v["boundary_edges"]
         );
         println!(
             "resolution {:.0} -> retopo {:.0} v/unit, extracted {} triangles, {} ms",
@@ -2121,6 +2347,7 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
                 target_quads: target,
                 guides: Vec::new(),
                 curvature: 0.5,
+                loops: true,
             },
         )?
         .mesh
@@ -2464,6 +2691,76 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     d.level_resolutions()
                 );
             }
+            "layers" | "layer_add" | "layer_select" | "layer_strength" | "layer_mute"
+            | "layer_remove" | "layer_bake" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let info = match cmd {
+                    "layers" => d.layers_info(),
+                    "layer_add" => {
+                        let name = step.get("name").and_then(Value::as_str).unwrap_or("");
+                        d.add_layer(name).map_err(step_no)?
+                    }
+                    "layer_select" => {
+                        let idx =
+                            match step.get("layer") {
+                                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                                    step_no("\"layer\" must be an integer".to_owned())
+                                })? as usize),
+                                None => None,
+                            };
+                        d.select_layer(idx).map_err(step_no)?
+                    }
+                    "layer_strength" => {
+                        let idx = step
+                            .get("layer")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| step_no("\"layer\" is required".to_owned()))?
+                            as usize;
+                        let strength = step
+                            .get("strength")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| step_no("\"strength\" is required".to_owned()))?
+                            as f32;
+                        d.set_layer_strength(idx, strength).map_err(step_no)?
+                    }
+                    "layer_mute" => {
+                        let idx = step
+                            .get("layer")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| step_no("\"layer\" is required".to_owned()))?
+                            as usize;
+                        let muted = step.get("muted").and_then(Value::as_bool).unwrap_or(true);
+                        d.set_layer_muted(idx, muted).map_err(step_no)?
+                    }
+                    "layer_remove" => {
+                        let idx = step
+                            .get("layer")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| step_no("\"layer\" is required".to_owned()))?
+                            as usize;
+                        d.remove_layer(idx).map_err(step_no)?
+                    }
+                    "layer_bake" => {
+                        let idx = step
+                            .get("layer")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| step_no("\"layer\" is required".to_owned()))?
+                            as usize;
+                        d.bake_layer(idx).map_err(step_no)?
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] {cmd} layers={} selected={:?}",
+                    info.layers.len(),
+                    info.active_layer
+                );
+            }
             "subtool_add" | "subtool_duplicate" | "subtool_remove" | "subtool_select"
             | "subtool_rename" | "subtool_visible" | "subtool_merge" | "subtool_split"
             | "group_paint" | "group_fill" | "group_clear" | "mask_group" | "mask_grow"
@@ -2663,6 +2960,7 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                             guides: Vec::new(),
                             curvature: step.get("curvature").and_then(Value::as_f64).unwrap_or(0.5)
                                 as f32,
+                            loops: step.get("loops").and_then(Value::as_bool).unwrap_or(true),
                         };
                         let (res, ms) = run_retopo(d, &opts).map_err(step_no)?;
                         if let Some(out) = step.get("out").and_then(Value::as_str) {
@@ -2672,9 +2970,11 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
                                 .unwrap_or_default();
                             match fmt.as_str() {
-                                "obj" => gouge_mesh::write_obj_quads(&full, &res.mesh, true, true)
-                                    .map_err(step_no)?,
-                                "ply" => gouge_mesh::write_ply_quads(&full, &res.mesh, true)
+                                "obj" => {
+                                    gouge_mesh::write_obj_faces(&full, &res.mesh, true, &res.faces)
+                                        .map_err(step_no)?
+                                }
+                                "ply" => gouge_mesh::write_ply_faces(&full, &res.mesh, &res.faces)
                                     .map_err(step_no)?,
                                 _ => {
                                     return Err(step_no(
@@ -2685,15 +2985,20 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         }
                         let st = &res.stats;
                         println!(
-                            "[{index}] retopo quads={} triangles={} faces={} quad_percent={:.1} vertices={} target={} mean_dist={:.6} max_dist={:.6} boundary_edges={} ms={:.1}",
+                            "[{index}] retopo quads={} triangles={} faces={} quad_percent={:.1} baseline_quad_percent={:.1} vertices={} target={} mean_dist={:.6} max_dist={:.6} dist_before={:.6}/{:.6} loops={} loop_quad_percent={:.1} boundary_edges={} ms={:.1}",
                             st.quads,
                             st.triangles,
                             st.faces,
                             st.quad_percent,
+                            st.quad_percent_baseline,
                             st.vertices,
                             st.target_quads,
                             st.mean_surface_distance,
                             st.max_surface_distance,
+                            st.mean_surface_distance_before,
+                            st.max_surface_distance_before,
+                            st.loops,
+                            st.loop_quad_percent,
                             st.boundary_edges,
                             ms
                         );
@@ -3169,6 +3474,13 @@ fn main() {
         Commands::Levels(a) => cmd_levels(a),
         Commands::SetLevel(a) => cmd_set_level(a),
         Commands::DeleteHigher(a) => cmd_delete_higher(a),
+        Commands::Layers(a) => cmd_layers(a),
+        Commands::LayerAdd(a) => cmd_layer_add(a),
+        Commands::LayerSelect(a) => cmd_layer_select(a),
+        Commands::LayerStrength(a) => cmd_layer_strength(a),
+        Commands::LayerMute(a) => cmd_layer_mute(a),
+        Commands::LayerRemove(a) => cmd_layer_remove(a),
+        Commands::LayerBake(a) => cmd_layer_bake(a),
         Commands::Subtools(a) => cmd_subtools(a),
         Commands::SubtoolAdd(a) => cmd_subtool_add(a),
         Commands::SubtoolSelect(a) => cmd_subtool_select(a),

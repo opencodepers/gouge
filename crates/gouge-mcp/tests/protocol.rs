@@ -580,7 +580,7 @@ fn v03_multires_remesh_polish_and_export_options() {
     let lv = call_ok(&mut server, "levels", json!({}));
     assert_eq!(lv["count"], 3);
 
-    // Remesh on level 1 with all polish options removes the higher level and is undoable.
+    // Remesh on level 1 with all polish options keeps the higher level and is undoable.
     let r = call_ok(
         &mut server,
         "remesh",
@@ -589,8 +589,9 @@ fn v03_multires_remesh_polish_and_export_options() {
     assert_eq!(r["remesh"]["new_res"], 24.0);
     assert_eq!(r["remesh"]["snapped_grid"], true);
     assert_eq!(r["remesh"]["projected"], true);
-    assert_eq!(r["remesh"]["removed_higher_levels"], 1);
-    assert_eq!(r["levels"]["count"], 2);
+    assert_eq!(r["remesh"]["removed_higher_levels"], 0);
+    assert_eq!(r["remesh"]["higher_levels_kept"], 1);
+    assert_eq!(r["levels"]["count"], 3);
     call_ok(&mut server, "undo", json!({}));
     assert_eq!(call_ok(&mut server, "levels", json!({}))["count"], 3);
 
@@ -680,7 +681,7 @@ fn v04_topology_tools_cover_retopo_polygroups_masks_and_subtools() {
             "tools/list must include {tool}"
         );
     }
-    assert_eq!(names.len(), 48);
+    assert_eq!(names.len(), 55);
 
     call_ok(
         &mut s,
@@ -1168,4 +1169,146 @@ fn v06_mcp_blockout_presets_flow_refine_and_errors() {
         assert!(e.contains("no API key"), "error: {e}");
         assert!(e.contains("GOUGE_STABILITY_KEY"), "error: {e}");
     }
+}
+
+#[test]
+fn v10_layer_tools_remesh_split_and_retopo_loops() {
+    let dir = tmp_dir("v10");
+    let mut server = Server::new();
+    let doc = dir.join("l.gouge");
+    call_ok(
+        &mut server,
+        "create_document",
+        json!({"name": "layers", "shape": "sphere", "res": 20, "path": doc.to_str().unwrap()}),
+    );
+    let l = call_ok(&mut server, "layers", json!({}));
+    assert!(l["layers"].as_array().unwrap().is_empty());
+    let l = call_ok(&mut server, "add_layer", json!({"name": "bump"}));
+    assert_eq!(l["layers"][0]["name"], "bump");
+    assert_eq!(l["layers"][0]["recording"], true);
+    assert_eq!(l["layers"][0]["blocks"], 0);
+    let l = call_ok(&mut server, "add_layer", json!({}));
+    assert_eq!(l["layers"][1]["name"], "layer 2");
+    // Select layer 0 and record a stroke into it.
+    let l = call_ok(&mut server, "select_layer", json!({"layer": 0}));
+    assert_eq!(l["active_layer"], 0);
+    call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "draw", "points": [[0.40, 0.0, 0.0], [0.44, 0.02, 0.02]], "radius": 0.12, "strength": 0.6}),
+    );
+    let l = call_ok(&mut server, "layers", json!({}));
+    assert!(l["layers"][0]["blocks"].as_u64().unwrap() > 0);
+    assert_eq!(l["layers"][1]["blocks"], 0);
+    let l = call_ok(
+        &mut server,
+        "set_layer_strength",
+        json!({"layer": 0, "strength": 0.5}),
+    );
+    assert_eq!(l["layers"][0]["strength"], 0.5);
+    assert!(l["undo_depth"].as_u64().unwrap() >= 3);
+    let err = call_err(
+        &mut server,
+        "set_layer_strength",
+        json!({"layer": 0, "strength": 3.0}),
+    );
+    assert!(err.contains("between -1.0 and 1.0"), "{err}");
+    let err = call_err(&mut server, "select_layer", json!({"layer": 9}));
+    assert!(err.contains("layer 9"), "{err}");
+    let l = call_ok(
+        &mut server,
+        "set_layer_muted",
+        json!({"layer": 0, "muted": true}),
+    );
+    assert_eq!(l["layers"][0]["muted"], true);
+    assert_eq!(l["layers"][0]["recording"], false);
+    let l = call_ok(
+        &mut server,
+        "set_layer_muted",
+        json!({"layer": 0, "muted": false}),
+    );
+    assert_eq!(l["layers"][0]["recording"], true);
+    let l = call_ok(&mut server, "select_layer", json!({"layer": null}));
+    assert!(l["active_layer"].is_null());
+    let l = call_ok(&mut server, "bake_layer", json!({"layer": 0}));
+    assert_eq!(l["layers"].as_array().unwrap().len(), 1);
+    call_ok(&mut server, "undo", json!({}));
+    let l = call_ok(&mut server, "layers", json!({}));
+    assert_eq!(l["layers"].as_array().unwrap().len(), 2);
+    let l = call_ok(&mut server, "remove_layer", json!({"layer": 1}));
+    assert_eq!(l["layers"].as_array().unwrap().len(), 1);
+    call_ok(&mut server, "undo", json!({}));
+    let bytes = std::fs::read(&doc).unwrap();
+    assert_eq!(
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        5,
+        "file is format v5"
+    );
+    // Reopen from disk: layers, selection and strengths come back.
+    let reopened = call_ok(
+        &mut server,
+        "open_document",
+        json!({"path": doc.to_str().unwrap()}),
+    );
+    assert_eq!(reopened["layer_count"], 2);
+    let l = call_ok(&mut server, "layers", json!({}));
+    assert_eq!(l["layers"][0]["name"], "bump");
+    assert_eq!(l["layers"][0]["strength"], 0.5);
+
+    // Polygroup split keeps levels and attributes.
+    call_ok(
+        &mut server,
+        "paint_polygroup",
+        json!({"points": [[0.40, 0.0, 0.0], [0.44, 0.0, 0.0]], "radius": 0.25, "group": 2}),
+    );
+    call_ok(
+        &mut server,
+        "paint_color",
+        json!({"points": [[0.40, 0.0, 0.0]], "radius": 0.25, "color": [0.9, 0.1, 0.1]}),
+    );
+    call_ok(&mut server, "mask_by_polygroup", json!({"group": 2}));
+    call_ok(&mut server, "subdivide", json!({}));
+    call_ok(&mut server, "set_level", json!({"level": 0}));
+    let split = call_ok(&mut server, "split_subtool", json!({"group": 2}));
+    assert_eq!(split["levels"], 2);
+    assert!(split["masks_kept"].as_u64().unwrap() > 0);
+    assert!(split["groups_kept"].as_u64().unwrap() > 0);
+    assert!(split["colors_kept"].as_u64().unwrap() > 0);
+    assert_eq!(split["subtools"]["count"], 2);
+    assert_eq!(call_ok(&mut server, "levels", json!({}))["count"], 2);
+    let g = call_ok(&mut server, "polygroups", json!({}));
+    assert!(!g["groups"].as_array().unwrap().is_empty());
+
+    // Remesh keeps higher levels and attributes.
+    call_ok(&mut server, "select_subtool", json!({"index": 0}));
+    let r = call_ok(&mut server, "remesh", json!({"res": 24.0}));
+    assert_eq!(r["remesh"]["removed_higher_levels"], 0);
+    assert_eq!(r["remesh"]["higher_levels_kept"], 1);
+    assert!(r["remesh"]["masks_kept"].as_u64().unwrap() > 0);
+    assert!(r["remesh"]["groups_kept"].as_u64().unwrap() > 0);
+    assert!(r["remesh"]["colors_kept"].as_u64().unwrap() > 0);
+    assert_eq!(r["levels"]["count"], 2);
+
+    // Retopology: loops on by default, loops off gives the baseline percentage.
+    let doc2 = dir.join("t.gouge");
+    call_ok(
+        &mut server,
+        "create_document",
+        json!({"name": "topo", "shape": "sphere", "res": 28, "path": doc2.to_str().unwrap()}),
+    );
+    let r1 = call_ok(&mut server, "retopo", json!({"target_quads": 300}));
+    assert_eq!(r1["edge_loops"], true);
+    assert!(r1["loops"].as_u64().unwrap() > 0, "{r1}");
+    assert!(r1["loop_quad_percent"].as_f64().unwrap() > 10.0);
+    assert!(r1["quad_percent"].as_f64().unwrap() >= 70.0);
+    assert!(r1["mean_surface_distance_before"].is_number());
+    let r2 = call_ok(
+        &mut server,
+        "retopo",
+        json!({"target_quads": 300, "loops": false}),
+    );
+    assert_eq!(r2["edge_loops"], false);
+    assert_eq!(r2["loops"], 0);
+    assert_eq!(r2["quad_percent"], r2["quad_percent_baseline"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

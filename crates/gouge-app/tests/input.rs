@@ -294,10 +294,10 @@ fn multires_remesh_polish_and_export_controls_work_headlessly() {
         "status: {status}"
     );
     assert!(
-        status.contains("removed 1 higher level"),
+        status.contains("kept 1 higher level(s)"),
         "status: {status}"
     );
-    assert_eq!(app.level_info(), Some((0, 1, 20.0)));
+    assert_eq!(app.level_info(), Some((0, 2, 20.0)));
     frame(&mut app, &ctx, vec![]);
 
     // Export decimation and quad-dominant output.
@@ -854,4 +854,125 @@ fn v06_editor_blockout_controls_and_run_at_900_px() {
         }
     }
     assert!(!app.set_inspector_tab("nope"));
+}
+
+#[test]
+fn v10_editor_layers_controls_work_at_900_px() {
+    let ctx = new_ctx();
+    let mut app = EditorApp::new();
+    app.create_document("sphere", 24.0);
+    app.wait_for_mesh();
+    assert_eq!(app.layer_count(), 0);
+    frame(&mut app, &ctx, vec![]);
+
+    // Morph layers live at the bottom of the Subtools tab. A real pointer click on
+    // "Add layer" adds a layer and selects it for recording. The button sits at y = 714..730,
+    // inside the 900 px viewport without scrolling.
+    assert!(app.set_inspector_tab("subtools"));
+    frame(&mut app, &ctx, vec![]);
+    let add_pos = Pos2::new(1190.0, 722.0);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(add_pos)]);
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::PointerButton {
+                pos: add_pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    assert_eq!(
+        app.layer_count(),
+        1,
+        "clicking Add layer must add a layer: {}",
+        app.status_text()
+    );
+    assert!(
+        app.status_text().contains("Added layer"),
+        "{}",
+        app.status_text()
+    );
+    let info = app.layers_info().expect("layers info");
+    assert!(info.layers[0].selected && info.layers[0].recording);
+    assert_eq!(info.layers[0].blocks, 0);
+
+    // A real viewport drag records its stroke into the selected layer.
+    let p0 = Pos2::new(720.0, 450.0);
+    let p1 = Pos2::new(745.0, 452.0);
+    let p2 = Pos2::new(765.0, 458.0);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p0)]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::PointerMoved(p0),
+            Event::PointerButton {
+                pos: p0,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p1)]);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p2)]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::PointerMoved(p2),
+            Event::PointerButton {
+                pos: p2,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    let info = app.layers_info().unwrap();
+    assert!(info.layers[0].blocks > 0, "stroke recorded into the layer");
+    assert!(app.status_text().contains("layer") || app.undo_depth() > 0);
+
+    // Strength, mute, unmute, bake, undo and remove through the editor API.
+    app.set_layer_strength(0, 0.5);
+    assert!(
+        app.status_text().contains("strength = 0.50"),
+        "{}",
+        app.status_text()
+    );
+    assert_eq!(app.layers_info().unwrap().layers[0].strength, 0.5);
+    app.set_layer_muted(0, true);
+    assert!(app.layers_info().unwrap().layers[0].muted);
+    assert!(!app.layers_info().unwrap().layers[0].recording);
+    app.set_layer_muted(0, false);
+    assert!(app.layers_info().unwrap().layers[0].recording);
+    app.bake_layer(0);
+    assert_eq!(app.layer_count(), 0);
+    assert!(
+        app.status_text().contains("Baked layer 0"),
+        "{}",
+        app.status_text()
+    );
+    app.wait_for_mesh();
+    // Undo the bake with real key events: the layer comes back.
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, true)], Modifiers::COMMAND);
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, false)], Modifiers::NONE);
+    assert_eq!(app.layer_count(), 1, "status: {}", app.status_text());
+    app.wait_for_mesh();
+    app.remove_layer(0);
+    assert_eq!(app.layer_count(), 0);
+    app.add_layer("cape");
+    assert_eq!(app.layer_count(), 1);
+    app.select_layer(None);
+    assert!(app.layers_info().unwrap().active_layer.is_none());
+
+    // Every tab still draws at 1440 x 900 with layers present.
+    for tab in ["sculpt", "paint", "topology", "subtools", "export"] {
+        assert!(app.set_inspector_tab(tab));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+    }
 }

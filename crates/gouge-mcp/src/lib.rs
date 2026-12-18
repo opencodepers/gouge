@@ -39,6 +39,13 @@ pub fn tool_names() -> Vec<&'static str> {
         "remesh",
         "subdivide",
         "levels",
+        "layers",
+        "add_layer",
+        "select_layer",
+        "set_layer_strength",
+        "set_layer_muted",
+        "remove_layer",
+        "bake_layer",
         "set_level",
         "delete_higher_levels",
         "set_symmetry",
@@ -191,6 +198,70 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "layers",
+            "description": "List the morph layers of the active subtool: index, name, level, strength, muted, delta block count, selected layer and which layer records strokes.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "add_layer",
+            "description": "Add an empty morph layer on the active multires level and select it. Sculpt strokes on that level are then recorded into this layer as offsets (divided by its strength) instead of changing the base field. Layers are level-local: recorded strokes are not propagated to higher levels. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "Layer name (default: layer N)."}}
+            }
+        },
+        {
+            "name": "select_layer",
+            "description": "Select the layer that receives recorded strokes, or pass null to edit the base field again. Selection is not undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"layer": {"type": ["integer", "null"], "minimum": 0, "description": "Layer index, or null for no layer."}},
+                "required": ["layer"]
+            }
+        },
+        {
+            "name": "set_layer_strength",
+            "description": "Set a layer's strength from -1.0 to 1.0 and re-evaluate its level (negative inverts the layer, 0 turns it off). Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "layer": {"type": "integer", "minimum": 0},
+                    "strength": {"type": "number", "minimum": -1, "maximum": 1}
+                },
+                "required": ["layer", "strength"]
+            }
+        },
+        {
+            "name": "set_layer_muted",
+            "description": "Mute or unmute a layer and re-evaluate its level. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "layer": {"type": "integer", "minimum": 0},
+                    "muted": {"type": "boolean"}
+                },
+                "required": ["layer", "muted"]
+            }
+        },
+        {
+            "name": "remove_layer",
+            "description": "Remove a layer and take its current effect out of the level. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"layer": {"type": "integer", "minimum": 0}},
+                "required": ["layer"]
+            }
+        },
+        {
+            "name": "bake_layer",
+            "description": "Bake a layer: its current visible effect becomes part of the base field and the layer is removed. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"layer": {"type": "integer", "minimum": 0}},
+                "required": ["layer"]
+            }
+        },
+        {
             "name": "set_symmetry",
             "description": "Turn X mirror symmetry on or off for the active document.",
             "inputSchema": {
@@ -285,13 +356,14 @@ pub fn tool_definitions() -> Value {
     let more = json!([
         {
             "name": "retopo",
-            "description": "Build a quad-dominant retopology mesh from the active level. Curvature-weighted QEM collapse steers triangles toward curved areas; guides keep vertices near the guide polylines (density steer only, no explicit edge loops). Reports quad count and percentage, surface distance to the active level, and open boundary edges. Deterministic. Optional `out` writes OBJ or PLY.",
+            "description": "Build a quad-dominant retopology mesh from the active level. Curvature-weighted QEM collapse steers triangles toward curved areas; guides keep vertices near the guide polylines. Edge-loop guidance (`loops`, default true) builds a tangent direction field from guide tangents and curvature, ranks quad pairs by alignment with it, and traces the quad loops: quads follow loop strips instead of arbitrary patches. Reports quad count and percentage, the plain-pairing baseline percentage, loop count and mean loop length, surface distance of the extracted mesh before retopology and of the result after, and open boundary edges. Deterministic. Optional `out` writes OBJ or PLY.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_quads": {"type": "integer", "minimum": 50, "maximum": 500000, "default": 2000},
                     "guides": {"type": "array", "description": "Guide polylines, each an array of [x,y,z] points or a \"x,y,z;x,y,z\" string.", "items": {"type": "string"}},
                     "curvature": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5, "description": "Curvature weighting: 0 uniform, 1 strong."},
+                    "loops": {"type": "boolean", "default": true, "description": "Edge-loop guidance for quad pairing (false = plain greedy pairing)."},
                     "out": {"type": "string", "description": "Optional .obj or .ply file to write the retopology mesh to."}
                 }
             }
@@ -586,6 +658,8 @@ impl Server {
             "symmetry_x": doc.symmetry_x,
             "active_level": doc.active_level(),
             "level_count": doc.level_count(),
+            "layer_count": doc.layers_info().layers.len(),
+            "layers": doc.layers_info(),
             "active_subtool": doc.active_subtool(),
             "subtools": subtools,
             "groups": groups,
@@ -756,6 +830,89 @@ impl Server {
                     "levels": info,
                     "undo_depth": self.doc.as_ref().unwrap().undo_depth()
                 }))
+            }
+            "layers" => {
+                let doc = self.doc()?;
+                Ok(serde_json::to_value(doc.layers_info()).map_err(|e| e.to_string())?)
+            }
+            "add_layer" => {
+                let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+                let info = self.doc()?.add_layer(name)?;
+                self.autosave()?;
+                let mut v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+                v["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
+                Ok(v)
+            }
+            "select_layer" => {
+                let index = match args.get("layer") {
+                    None => return Err("`layer` (integer or null) is required".to_owned()),
+                    Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .ok_or_else(|| "`layer` must be an integer or null".to_owned())?
+                            as usize,
+                    ),
+                };
+                let info = self.doc()?.select_layer(index)?;
+                self.autosave()?;
+                Ok(serde_json::to_value(info).map_err(|e| e.to_string())?)
+            }
+            "set_layer_strength" => {
+                let idx = args
+                    .get("layer")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`layer` (integer) is required".to_owned())?
+                    as usize;
+                let strength = args
+                    .get("strength")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`strength` (number) is required".to_owned())?
+                    as f32;
+                let info = self.doc()?.set_layer_strength(idx, strength)?;
+                self.autosave()?;
+                let mut v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+                v["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
+                Ok(v)
+            }
+            "set_layer_muted" => {
+                let idx = args
+                    .get("layer")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`layer` (integer) is required".to_owned())?
+                    as usize;
+                let muted = args
+                    .get("muted")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "`muted` (boolean) is required".to_owned())?;
+                let info = self.doc()?.set_layer_muted(idx, muted)?;
+                self.autosave()?;
+                let mut v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+                v["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
+                Ok(v)
+            }
+            "remove_layer" => {
+                let idx = args
+                    .get("layer")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`layer` (integer) is required".to_owned())?
+                    as usize;
+                let info = self.doc()?.remove_layer(idx)?;
+                self.autosave()?;
+                let mut v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+                v["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
+                Ok(v)
+            }
+            "bake_layer" => {
+                let idx = args
+                    .get("layer")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`layer` (integer) is required".to_owned())?
+                    as usize;
+                let info = self.doc()?.bake_layer(idx)?;
+                self.autosave()?;
+                let mut v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+                v["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
+                Ok(v)
             }
             "history" => {
                 let doc = self.doc.as_ref().ok_or_else(|| {
@@ -988,6 +1145,7 @@ impl Server {
                         .unwrap_or(2000) as usize,
                     guides,
                     curvature: args.get("curvature").and_then(Value::as_f64).unwrap_or(0.5) as f32,
+                    loops: args.get("loops").and_then(Value::as_bool).unwrap_or(true),
                 };
                 let t = std::time::Instant::now();
                 let res = gouge_mesh::retopo_volume(&doc.volume, &opts)?;
@@ -1000,10 +1158,15 @@ impl Server {
                         .unwrap_or_default();
                     match fmt.as_str() {
                         "obj" => {
-                            gouge_mesh::write_obj_quads(Path::new(out), &res.mesh, true, true)?;
+                            gouge_mesh::write_obj_faces(
+                                Path::new(out),
+                                &res.mesh,
+                                true,
+                                &res.faces,
+                            )?;
                         }
                         "ply" => {
-                            gouge_mesh::write_ply_quads(Path::new(out), &res.mesh, true)?;
+                            gouge_mesh::write_ply_faces(Path::new(out), &res.mesh, &res.faces)?;
                         }
                         _ => return Err("retopo `out` must end in .obj or .ply".to_owned()),
                     }
@@ -1016,15 +1179,22 @@ impl Server {
                     "triangles": st.triangles,
                     "faces": st.faces,
                     "quad_percent": st.quad_percent,
+                    "quad_percent_baseline": st.quad_percent_baseline,
                     "vertices": st.vertices,
                     "source_res": st.source_res,
                     "retopo_res": st.retopo_res,
                     "extracted_triangles": st.extracted_triangles,
                     "mean_surface_distance": st.mean_surface_distance,
                     "max_surface_distance": st.max_surface_distance,
+                    "mean_surface_distance_before": st.mean_surface_distance_before,
+                    "max_surface_distance_before": st.max_surface_distance_before,
                     "boundary_edges": st.boundary_edges,
                     "guides": st.guides,
                     "curvature": st.curvature,
+                    "edge_loops": st.edge_loops,
+                    "loops": st.loops,
+                    "mean_loop_length": st.mean_loop_length,
+                    "loop_quad_percent": st.loop_quad_percent,
                     "ms": ms,
                     "output": out_value
                 }))
@@ -1204,7 +1374,11 @@ impl Server {
                     "group": res.group,
                     "new_subtool": res.new_subtool,
                     "new_triangles": res.new_triangles,
-                    "remaining_triangles": res.remaining_triangles
+                    "remaining_triangles": res.remaining_triangles,
+                    "levels": res.levels,
+                    "masks_kept": res.masks_kept,
+                    "groups_kept": res.groups_kept,
+                    "colors_kept": res.colors_kept
                 });
                 let doc = self.doc()?;
                 v["subtools"] = json!(doc.subtools_info());

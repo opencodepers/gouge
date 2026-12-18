@@ -8,7 +8,10 @@
 //!   resamples that volume again, which is deterministic.
 
 use crate::brush::{apply_dab, surface_normal, BrushKind, BrushParams, Dab, EditCtx, Falloff};
-use crate::remesh::{fill_small_holes, propagate_delta, resample_volume_opts};
+use crate::remesh::{
+    carry_attributes, fill_small_holes, propagate_delta, propagate_delta_changed,
+    resample_volume_opts,
+};
 use crate::threads;
 use crate::volume::{li, BCoord, Block, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS};
 use glam::Vec3;
@@ -98,8 +101,17 @@ pub struct RemeshStats {
     pub holes_filled: usize,
     /// Number of blocks filled by hole filling.
     pub hole_blocks_filled: usize,
-    /// Number of higher multires levels removed by this remesh.
+    /// Number of higher multires levels removed by this remesh (always 0 since v1.0.0;
+    /// higher levels are kept and receive the change of the active level).
     pub removed_higher_levels: usize,
+    /// Number of higher multires levels kept by this remesh.
+    pub higher_levels_kept: usize,
+    /// Mask blocks carried to the remeshed level.
+    pub masks_kept: usize,
+    /// Polygroup blocks carried to the remeshed level.
+    pub groups_kept: usize,
+    /// Colour blocks carried to the remeshed level.
+    pub colors_kept: usize,
 }
 
 /// Default block limit for `RemeshOptions::fill_holes` when `hole_limit_blocks` is 0.
@@ -169,6 +181,58 @@ impl RemeshOptions {
 /// One subtool: its own multires stack, visibility and material. The active subtool's levels
 /// live in `SculptDoc::levels`; `SubTool::levels` mirrors them and is refreshed by
 /// `stash_active`.
+/// One morph layer (morph target) on one multires level of a subtool. Deltas are sparse
+/// field offsets in voxel units on that level's grid; the visible field is the stored level
+/// plus `strength * delta` summed over every unmuted layer of the level.
+#[derive(Clone, Debug)]
+pub struct Layer {
+    pub name: String,
+    pub level: usize,
+    pub strength: f32,
+    pub muted: bool,
+    pub deltas: BTreeMap<BCoord, [f32; BLOCK_POINTS]>,
+}
+
+impl Layer {
+    /// Effective multiplier of this layer's deltas (0 when muted).
+    pub fn effective(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.strength
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.deltas.len() * BLOCK_POINTS * 4 + self.name.len() + 64
+    }
+}
+
+/// Summary of one layer for JSON outputs.
+#[derive(Clone, Debug, Serialize)]
+pub struct LayerInfo {
+    pub index: usize,
+    pub name: String,
+    pub level: usize,
+    pub strength: f32,
+    pub muted: bool,
+    pub blocks: usize,
+    /// True for the selected (active) layer of the active subtool.
+    pub selected: bool,
+    /// True when sculpt strokes on the active level are recorded into this layer.
+    pub recording: bool,
+    /// True when the layer belongs to the active multires level.
+    pub on_active_level: bool,
+}
+
+/// Summary of the layer stack of the active subtool.
+#[derive(Clone, Debug, Serialize)]
+pub struct LayersInfo {
+    pub active_layer: Option<usize>,
+    pub active_level: usize,
+    pub layers: Vec<LayerInfo>,
+}
+
 #[derive(Clone)]
 pub struct SubTool {
     pub name: String,
@@ -176,6 +240,14 @@ pub struct SubTool {
     pub active_level: usize,
     pub visible: bool,
     pub material: String,
+    /// Morph layers of this subtool; each layer stores offsets for one level index.
+    pub layers: Vec<Layer>,
+    /// Selected layer index (the layer that receives recorded strokes on its level).
+    pub active_layer: Option<usize>,
+    /// For each level with layers: the base field with every layer contribution removed.
+    /// Evaluated level = `clamp(base + sum(effective * delta))`, so strength, mute, add,
+    /// remove and bake re-evaluate from the exact base and never accumulate clamp errors.
+    pub layer_bases: BTreeMap<usize, Volume>,
 }
 
 /// Summary of one subtool.
@@ -245,6 +317,7 @@ enum LevelAction {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum Entry {
     /// One stroke on `level`. `higher_before` holds the before-state of higher-level blocks
     /// changed by propagation of the low-frequency delta.
@@ -263,6 +336,8 @@ enum Entry {
         subtool: usize,
         level: usize,
         before_levels: Vec<Volume>,
+        before_layers: Vec<Layer>,
+        before_active_layer: Option<usize>,
         opts: RemeshOptions,
     },
     /// Stack change: subdivide or delete higher levels. `before_levels` holds the whole stack.
@@ -271,8 +346,23 @@ enum Entry {
         subtool: usize,
         before_levels: Vec<Volume>,
         before_active: usize,
+        before_layers: Vec<Layer>,
+        before_active_layer: Option<usize>,
         action: LevelAction,
         memory: usize,
+    },
+    /// Layer stack or layer effect changed on `level`: add, select, strength, mute, remove,
+    /// bake or a stroke recorded into a layer. Holds the layer lists and the evaluated level.
+    Layers {
+        label: String,
+        subtool: usize,
+        level: usize,
+        before_layers: Vec<Layer>,
+        before_active_layer: Option<usize>,
+        before_volume: Volume,
+        after_layers: Vec<Layer>,
+        after_active_layer: Option<usize>,
+        after_volume: Volume,
     },
     /// Masks or polygroup blocks changed on `level`; before/after hold only the changed blocks.
     Snapshots {
@@ -301,6 +391,7 @@ impl Entry {
             Entry::Levels { label, .. } => label,
             Entry::Snapshots { label, .. } => label,
             Entry::Subtools { label, .. } => label,
+            Entry::Layers { label, .. } => label,
         }
     }
 
@@ -331,6 +422,18 @@ impl Entry {
             Entry::Levels { memory, .. } => *memory,
             Entry::Snapshots { before, after, .. } => before.memory_bytes() + after.memory_bytes(),
             Entry::Subtools { memory, .. } => *memory,
+            Entry::Layers {
+                before_layers,
+                before_volume,
+                after_layers,
+                after_volume,
+                ..
+            } => {
+                before_layers.iter().map(Layer::memory_bytes).sum::<usize>()
+                    + after_layers.iter().map(Layer::memory_bytes).sum::<usize>()
+                    + before_volume.stats().memory_bytes
+                    + after_volume.stats().memory_bytes
+            }
         }
     }
 }
@@ -443,6 +546,9 @@ impl SculptDoc {
                 active_level: 0,
                 visible: true,
                 material: "clay".to_owned(),
+                layers: Vec::new(),
+                active_layer: None,
+                layer_bases: BTreeMap::new(),
             }],
             levels: vec![volume.clone()],
             active_level: 0,
@@ -476,6 +582,9 @@ impl SculptDoc {
                 active_level,
                 visible: true,
                 material: "clay".to_owned(),
+                layers: Vec::new(),
+                active_layer: None,
+                layer_bases: BTreeMap::new(),
             }],
             levels,
             active_level,
@@ -502,6 +611,46 @@ impl SculptDoc {
                 return Err("subtool has no levels".to_owned());
             }
             st.active_level = st.active_level.min(st.levels.len() - 1);
+            let mut map = vec![None; st.layers.len()];
+            let mut kept = Vec::new();
+            for (i, layer) in st.layers.drain(..).enumerate() {
+                if layer.level < st.levels.len() {
+                    map[i] = Some(kept.len());
+                    kept.push(layer);
+                }
+            }
+            st.layers = kept;
+            st.active_layer = st.active_layer.and_then(|a| map.get(a).copied().flatten());
+            // Layer bases: keep existing ones for levels with layers, rebuild missing ones
+            // from the evaluated level (files store the evaluated field, not the bases).
+            let mut bases = std::mem::take(&mut st.layer_bases);
+            st.layer_bases.clear();
+            for lvl in 0..st.levels.len() {
+                if !st.layers.iter().any(|ly| ly.level == lvl) {
+                    continue;
+                }
+                if let Some(b) = bases.remove(&lvl) {
+                    st.layer_bases.insert(lvl, b);
+                    continue;
+                }
+                let mut base = st.levels[lvl].clone();
+                for l in st.layers.iter().filter(|l| l.level == lvl) {
+                    let eff = l.effective();
+                    if eff == 0.0 {
+                        continue;
+                    }
+                    for (b, d) in &l.deltas {
+                        let mut arr = base.block_values_at(*b);
+                        for i in 0..BLOCK_POINTS {
+                            if d[i] != 0.0 {
+                                arr[i] = (arr[i] - d[i] * eff).clamp(-BAND, BAND);
+                            }
+                        }
+                        base.put_block(*b, arr);
+                    }
+                }
+                st.layer_bases.insert(lvl, base);
+            }
         }
         let levels = subtools[active].levels.clone();
         let active_level = subtools[active].active_level;
@@ -526,6 +675,13 @@ impl SculptDoc {
         let l = self.active_level;
         self.levels[l] = vol;
         self.sync_active();
+        if self.subtools[self.active_subtool]
+            .layers
+            .iter()
+            .any(|ly| ly.level == l)
+        {
+            self.refresh_layer_base(l);
+        }
     }
 
     /// Push one undoable snapshot step on the active level (used by paint.rs).
@@ -682,6 +838,10 @@ impl SculptDoc {
         let from_res = top.res;
         let before_levels = self.levels.clone();
         let before_active = self.active_level;
+        let (before_layers, before_active_layer) = {
+            let st = &self.subtools[self.active_subtool];
+            (st.layers.clone(), st.active_layer)
+        };
         let new_vol = resample_volume(top, new_res);
         let memory = new_vol.stats().memory_bytes;
         let active_blocks = new_vol.block_count();
@@ -694,6 +854,8 @@ impl SculptDoc {
             subtool: self.active_subtool,
             before_levels,
             before_active,
+            before_layers,
+            before_active_layer,
             action: LevelAction::Subdivide,
             memory,
         });
@@ -718,17 +880,24 @@ impl SculptDoc {
             self.levels.len() - 1 - self.active_level
         );
         let before_levels = self.levels.clone();
+        let (before_layers, before_active_layer) = {
+            let st = &self.subtools[self.active_subtool];
+            (st.layers.clone(), st.active_layer)
+        };
         let memory: usize = self.levels[self.active_level + 1..]
             .iter()
             .map(|v| v.stats().memory_bytes)
             .sum();
         self.levels.truncate(self.active_level + 1);
+        self.prune_layers_from(self.active_level + 1);
         self.volume = self.levels[self.active_level].clone();
         self.push_entry(Entry::Levels {
             label,
             subtool: self.active_subtool,
             before_levels,
             before_active: self.active_level,
+            before_layers,
+            before_active_layer,
             action: LevelAction::DeleteHigher,
             memory,
         });
@@ -854,12 +1023,16 @@ impl SculptDoc {
                 subtool,
                 level,
                 before_levels,
+                before_layers,
+                before_active_layer,
                 ..
             } => {
                 self.activate_for(*subtool);
                 let mut restored: Vec<Volume> = self.levels[..*level].to_vec();
                 restored.extend(before_levels.iter().cloned());
                 self.levels = restored;
+                self.subtools[*subtool].layers = before_layers.clone();
+                self.subtools[*subtool].active_layer = *before_active_layer;
                 self.active_level = *level;
                 self.sync_active();
             }
@@ -867,12 +1040,32 @@ impl SculptDoc {
                 subtool,
                 before_levels,
                 before_active,
+                before_layers,
+                before_active_layer,
                 ..
             } => {
                 self.activate_for(*subtool);
                 self.levels = before_levels.clone();
+                self.subtools[*subtool].layers = before_layers.clone();
+                self.subtools[*subtool].active_layer = *before_active_layer;
                 self.active_level = *before_active;
                 self.sync_active();
+            }
+            Entry::Layers {
+                subtool,
+                level,
+                before_layers,
+                before_active_layer,
+                before_volume,
+                ..
+            } => {
+                self.activate_for(*subtool);
+                self.subtools[*subtool].layers = before_layers.clone();
+                self.subtools[*subtool].active_layer = *before_active_layer;
+                self.levels[*level] = before_volume.clone();
+                if *level == self.active_level {
+                    self.sync_active();
+                }
             }
             Entry::Snapshots {
                 subtool,
@@ -894,6 +1087,7 @@ impl SculptDoc {
                 self.apply_state(before, *before_active);
             }
         }
+        self.refresh_all_layer_bases();
         self.redo_stack.push(entry);
         Some(label)
     }
@@ -926,8 +1120,14 @@ impl SculptDoc {
                 let mut low_before = self.levels[*level].clone();
                 low_before.restore(before);
                 let low = self.levels[*level].clone();
+                let changed_low: Vec<BCoord> = before.blocks.iter().map(|(b, _)| *b).collect();
                 for j in (*level + 1)..self.levels.len() {
-                    let _ = propagate_delta(&low_before, &low, &mut self.levels[j]);
+                    let _ = propagate_delta_changed(
+                        &low_before,
+                        &low,
+                        Some(&changed_low),
+                        &mut self.levels[j],
+                    );
                 }
                 self.active_level = *level;
                 self.sync_active();
@@ -940,12 +1140,16 @@ impl SculptDoc {
                 ..
             } => {
                 self.activate_for(*subtool);
-                let vol = remesh_volume(&before_levels[0], opts)
-                    .expect("recorded remesh options are valid");
-                self.levels.truncate(*level + 1);
-                self.levels[*level] = vol;
+                let old = before_levels[0].clone();
+                let vol = remesh_volume(&old, opts).expect("recorded remesh options are valid");
+                self.levels[*level] = vol.clone();
+                for j in (*level + 1)..self.levels.len() {
+                    let _ = propagate_delta(&old, &vol, &mut self.levels[j]);
+                }
+                self.prune_layers_from(*level);
                 self.active_level = *level;
                 self.sync_active();
+                self.refresh_layer_base_after_edit(*level + 1);
             }
             Entry::Levels {
                 subtool, action, ..
@@ -961,6 +1165,7 @@ impl SculptDoc {
                     }
                     LevelAction::DeleteHigher => {
                         self.levels.truncate(self.active_level + 1);
+                        self.prune_layers_from(self.active_level + 1);
                         self.sync_active();
                     }
                 }
@@ -984,7 +1189,25 @@ impl SculptDoc {
             } => {
                 self.apply_state(after, *after_active);
             }
+            Entry::Layers {
+                subtool,
+                level,
+                after_layers,
+                after_active_layer,
+                after_volume,
+                ..
+            } => {
+                self.activate_for(*subtool);
+                self.subtools[*subtool].layers = after_layers.clone();
+                self.subtools[*subtool].active_layer = *after_active_layer;
+                self.levels[*level] = after_volume.clone();
+                if *level == self.active_level {
+                    self.sync_active();
+                }
+                self.refresh_layer_base(*level);
+            }
         }
+        self.refresh_all_layer_bases();
         self.undo_stack.push(entry);
         Some(label)
     }
@@ -1112,16 +1335,74 @@ impl SculptDoc {
             if level == self.active_level {
                 self.levels[level] = self.volume.clone();
             }
-            let higher_before = self.propagate_after_edit(level, &session.base);
-            self.push_entry(Entry::Blocks {
-                label: session.label.clone(),
-                subtool: self.active_subtool,
-                level,
-                before,
-                dabs: session.dabs,
-                higher_before,
-            });
-            self.total_steps += 1;
+            // Strokes on a level whose selected layer is unmuted and above zero strength are
+            // recorded into that layer instead of the base field.
+            let recording = self.subtools[self.active_subtool]
+                .active_layer
+                .filter(|&li| {
+                    self.subtools[self.active_subtool]
+                        .layers
+                        .get(li)
+                        .is_some_and(|l| l.level == level && !l.muted && l.strength > 0.0)
+                })
+                .filter(|_| !before.blocks.is_empty());
+            if let Some(li) = recording {
+                let strength = self.subtools[self.active_subtool].layers[li].strength;
+                let before_layers = self.subtools[self.active_subtool].layers.clone();
+                let before_active_layer = self.subtools[self.active_subtool].active_layer;
+                let before_volume = session.base.clone();
+                let mut added: BTreeMap<BCoord, [f32; BLOCK_POINTS]> = BTreeMap::new();
+                for (b, old) in &before.blocks {
+                    let old_vals = match old {
+                        Block::Active(d) => **d,
+                        Block::Solid => [-BAND; BLOCK_POINTS],
+                        Block::Empty => [BAND; BLOCK_POINTS],
+                    };
+                    let new_vals = self.volume.block_values_at(*b);
+                    let mut d = [0.0f32; BLOCK_POINTS];
+                    let mut any = false;
+                    for i in 0..BLOCK_POINTS {
+                        let dv = new_vals[i] - old_vals[i];
+                        if dv != 0.0 {
+                            d[i] = dv / strength;
+                            any = true;
+                        }
+                    }
+                    if any {
+                        added.insert(*b, d);
+                    }
+                }
+                {
+                    let layer = &mut self.subtools[self.active_subtool].layers[li];
+                    for (b, d) in added {
+                        let entry = layer.deltas.entry(b).or_insert([0.0f32; BLOCK_POINTS]);
+                        for i in 0..BLOCK_POINTS {
+                            entry[i] += d[i];
+                        }
+                    }
+                }
+                // Layers are level-local: a recorded stroke is not propagated to higher levels.
+                self.push_layers_entry(
+                    &session.label,
+                    before_layers,
+                    before_active_layer,
+                    before_volume,
+                    level,
+                );
+            } else {
+                let changed_low: Vec<BCoord> = before.blocks.iter().map(|(b, _)| *b).collect();
+                let higher_before = self.propagate_after_edit(level, &session.base, &changed_low);
+                self.refresh_layer_base_after_edit(level);
+                self.push_entry(Entry::Blocks {
+                    label: session.label.clone(),
+                    subtool: self.active_subtool,
+                    level,
+                    before,
+                    dabs: session.dabs,
+                    higher_before,
+                });
+                self.total_steps += 1;
+            }
         }
         StrokeStats {
             brush: session.label,
@@ -1180,14 +1461,16 @@ impl SculptDoc {
         &mut self,
         level: usize,
         low_before: &Volume,
+        changed_low: &[BCoord],
     ) -> Vec<(usize, BlockSnapshot)> {
         let mut out = Vec::new();
-        if level + 1 >= self.levels.len() {
+        if level + 1 >= self.levels.len() || changed_low.is_empty() {
             return out;
         }
         let low = self.levels[level].clone();
         for j in (level + 1)..self.levels.len() {
-            let snap = propagate_delta(low_before, &low, &mut self.levels[j]);
+            let snap =
+                propagate_delta_changed(low_before, &low, Some(changed_low), &mut self.levels[j]);
             if !snap.is_empty() {
                 out.push((j, snap));
             }
@@ -1196,6 +1479,24 @@ impl SculptDoc {
             self.sync_active();
         }
         out
+    }
+
+    /// Drop every layer whose level index is at or above `from` (those grids no longer exist
+    /// or no longer hold the same geometry). Fixes the selected layer index.
+    fn prune_layers_from(&mut self, from: usize) {
+        let st = &mut self.subtools[self.active_subtool];
+        let old_active = st.active_layer;
+        let mut map = vec![None; st.layers.len()];
+        let mut kept = Vec::new();
+        for (i, layer) in st.layers.drain(..).enumerate() {
+            if layer.level < from {
+                map[i] = Some(kept.len());
+                kept.push(layer);
+            }
+        }
+        st.layers = kept;
+        st.active_layer = old_active.and_then(|a| map.get(a).copied().flatten());
+        st.layer_bases.retain(|&l, _| l < from);
     }
 
     /// Remesh the active level with explicit options: target resolution or voxel size in mm,
@@ -1210,31 +1511,49 @@ impl SculptDoc {
         let old_res = old.res;
         let old_active = old.block_count();
         let (new_volume, holes, hole_blocks) = remesh_volume_detail(&old, opts)?;
+        let higher_levels_kept = self.levels.len() - 1 - level;
         let before_levels: Vec<Volume> = self.levels[level..].to_vec();
-        let removed_higher_levels = before_levels.len() - 1;
+        let (before_layers, before_active_layer) = {
+            let st = &self.subtools[self.active_subtool];
+            (st.layers.clone(), st.active_layer)
+        };
+        let stat = new_volume.stats();
         let stats = RemeshStats {
             old_res,
             new_res: new_volume.res,
             old_active_blocks: old_active,
-            new_active_blocks: new_volume.block_count(),
-            memory_bytes: new_volume.stats().memory_bytes,
+            new_active_blocks: stat.active_blocks,
+            memory_bytes: stat.memory_bytes,
             voxel_size_mm: voxel_mm_for_res(new_volume.res),
             smooth_passes: smooth,
             snapped_grid: opts.snap_grid,
             projected: opts.project,
             holes_filled: holes,
             hole_blocks_filled: hole_blocks,
-            removed_higher_levels,
+            removed_higher_levels: 0,
+            higher_levels_kept,
+            masks_kept: stat.mask_blocks,
+            groups_kept: stat.group_blocks,
+            colors_kept: stat.color_blocks,
         };
-        self.levels.truncate(level + 1);
-        self.levels[level] = new_volume;
+        // Keep higher levels: carry the change of the active level into each one so its own
+        // detail survives. Masks, polygroups and polypaint were carried to the new grid by
+        // `remesh_volume_detail`. Layers on this level and above no longer match the grid.
+        self.levels[level] = new_volume.clone();
+        for j in (level + 1)..self.levels.len() {
+            let _ = propagate_delta(&old, &new_volume, &mut self.levels[j]);
+        }
+        self.prune_layers_from(level);
         self.active_level = level;
         self.sync_active();
+        self.refresh_layer_base_after_edit(level + 1);
         self.push_entry(Entry::Remesh {
             label: format!("remesh {} -> {}", old_res.round(), target.round()),
             subtool: self.active_subtool,
             level,
             before_levels,
+            before_layers,
+            before_active_layer,
             opts: opts.clone(),
         });
         self.total_steps += 1;
@@ -1331,6 +1650,9 @@ impl SculptDoc {
             active_level: 0,
             visible: true,
             material: material.to_owned(),
+            layers: Vec::new(),
+            active_layer: None,
+            layer_bases: BTreeMap::new(),
         });
         let idx = self.subtools.len() - 1;
         self.load_active(idx);
@@ -1353,6 +1675,9 @@ impl SculptDoc {
             active_level: src.active_level,
             visible: src.visible,
             material: src.material.clone(),
+            layers: src.layers.clone(),
+            active_layer: src.active_layer,
+            layer_bases: src.layer_bases.clone(),
         };
         let memory: usize = copy.levels.iter().map(|v| v.stats().memory_bytes).sum();
         let name = copy.name.clone();
@@ -1474,7 +1799,15 @@ impl SculptDoc {
         let removed_higher = before_levels.len() - 1;
         self.levels.truncate(level + 1);
         self.levels[level] = union;
+        self.prune_layers_from(level + 1);
         self.sync_active();
+        if self.subtools[self.active_subtool]
+            .layers
+            .iter()
+            .any(|ly| ly.level == level)
+        {
+            self.refresh_layer_base(level);
+        }
         if removed_higher > 0 {
             // Part of the same logical operation: keep only the subtool snapshot entry.
         }
@@ -1504,26 +1837,45 @@ impl SculptDoc {
         })
     }
 
-    /// Replace the active subtool with `kept` (one level) and add `new_volume` as a new subtool
-    /// `new_name`. Used by split by polygroup; the active subtool stays active. Undoable.
-    pub fn apply_split(
+    /// Replace the active subtool with `kept_levels` and add a new subtool with
+    /// `new_levels`. Used by split by polygroup; both parts keep their full level stack.
+    /// Layers are dropped on both parts (their deltas belong to the old geometry). Undoable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_split_levels(
         &mut self,
-        kept: Volume,
+        kept_levels: Vec<Volume>,
+        kept_active: usize,
         new_name: &str,
-        new_volume: Volume,
+        new_levels: Vec<Volume>,
+        new_active: usize,
         material: &str,
     ) -> Result<SubtoolsInfo, String> {
+        if kept_levels.is_empty() || new_levels.is_empty() {
+            return Err("split parts must each have at least one level".to_owned());
+        }
         let (before, before_active) = self.snapshot_subtools();
-        let memory = kept.stats().memory_bytes + new_volume.stats().memory_bytes;
+        let memory = kept_levels
+            .iter()
+            .chain(new_levels.iter())
+            .map(|v| v.stats().memory_bytes)
+            .sum();
         let active = self.active_subtool;
-        self.subtools[active].levels = vec![kept];
-        self.subtools[active].active_level = 0;
+        let kept_active = kept_active.min(kept_levels.len() - 1);
+        let new_active = new_active.min(new_levels.len() - 1);
+        self.subtools[active].levels = kept_levels;
+        self.subtools[active].active_level = kept_active;
+        self.subtools[active].layers.clear();
+        self.subtools[active].active_layer = None;
+        self.subtools[active].layer_bases.clear();
         self.subtools.push(SubTool {
             name: new_name.to_owned(),
-            levels: vec![new_volume],
-            active_level: 0,
+            levels: new_levels,
+            active_level: new_active,
             visible: true,
             material: material.to_owned(),
+            layers: Vec::new(),
+            active_layer: None,
+            layer_bases: BTreeMap::new(),
         });
         self.load_active(active);
         self.change_subtools(
@@ -1533,6 +1885,434 @@ impl SculptDoc {
             memory,
         );
         Ok(self.subtools_info())
+    }
+
+    // ---------------- Morph layers ----------------
+
+    fn push_layers_entry(
+        &mut self,
+        label: &str,
+        before_layers: Vec<Layer>,
+        before_active_layer: Option<usize>,
+        before_volume: Volume,
+        level: usize,
+    ) {
+        let subtool = self.active_subtool;
+        let after_layers = self.subtools[subtool].layers.clone();
+        let after_active_layer = self.subtools[subtool].active_layer;
+        let after_volume = self.levels[level].clone();
+        self.push_entry(Entry::Layers {
+            label: label.to_owned(),
+            subtool,
+            level,
+            before_layers,
+            before_active_layer,
+            before_volume,
+            after_layers,
+            after_active_layer,
+            after_volume,
+        });
+        self.total_steps += 1;
+    }
+
+    /// Re-evaluate `blocks` of `level` from the stored layer base plus every unmuted layer
+    /// of that level: `clamp(base + sum(effective * delta))`. Blocks left with no in-band
+    /// sample become solid or empty through `put_block`.
+    fn reevaluate_layer_blocks(&mut self, level: usize, blocks: &[BCoord]) {
+        let Some(base) = self.subtools[self.active_subtool]
+            .layer_bases
+            .get(&level)
+            .cloned()
+        else {
+            return;
+        };
+        let st = &self.subtools[self.active_subtool];
+        let vol = &mut self.levels[level];
+        for b in blocks {
+            let mut arr = base.block_values_at(*b);
+            for l in st.layers.iter().filter(|l| l.level == level) {
+                let eff = l.effective();
+                if eff == 0.0 {
+                    continue;
+                }
+                if let Some(d) = l.deltas.get(b) {
+                    for i in 0..BLOCK_POINTS {
+                        if d[i] != 0.0 {
+                            arr[i] = (arr[i] + d[i] * eff).clamp(-BAND, BAND);
+                        }
+                    }
+                }
+            }
+            vol.put_block(*b, arr);
+        }
+        if level == self.active_level {
+            self.volume = self.levels[level].clone();
+        }
+    }
+
+    /// Rebuild the stored base of `level` from its evaluated volume minus the active layer
+    /// contributions (`clamp(evaluated - sum(effective * delta))`). Called after edits that
+    /// change the evaluated level while layers exist (base strokes, propagation, merge,
+    /// paint inserts, undo and redo), and drops the base when the level has no layers.
+    fn refresh_layer_base(&mut self, level: usize) {
+        let has = self.subtools[self.active_subtool]
+            .layers
+            .iter()
+            .any(|l| l.level == level);
+        if level >= self.levels.len() || !has {
+            self.subtools[self.active_subtool]
+                .layer_bases
+                .remove(&level);
+            return;
+        }
+        let mut base = self.levels[level].clone();
+        {
+            let st = &self.subtools[self.active_subtool];
+            for l in st.layers.iter().filter(|l| l.level == level) {
+                let eff = l.effective();
+                if eff == 0.0 {
+                    continue;
+                }
+                for (b, d) in &l.deltas {
+                    let mut arr = base.block_values_at(*b);
+                    for i in 0..BLOCK_POINTS {
+                        if d[i] != 0.0 {
+                            arr[i] = (arr[i] - d[i] * eff).clamp(-BAND, BAND);
+                        }
+                    }
+                    base.put_block(*b, arr);
+                }
+            }
+        }
+        self.subtools[self.active_subtool]
+            .layer_bases
+            .insert(level, base);
+    }
+
+    /// Refresh every level of the active subtool that has layers and drop bases of levels
+    /// that no longer exist or have no layers. Cheap: only layer delta blocks are visited.
+    fn refresh_all_layer_bases(&mut self) {
+        let n = self.levels.len();
+        {
+            let st = &mut self.subtools[self.active_subtool];
+            st.layer_bases
+                .retain(|&l, _| l < n && st.layers.iter().any(|ly| ly.level == l));
+        }
+        let with_layers: Vec<usize> = {
+            let st = &self.subtools[self.active_subtool];
+            (0..n)
+                .filter(|&l| st.layers.iter().any(|ly| ly.level == l))
+                .collect()
+        };
+        for l in with_layers {
+            self.refresh_layer_base(l);
+        }
+    }
+
+    /// Rebuild the layer base of `level` after the evaluated volume changed by a non-layer
+    /// edit (base stroke, propagation, merge, paint insert).
+    fn refresh_layer_base_after_edit(&mut self, level: usize) {
+        for j in level..self.levels.len() {
+            if self.subtools[self.active_subtool]
+                .layers
+                .iter()
+                .any(|l| l.level == j)
+            {
+                self.refresh_layer_base(j);
+            }
+        }
+    }
+
+    /// Layers and selected layer index of the active subtool (for file I/O).
+    pub fn active_layers(&self) -> (&[Layer], Option<usize>) {
+        let st = &self.subtools[self.active_subtool];
+        (&st.layers, st.active_layer)
+    }
+
+    /// Summary of the morph layers of the active subtool.
+    pub fn layers_info(&self) -> LayersInfo {
+        let st = &self.subtools[self.active_subtool];
+        let layers = st
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let selected = st.active_layer == Some(i);
+                let on_active_level = l.level == self.active_level;
+                LayerInfo {
+                    index: i,
+                    name: l.name.clone(),
+                    level: l.level,
+                    strength: l.strength,
+                    muted: l.muted,
+                    blocks: l.deltas.len(),
+                    selected,
+                    recording: selected && on_active_level && !l.muted && l.strength > 0.0,
+                    on_active_level,
+                }
+            })
+            .collect();
+        LayersInfo {
+            active_layer: st.active_layer,
+            active_level: self.active_level,
+            layers,
+        }
+    }
+
+    /// Add an empty morph layer on the active level and select it. Strokes on that level are
+    /// then recorded into the layer until another layer or `none` is selected. Undoable.
+    /// An empty `name` gets the default name `layer N`.
+    pub fn add_layer(&mut self, name: &str) -> Result<LayersInfo, String> {
+        let level = self.active_level;
+        if !self.subtools[self.active_subtool]
+            .layer_bases
+            .contains_key(&level)
+        {
+            // First layer on this level: the current evaluated volume is the base.
+            let base = self.levels[level].clone();
+            self.subtools[self.active_subtool]
+                .layer_bases
+                .insert(level, base);
+        }
+        let before_layers = self.subtools[self.active_subtool].layers.clone();
+        let before_active_layer = self.subtools[self.active_subtool].active_layer;
+        let before_volume = self.levels[level].clone();
+        let trimmed = name.trim();
+        let layer_name = if trimmed.is_empty() {
+            format!(
+                "layer {}",
+                self.subtools[self.active_subtool].layers.len() + 1
+            )
+        } else {
+            trimmed.to_owned()
+        };
+        let layers = &mut self.subtools[self.active_subtool].layers;
+        layers.push(Layer {
+            name: layer_name.clone(),
+            level,
+            strength: 1.0,
+            muted: false,
+            deltas: BTreeMap::new(),
+        });
+        let idx = layers.len() - 1;
+        self.subtools[self.active_subtool].active_layer = Some(idx);
+        self.push_layers_entry(
+            &format!("add layer {layer_name}"),
+            before_layers,
+            before_active_layer,
+            before_volume,
+            level,
+        );
+        Ok(self.layers_info())
+    }
+
+    /// Select layer `index` of the active subtool, or `None` to edit the base field again.
+    /// Not undoable (selection only).
+    pub fn select_layer(&mut self, index: Option<usize>) -> Result<LayersInfo, String> {
+        if let Some(i) = index {
+            let n = self.subtools[self.active_subtool].layers.len();
+            if i >= n {
+                return Err(format!(
+                    "layer {i} does not exist (layers 0..{})",
+                    n.saturating_sub(1)
+                ));
+            }
+        }
+        self.subtools[self.active_subtool].active_layer = index;
+        Ok(self.layers_info())
+    }
+
+    /// Set the strength of layer `index` (-1.0 to 1.0) and re-evaluate its level. Undoable.
+    pub fn set_layer_strength(
+        &mut self,
+        index: usize,
+        strength: f32,
+    ) -> Result<LayersInfo, String> {
+        if !(strength.is_finite() && (-1.0..=1.0).contains(&strength)) {
+            return Err("layer strength must be between -1.0 and 1.0".to_owned());
+        }
+        let (level, blocks) = {
+            let l = self.subtools[self.active_subtool]
+                .layers
+                .get(index)
+                .ok_or_else(|| format!("layer {index} does not exist"))?;
+            (l.level, l.deltas.keys().copied().collect::<Vec<BCoord>>())
+        };
+        if level >= self.levels.len() {
+            return Err(format!("layer {index} is on a level that no longer exists"));
+        }
+        let before_layers = self.subtools[self.active_subtool].layers.clone();
+        let before_active_layer = self.subtools[self.active_subtool].active_layer;
+        let before_volume = self.levels[level].clone();
+        self.subtools[self.active_subtool].layers[index].strength = strength;
+        self.reevaluate_layer_blocks(level, &blocks);
+        let layer_name = self.subtools[self.active_subtool].layers[index]
+            .name
+            .clone();
+        self.push_layers_entry(
+            &format!("layer strength {layer_name} = {strength}"),
+            before_layers,
+            before_active_layer,
+            before_volume,
+            level,
+        );
+        Ok(self.layers_info())
+    }
+
+    /// Mute or unmute layer `index` and re-evaluate its level. Undoable.
+    pub fn set_layer_muted(&mut self, index: usize, muted: bool) -> Result<LayersInfo, String> {
+        let (level, blocks) = {
+            let l = self.subtools[self.active_subtool]
+                .layers
+                .get(index)
+                .ok_or_else(|| format!("layer {index} does not exist"))?;
+            (l.level, l.deltas.keys().copied().collect::<Vec<BCoord>>())
+        };
+        if level >= self.levels.len() {
+            return Err(format!("layer {index} is on a level that no longer exists"));
+        }
+        if self.subtools[self.active_subtool].layers[index].muted == muted {
+            return Ok(self.layers_info());
+        }
+        let before_layers = self.subtools[self.active_subtool].layers.clone();
+        let before_active_layer = self.subtools[self.active_subtool].active_layer;
+        let before_volume = self.levels[level].clone();
+        self.subtools[self.active_subtool].layers[index].muted = muted;
+        self.reevaluate_layer_blocks(level, &blocks);
+        let layer_name = self.subtools[self.active_subtool].layers[index]
+            .name
+            .clone();
+        self.push_layers_entry(
+            &format!(
+                "{} layer {layer_name}",
+                if muted { "mute" } else { "unmute" }
+            ),
+            before_layers,
+            before_active_layer,
+            before_volume,
+            level,
+        );
+        Ok(self.layers_info())
+    }
+
+    /// Remove layer `index` and take its effect out of the level. Undoable.
+    pub fn remove_layer(&mut self, index: usize) -> Result<LayersInfo, String> {
+        let (level, name, blocks) = {
+            let l = self.subtools[self.active_subtool]
+                .layers
+                .get(index)
+                .ok_or_else(|| format!("layer {index} does not exist"))?;
+            (
+                l.level,
+                l.name.clone(),
+                l.deltas.keys().copied().collect::<Vec<BCoord>>(),
+            )
+        };
+        if level >= self.levels.len() {
+            return Err(format!("layer {index} is on a level that no longer exists"));
+        }
+        let before_layers = self.subtools[self.active_subtool].layers.clone();
+        let before_active_layer = self.subtools[self.active_subtool].active_layer;
+        let before_volume = self.levels[level].clone();
+        {
+            let st = &mut self.subtools[self.active_subtool];
+            st.layers.remove(index);
+            st.active_layer = match st.active_layer {
+                Some(a) if a == index => None,
+                Some(a) if a > index => Some(a - 1),
+                other => other,
+            };
+        }
+        self.reevaluate_layer_blocks(level, &blocks);
+        if !self.subtools[self.active_subtool]
+            .layers
+            .iter()
+            .any(|l| l.level == level)
+        {
+            self.subtools[self.active_subtool]
+                .layer_bases
+                .remove(&level);
+        }
+        self.push_layers_entry(
+            &format!("remove layer {name}"),
+            before_layers,
+            before_active_layer,
+            before_volume,
+            level,
+        );
+        Ok(self.layers_info())
+    }
+
+    /// Bake layer `index`: its current visible effect becomes part of the base field and the
+    /// layer is removed. Undoable.
+    pub fn bake_layer(&mut self, index: usize) -> Result<LayersInfo, String> {
+        let (level, name, eff, blocks) = {
+            let l = self.subtools[self.active_subtool]
+                .layers
+                .get(index)
+                .ok_or_else(|| format!("layer {index} does not exist"))?;
+            (
+                l.level,
+                l.name.clone(),
+                l.effective(),
+                l.deltas.keys().copied().collect::<Vec<BCoord>>(),
+            )
+        };
+        if level >= self.levels.len() {
+            return Err(format!("layer {index} is on a level that no longer exists"));
+        }
+        let before_layers = self.subtools[self.active_subtool].layers.clone();
+        let before_active_layer = self.subtools[self.active_subtool].active_layer;
+        let before_volume = self.levels[level].clone();
+        // Fold the visible effect into the base first: base += effective * delta.
+        if eff != 0.0 {
+            if let Some(mut base) = self.subtools[self.active_subtool]
+                .layer_bases
+                .get(&level)
+                .cloned()
+            {
+                let deltas = &self.subtools[self.active_subtool].layers[index].deltas;
+                for (b, d) in deltas {
+                    let mut arr = base.block_values_at(*b);
+                    for i in 0..BLOCK_POINTS {
+                        if d[i] != 0.0 {
+                            arr[i] = (arr[i] + d[i] * eff).clamp(-BAND, BAND);
+                        }
+                    }
+                    base.put_block(*b, arr);
+                }
+                self.subtools[self.active_subtool]
+                    .layer_bases
+                    .insert(level, base);
+            }
+        }
+        {
+            let st = &mut self.subtools[self.active_subtool];
+            st.layers.remove(index);
+            st.active_layer = match st.active_layer {
+                Some(a) if a == index => None,
+                Some(a) if a > index => Some(a - 1),
+                other => other,
+            };
+        }
+        self.reevaluate_layer_blocks(level, &blocks);
+        if !self.subtools[self.active_subtool]
+            .layers
+            .iter()
+            .any(|l| l.level == level)
+        {
+            self.subtools[self.active_subtool]
+                .layer_bases
+                .remove(&level);
+        }
+        self.push_layers_entry(
+            &format!("bake layer {name}"),
+            before_layers,
+            before_active_layer,
+            before_volume,
+            level,
+        );
+        Ok(self.layers_info())
     }
 
     // ---------------- Polygroups and masks ----------------
@@ -2118,6 +2898,7 @@ fn remesh_volume_detail(
         origin = Vec3::new(snap(old.origin.x), snap(old.origin.y), snap(old.origin.z));
     }
     let mut new_volume = resample_volume_opts(old, target, origin, opts.project);
+    carry_attributes(old, &mut new_volume);
     for _ in 0..smooth {
         new_volume = smooth_volume(&new_volume);
     }

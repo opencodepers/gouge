@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `0.6.0` |
+| Server version | `1.0.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 48 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 55 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -122,7 +122,7 @@ Pass one of `spec` or `path`. Returns `{"strokes": [<StrokeStats>...], "triangle
 | `fill_holes` | boolean | false | Fill enclosed Empty block cavities of at most `hole_limit_blocks` blocks and mark them solid |
 | `hole_limit_blocks` | integer | 64 | Largest hole in blocks that `fill_holes` fills (0 means the default) |
 
-Pass `res` or `voxel_size_mm`. If both are passed they must agree within half a voxel, otherwise the tool returns an error. Resamples the active level to the new grid, keeps the shape and removes higher multires levels, on multiple threads. Undoable: the undo entry stores the levels before the remesh, and redo runs the same deterministic remesh again. Returns `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes", "snapped_grid", "projected", "holes_filled", "hole_blocks_filled", "removed_higher_levels"}, "levels", "history_bytes", "triangles"}`.
+Pass `res` or `voxel_size_mm`. If both are passed they must agree within half a voxel, otherwise the tool returns an error. Resamples the active level to the new grid, keeps the shape, carries masks, polygroups and colour to the new grid and keeps higher multires levels (propagated delta; since v1.0.0), on multiple threads. Undoable: the undo entry stores the levels before the remesh, and redo runs the same deterministic remesh again. Returns `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes", "snapped_grid", "projected", "holes_filled", "hole_blocks_filled", "removed_higher_levels" (always 0 since v1.0.0), "higher_levels_kept", "masks_kept", "groups_kept", "colors_kept"}, "levels", "history_bytes", "triangles"}`.
 
 ### `subdivide`
 
@@ -221,7 +221,7 @@ No arguments. Returns `{"brushes": [...], "falloffs": [...], "shapes": [...], "m
 
 ### Topology tools (v0.4.0)
 
-- `retopo`: `target_quads` (50..500000, default 2000), `guides` (array of polylines, each an array of `[x,y,z]` points or an `"x,y,z;x,y,z"` string), `curvature` (0..1, default 0.5), `out` (optional `.obj` or `.ply`). Returns the same stats as the CLI `retopo`. Quad-dominant, density steered by curvature and guides, no explicit edge loops.
+- `retopo`: `target_quads` (50..500000, default 2000), `guides` (array of polylines, each an array of `[x,y,z]` points or an `"x,y,z;x,y,z"` string), `curvature` (0..1, default 0.5), `loops` (boolean, default true: edge-loop guided quad pairing; false = plain greedy pairing), `out` (optional `.obj` or `.ply`; written with the faces this run chose, so its quad count equals `quads`). Returns the same stats as the CLI `retopo`, including `quad_percent`, `quad_percent_baseline`, `mean_surface_distance_before`, `max_surface_distance_before`, `mean_surface_distance`, `max_surface_distance`, `edge_loops`, `loops`, `mean_loop_length` and `loop_quad_percent`.
 - `paint_polygroup`: `points` (`[[x,y,z],...]`) or `points_text`, `radius`, `group` (1..255). Returns `group`, `cells`, `blocks_changed`.
 - `fill_polygroup`: `seed` or `seed_text`, `group`. Fills the whole surface of the active level.
 - `polygroups`: lists `{group, cells, blocks}` on the active level and `active_level`.
@@ -233,7 +233,7 @@ No arguments. Returns `{"brushes": [...], "falloffs": [...], "shapes": [...], "m
 - `select_subtool`, `rename_subtool`, `set_subtool_visible`, `remove_subtool`: `index`; `rename_subtool` needs `name`, `set_subtool_visible` needs `visible`.
 - `duplicate_subtool`: copies the active subtool as `<name> copy` and makes it active.
 - `merge_subtool`: `index` of the source; merges it into the active subtool (union on the active level, source resampled if needed, source removed, active higher levels dropped). Returns merge stats plus `subtools`.
-- `split_subtool`: `group`; splits the polygroup into a new subtool `<name> · group <id>`; both parts single-level, cut edge blocky. Returns `group`, `new_subtool`, `new_triangles`, `remaining_triangles`, `subtools`.
+- `split_subtool`: `group`; splits the polygroup into a new subtool `<name> · group <id>` on the voxel grids of every level (fast, keeps levels, masks, polygroups and colour on both parts; layers are cleared; cut wall is a voxel staircase). Returns `group`, `new_subtool`, `new_triangles`, `remaining_triangles`, `subtools`, `levels`, `masks_kept`, `groups_kept`, `colors_kept`.
 - `export_mesh` adds `all` (default false): merge all visible subtools. Decimation and quad pairing apply to whichever mesh is exported; the result adds `all_subtools`.
 - `sculpt_info` adds `active_subtool`, `subtools`, `groups` and `volume.group_blocks`.
 All mutating tools autosave when the document has a path, are undoable where they change the document, and return their stats as JSON text content.
@@ -249,6 +249,17 @@ All mutating tools autosave when the document has a path, are undoable where the
 - `insert_mesh`: `shape` (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or `path` (saved OBJ), `position: [x,y,z]` (default 0,0,0), `size` (largest dimension in world units; omit to keep size), `rotation_deg: [rx,ry,rz]`, `mirror_x` (default false), `remesh_join` (default true; false skips the second undo step). Returns `source`, `mirrored`, `scale`, `target_res`, `merged_active_blocks`, `remesh` (stats object or null) and `triangles`. Undoable.
 - `render_viewport` adds `view` and returns `view` and `vertex_color`.
 - `export_mesh` adds `color`; `sculpt_info` adds paint info (`painted`, `painted_cells`, `color_blocks`, `cells`, `color`).
+
+### Morph layer tools (v1.0.0)
+
+- `layers`: no arguments. Returns `{layers: [{index, name, level, strength, muted, blocks, selected, recording, on_active_level}], active_level, active_layer}` for the active subtool.
+- `add_layer`: `name` (optional, default `layer N`). Adds an empty layer on the active level and selects it; returns the layer list plus `undo_depth`. Strokes on that level then record into the layer (divided by its strength) when it is unmuted with non-zero strength, else they edit the base.
+- `select_layer`: `layer` (integer index or `null` to edit the base again). Not undoable.
+- `set_layer_strength`: `layer`, `strength` (-1..1; negative inverts, 0 turns off). Re-evaluates the level; returns the layer list plus `undo_depth`.
+- `set_layer_muted`: `layer`, `muted` (boolean). Re-evaluates the level; undoable.
+- `remove_layer`: `layer`. Removes the layer and takes its effect out of the level; undoable.
+- `bake_layer`: `layer`. Adds the visible effect to the base field and removes the layer; undoable.
+- `sculpt_info` adds `layer_count` and `layers`. `remesh` stats add `higher_levels_kept`, `masks_kept`, `groups_kept`, `colors_kept` (`removed_higher_levels` is always 0). `split_subtool` reports the new counters above. `.gouge` files are format version 5; v1 to v4 files still open.
 
 ### Blockout tools (v0.6.0)
 
@@ -314,4 +325,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 48-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 55-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, v1.0.0 layer tools (add, select, strength, mute, remove, bake, errors), split counters that keep levels and attributes, remesh kept-attribute counters, retopo with and without loops, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

@@ -113,8 +113,8 @@ fn polypaint_paints_by_polygroup_and_round_trips_v4() {
     let (_, painted) = doc.pick_color(right).unwrap();
     assert!(painted, "red paint is back after undo");
 
-    // Save and load in format v4 keeps polypaint on the active level, across subtools and levels.
-    assert_eq!(fileio::FORMAT_VERSION, 4);
+    // Save and load in format v5 keeps polypaint on the active level, across subtools and levels.
+    assert_eq!(fileio::FORMAT_VERSION, 5);
     doc.subdivide().unwrap();
     doc.set_level(0).unwrap();
     save_doc(&doc, &path).unwrap();
@@ -128,14 +128,19 @@ fn polypaint_paints_by_polygroup_and_round_trips_v4() {
     assert!(!doc.color_info().painted);
     doc.set_level(0).unwrap();
     assert!(doc.color_info().painted);
-    // Remesh drops colour on the remeshed level; undo restores it.
+    // Remesh keeps colour on the remeshed level; undo restores the old grid.
     let blocks = doc.volume.stats().color_blocks;
-    doc.remesh_with(&RemeshOptions {
-        res: Some(24.0),
-        ..RemeshOptions::default()
-    })
-    .unwrap();
-    assert_eq!(doc.volume.stats().color_blocks, 0);
+    let stats = doc
+        .remesh_with(&RemeshOptions {
+            res: Some(24.0),
+            ..RemeshOptions::default()
+        })
+        .unwrap();
+    assert!(stats.colors_kept > 0);
+    assert!(
+        doc.volume.stats().color_blocks > 0,
+        "colour survives remesh"
+    );
     doc.undo().unwrap();
     assert_eq!(doc.volume.stats().color_blocks, blocks);
 

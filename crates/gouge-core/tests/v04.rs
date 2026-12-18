@@ -53,7 +53,7 @@ fn polygroups_mask_save_load_levels_and_remesh() {
     let cleared = doc.clear_mask().unwrap();
     assert_eq!(cleared.protected_cells, 0);
 
-    // Save and load keeps polygroups and masks in format v3.
+    // Save and load keeps polygroups and masks (format v5 since v1.0.0).
     doc.mask_by_group(2, false).unwrap();
     let bytes = save_doc(&doc, &path).unwrap();
     assert!(bytes > 0);
@@ -63,7 +63,7 @@ fn polygroups_mask_save_load_levels_and_remesh() {
         loaded.volume.stats().mask_blocks,
         doc.volume.stats().mask_blocks
     );
-    assert_eq!(fileio::FORMAT_VERSION, 4);
+    assert_eq!(fileio::FORMAT_VERSION, 5);
 
     // Polygroups survive level switches; the new level starts empty.
     doc.subdivide().unwrap();
@@ -77,15 +77,18 @@ fn polygroups_mask_save_load_levels_and_remesh() {
     assert!(doc.volume.stats().mask_blocks > 0);
     doc.set_level(1).unwrap();
 
-    // Remesh drops polygroups on the remeshed level; undo brings them back.
+    // Remesh keeps polygroups and masks on the remeshed level; undo brings the old grid back.
     doc.set_level(0).unwrap();
     let opts = RemeshOptions {
         res: Some(40.0),
         ..RemeshOptions::default()
     };
-    doc.remesh_with(&opts).unwrap();
-    assert!(doc.groups_info().is_empty());
-    assert_eq!(doc.volume.stats().mask_blocks, 0);
+    let stats = doc.remesh_with(&opts).unwrap();
+    assert_eq!(stats.removed_higher_levels, 0);
+    assert_eq!(stats.higher_levels_kept, 1);
+    assert!(stats.groups_kept > 0 && stats.masks_kept > 0);
+    assert!(!doc.groups_info().is_empty(), "polygroups survive remesh");
+    assert!(doc.volume.stats().mask_blocks > 0, "mask survives remesh");
     doc.undo().expect("undo remesh");
     assert_eq!(doc.groups_info(), info);
     assert!(doc.volume.stats().mask_blocks > 0);

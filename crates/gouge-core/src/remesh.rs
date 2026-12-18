@@ -6,7 +6,7 @@
 //!   high-frequency detail survives.
 
 use crate::threads;
-use crate::volume::{li, BCoord, Block, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS};
+use crate::volume::{li, BCoord, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS};
 use glam::Vec3;
 use std::collections::{HashSet, VecDeque};
 
@@ -346,88 +346,255 @@ pub fn fill_small_holes(vol: &mut Volume, limit_blocks: usize) -> (usize, usize)
     (holes, filled)
 }
 
-/// Values of a block as a plain field array (Solid = -BAND, Empty = +BAND).
-fn block_values(vol: &Volume, b: BCoord) -> [f32; BLOCK_POINTS] {
-    match vol.block_at(b) {
-        Block::Active(d) => *d,
-        Block::Solid => [-BAND; BLOCK_POINTS],
-        Block::Empty => [BAND; BLOCK_POINTS],
+/// Carry masks, polygroups and polypaint from `old` onto the matching world positions of
+/// `new` (nearest old grid point). Only blocks active in `new` are filled.
+pub fn carry_attributes(old: &Volume, new: &mut Volume) {
+    let has_m = old.mask_block_count() > 0;
+    let has_g = old.group_block_count() > 0;
+    let has_c = old.color_block_count() > 0;
+    if !has_m && !has_g && !has_c {
+        return;
     }
+    let coords = new.active_coords();
+    for b in coords {
+        let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+        let mut m = [0u8; BLOCK_POINTS];
+        let mut g = [0u8; BLOCK_POINTS];
+        let mut c = [0u8; crate::volume::COLOR_BLOCK_BYTES];
+        let mut any_m = false;
+        let mut any_g = false;
+        let mut any_c = false;
+        for lx in 0..9i32 {
+            for ly in 0..9i32 {
+                for lz in 0..9i32 {
+                    let w = new.grid_to_world(Vec3::new(
+                        (base[0] + lx) as f32,
+                        (base[1] + ly) as f32,
+                        (base[2] + lz) as f32,
+                    ));
+                    let og = old.world_to_grid(w);
+                    let q = [
+                        og.x.round() as i32,
+                        og.y.round() as i32,
+                        og.z.round() as i32,
+                    ];
+                    let idx = li(lx, ly, lz);
+                    if has_m {
+                        let v = old.mask_at(q);
+                        if v != 0 {
+                            m[idx] = v;
+                            any_m = true;
+                        }
+                    }
+                    if has_g {
+                        let v = old.group_at(q);
+                        if v != 0 {
+                            g[idx] = v;
+                            any_g = true;
+                        }
+                    }
+                    if has_c {
+                        let col = old.color_at(q);
+                        if (col[0] | col[1] | col[2]) != 0 {
+                            c[idx * 3..idx * 3 + 3].copy_from_slice(&col);
+                            any_c = true;
+                        }
+                    }
+                }
+            }
+        }
+        if any_m {
+            new.set_mask_block(b, Some(Box::new(m)));
+        }
+        if any_g {
+            new.set_group_block(b, Some(Box::new(g)));
+        }
+        if any_c {
+            new.set_color_block(b, Some(Box::new(c)));
+        }
+    }
+}
+
+fn patch_for(vol: &Volume, lo: [i32; 3], dims: [usize; 3]) -> Vec<f32> {
+    let mut patch = vec![0.0f32; dims[0] * dims[1] * dims[2]];
+    let mut i = 0usize;
+    for px in 0..dims[0] {
+        for py in 0..dims[1] {
+            for pz in 0..dims[2] {
+                patch[i] =
+                    vol.sample_grid_f([lo[0] + px as i32, lo[1] + py as i32, lo[2] + pz as i32]);
+                i += 1;
+            }
+        }
+    }
+    patch
+}
+
+/// Trilinear sample of a cached patch, same arithmetic as `Volume::sample_trilinear`.
+fn patch_trilinear(patch: &[f32], dims: [usize; 3], lo: [i32; 3], g: Vec3) -> f32 {
+    let xf = g.x - lo[0] as f32;
+    let yf = g.y - lo[1] as f32;
+    let zf = g.z - lo[2] as f32;
+    let x0f = xf.floor();
+    let y0f = yf.floor();
+    let z0f = zf.floor();
+    let fx = xf - x0f;
+    let fy = yf - y0f;
+    let fz = zf - z0f;
+    let x0 = (x0f as i32).clamp(0, dims[0] as i32 - 2) as usize;
+    let y0 = (y0f as i32).clamp(0, dims[1] as i32 - 2) as usize;
+    let z0 = (z0f as i32).clamp(0, dims[2] as i32 - 2) as usize;
+    let at = |x: usize, y: usize, z: usize| patch[(x * dims[1] + y) * dims[2] + z];
+    let c00 = at(x0, y0, z0) + (at(x0 + 1, y0, z0) - at(x0, y0, z0)) * fx;
+    let c10 = at(x0, y0 + 1, z0) + (at(x0 + 1, y0 + 1, z0) - at(x0, y0 + 1, z0)) * fx;
+    let c01 = at(x0, y0, z0 + 1) + (at(x0 + 1, y0, z0 + 1) - at(x0, y0, z0 + 1)) * fx;
+    let c11 = at(x0, y0 + 1, z0 + 1) + (at(x0 + 1, y0 + 1, z0 + 1) - at(x0, y0 + 1, z0 + 1)) * fx;
+    let c0 = c00 + (c10 - c00) * fy;
+    let c1 = c01 + (c11 - c01) * fy;
+    c0 + (c1 - c0) * fz
 }
 
 /// Add the low-frequency change of a lower level to a higher level, keeping the higher
 /// level's own detail: for every sample of the higher level, the new value is the old value
 /// plus the change of the resampled low field (`clamp(ratio * low_after) - clamp(ratio *
 /// low_before)`), clamped to the band. Returns the before-state of every higher-level block
-/// that changed, for undo.
+/// that changed, for undo. Visits every active block of both low volumes.
 pub fn propagate_delta(
     low_before: &Volume,
     low_after: &Volume,
     high: &mut Volume,
 ) -> BlockSnapshot {
-    let scale = low_after.res / high.res; // low voxels per high voxel
-    let ratio = high.res / low_after.res; // high voxels per low voxel
-    let mut candidates: HashSet<BCoord> = high.active_coords().into_iter().collect();
-    let mut seen: HashSet<BCoord> = HashSet::new();
-    for b in low_before
-        .active_coords()
-        .into_iter()
-        .chain(low_after.active_coords())
-    {
-        if !seen.insert(b) {
-            continue;
+    propagate_delta_changed(low_before, low_after, None, high)
+}
+
+/// Same as `propagate_delta`, but when `changed_low` is given only those low-level blocks are
+/// visited (the blocks an edit actually touched). The delta is zero everywhere else, so the
+/// result is identical and a local stroke only touches the high-level blocks above it.
+/// The candidate patch is sampled once per high-level block instead of hashing the low volumes
+/// for every sample.
+pub fn propagate_delta_changed(
+    low_before: &Volume,
+    low_after: &Volume,
+    changed_low: Option<&[BCoord]>,
+    high: &mut Volume,
+) -> BlockSnapshot {
+    let ratio_a = high.res / low_after.res; // high voxels per low voxel (after)
+    let ratio_b = high.res / low_before.res; // high voxels per low voxel (before)
+    let mut blocks: Vec<BCoord> = match changed_low {
+        Some(list) => list.to_vec(),
+        None => {
+            let mut v = low_before.active_coords();
+            v.extend(low_after.active_coords());
+            v.sort_unstable();
+            v.dedup();
+            v
         }
-        let mut b0 = [0i32; 3];
-        let mut b1 = [0i32; 3];
-        for a in 0..3 {
-            let lo = ((b[a] as f32 * BLOCK as f32 - 1.0) / scale / BLOCK as f32).floor() as i32 - 1;
-            let hi =
-                (((b[a] + 1) as f32 * BLOCK as f32 + 1.0) / scale / BLOCK as f32).ceil() as i32 + 1;
-            b0[a] = lo;
-            b1[a] = hi;
-        }
-        for bx in b0[0]..=b1[0] {
-            for by in b0[1]..=b1[1] {
-                for bz in b0[2]..=b1[2] {
-                    candidates.insert([bx, by, bz]);
+    };
+    blocks.sort_unstable();
+    blocks.dedup();
+    let mut candidates: HashSet<BCoord> = HashSet::new();
+    for b in &blocks {
+        for vol in [low_before, low_after] {
+            let mut b0 = [0i32; 3];
+            let mut b1 = [0i32; 3];
+            for a in 0..3 {
+                let lo_w = vol.origin[a] + (b[a] * BLOCK - 1) as f32 / vol.res;
+                let hi_w = vol.origin[a] + ((b[a] + 1) * BLOCK + 1) as f32 / vol.res;
+                let h0 = ((lo_w - high.origin[a]) * high.res) / BLOCK as f32;
+                let h1 = ((hi_w - high.origin[a]) * high.res) / BLOCK as f32;
+                b0[a] = h0.floor() as i32 - 1;
+                b1[a] = h1.ceil() as i32 + 1;
+            }
+            for bx in b0[0]..=b1[0] {
+                for by in b0[1]..=b1[1] {
+                    for bz in b0[2]..=b1[2] {
+                        candidates.insert([bx, by, bz]);
+                    }
                 }
             }
         }
     }
     let mut cand: Vec<BCoord> = candidates.into_iter().collect();
     cand.sort_unstable();
+    let fast = low_before.res == low_after.res && low_before.origin == low_after.origin;
     let high_ref: &Volume = &*high;
     let results: Vec<(BCoord, [f32; BLOCK_POINTS])> = threads::map_chunks(&cand, |chunk| {
         let mut out = Vec::with_capacity(chunk.len());
         for &b in chunk {
-            let mut base = block_values(high_ref, b);
-            if let Some(own) = high_ref.active_block(b) {
-                base.copy_from_slice(own);
-            }
+            let base = high_ref.block_values_at(b);
+            // Fast path: cache the low-field patch covering this high block once.
+            let (patch_lo, dims, pat_a, pat_b) = if fast {
+                let mut lo = [0i32; 3];
+                let mut hi = [0i32; 3];
+                for a in 0..3 {
+                    let ba = b[a] as f32 * BLOCK as f32;
+                    let first = ((high_ref.origin[a] + ba / high_ref.res - low_after.origin[a])
+                        * low_after.res)
+                        .floor() as i32
+                        - 1;
+                    let last = ((high_ref.origin[a] + (ba + BLOCK as f32) / high_ref.res
+                        - low_after.origin[a])
+                        * low_after.res)
+                        .ceil() as i32
+                        + 1;
+                    lo[a] = first;
+                    hi[a] = last;
+                }
+                let d = [
+                    (hi[0] - lo[0] + 1) as usize,
+                    (hi[1] - lo[1] + 1) as usize,
+                    (hi[2] - lo[2] + 1) as usize,
+                ];
+                (
+                    lo,
+                    d,
+                    Some(patch_for(low_after, lo, d)),
+                    Some(patch_for(low_before, lo, d)),
+                )
+            } else {
+                ([0i32; 3], [0usize; 3], None, None)
+            };
             let mut arr = base;
             let mut any = false;
             for lx in 0..9 {
                 for ly in 0..9 {
                     for lz in 0..9 {
-                        let g_low = Vec3::new(
-                            (b[0] * BLOCK + lx) as f32 * scale,
-                            (b[1] * BLOCK + ly) as f32 * scale,
-                            (b[2] * BLOCK + lz) as f32 * scale,
+                        let g_high = Vec3::new(
+                            (b[0] * BLOCK + lx) as f32,
+                            (b[1] * BLOCK + ly) as f32,
+                            (b[2] * BLOCK + lz) as f32,
                         );
-                        let new_base =
-                            (low_after.sample_trilinear(g_low) * ratio).clamp(-BAND, BAND);
-                        let old_base =
-                            (low_before.sample_trilinear(g_low) * ratio).clamp(-BAND, BAND);
+                        let (raw_a, raw_b) = if let (Some(pa), Some(pb)) = (&pat_a, &pat_b) {
+                            let world = high_ref.grid_to_world(g_high);
+                            let g_low = low_after.world_to_grid(world);
+                            (
+                                patch_trilinear(pa, dims, patch_lo, g_low),
+                                patch_trilinear(pb, dims, patch_lo, g_low),
+                            )
+                        } else {
+                            let world = high_ref.grid_to_world(g_high);
+                            let ga = (world - low_after.origin) * low_after.res;
+                            let gb = (world - low_before.origin) * low_before.res;
+                            (
+                                low_after.sample_trilinear(ga),
+                                low_before.sample_trilinear(gb),
+                            )
+                        };
+                        let new_base = (raw_a * ratio_a).clamp(-BAND, BAND);
+                        let old_base = (raw_b * ratio_b).clamp(-BAND, BAND);
                         let dv = new_base - old_base;
                         if dv != 0.0 {
                             let i = li(lx, ly, lz);
-                            arr[i] = (base[i] + dv).clamp(-BAND, BAND);
-                            any = true;
+                            let v = (base[i] + dv).clamp(-BAND, BAND);
+                            if v != base[i] {
+                                arr[i] = v;
+                                any = true;
+                            }
                         }
                     }
                 }
             }
-            if any && arr != base {
+            if any {
                 out.push((b, arr));
             }
         }

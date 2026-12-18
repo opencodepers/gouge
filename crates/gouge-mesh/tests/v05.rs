@@ -108,6 +108,7 @@ fn extraction_carries_colour_mask_and_polygroup_attributes() {
             target_quads: 400,
             guides: Vec::new(),
             curvature: 0.5,
+            loops: true,
         },
     )
     .unwrap();

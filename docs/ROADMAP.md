@@ -141,16 +141,32 @@ Not done in v0.6.0 (stated plainly, not hidden behind controls):
 - **Blockout edited only from the Subtools tab.** A sixth inspector tab did not fit the 1440 px layout without overlapping labels; the Blockout section lives at the top of Subtools instead.
 - **No mesh export of the prompt recipe itself.** Blockout always goes through the voxel volume; it is not a parametric mesh generator.
 
-## v1.0.0: Full parity push
+## v1.0.0: Parity (done)
 
-- Feature parity pass against a classic desktop sculpting workflow: multires, retopo, subtools, polypaint, masks, insert mesh, brushes beyond the v0.1.0 eight (clay strips, trim, move elastic, cloth, curve tubes), alphas and stamps
-- Documented feature matrix with yes/partial/no per item, like the other opencodepers projects
-- Stable `.gouge` format version 4, migration from older versions, and a performance report on named hardware (GPU and CPU)
+Closes the largest gaps from the v0.5.0 audit. Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and the decision records D-51 to D-56.
+
+- [x] **Morph layers** on the active level: add, select, strength (-1..1), mute, remove, bake; strokes recorded into the selected layer as offsets from the exact base; level-local; undoable except select; CLI (`layers`, `layer-*`, batch steps), MCP (7 tools, 55 in total), editor **Morph layers** section at the bottom of the Subtools tab that fits at 900 px (Add layer at y = 714..730)
+- [x] **`.gouge` format version 5**: layer headers and delta payload per subtool; v1 to v4 files still open and rewrite as v5; files without layers are the same size as in v4
+- [x] **Fast split by polygroup**: grid-based split on every level, keeps all levels, masks, polygroups and polypaint, reports `levels`, `masks_kept`, `groups_kept`, `colors_kept`; 2,079.9 ms at res 192 against 57,993.0 ms in v0.5.0 (27.9x); 2,463.4 ms for a 3-level 96/192/384 sphere
+- [x] **Join remesh keeps masks, polygroups, colour and higher levels**: attributes carried to the new grid, higher levels kept by delta propagation, `higher_levels_kept` / `masks_kept` / `groups_kept` / `colors_kept` in the stats; insert join remesh 3,560.3 ms against 4,706.2 ms
+- [x] **Faster low-level multires propagation**: only blocks above changed low-level blocks are visited, with a cached trilinear low-field patch; 241 to 277 ms against 9.1 to 9.95 s for the 3-level head base stroke; result tested equal to the full pass
+- [x] **Edge-loop retopology**: tangent direction field (guides and curvature), alignment-ranked quad pairing with augmenting paths, straight-through loop tracing; reports quad percent, plain baseline, loops, mean loop length, loop quad percent and surface distance before and after; CLI, MCP, batch and editor controls; exported OBJ/PLY faces match the reported quads; 83.6% quads, 433 loops, mean loop length 8.25, 99.1% of quads on loops of 4+ quads on the stone head at target 2000 (plain baseline 87.4%)
+- [x] **Tests**: 106 in total (48 core, 21 mesh, 9 editor, 16 CLI, 12 MCP), including `tests/v10.rs` in core and mesh and one new headless editor, CLI and MCP test each
+- [x] **Showcase**: seven new images in `examples/renders/` from `scripts/build-v10-showcase.sh`
+- [x] **Docs**: README, ROADMAP, CHANGELOG, SPEC, PERFORMANCE, CLI, MCP and DECISIONS updated for v1.0.0
+- [x] **Release v1.0.0** with 9 assets, verified hashes and release notes from the CHANGELOG
+
+Not done in v1.0.0 (stated plainly):
+
+- **Adaptive remesh density.** Requested only if it fit without regressions; it does not fit. The sparse block engine, resampler, dual contouring, multires propagation, split, retopo and the `.gouge` format all assume one resolution per level. A locally finer voxel size would need a variable-resolution grid through all of those paths and changes in every area touched by this release, with a real regression risk on the features shipped here. Left out instead of half-built; one resolution per level stays.
+- **Split cut geometry is still voxel-blocky.** The cut follows the voxel-grid polygroup boundary and keeps every level and attribute, but the cut wall is a staircase at voxel resolution and the removed cap can be wider inside than its surface patch. A split drops layers on both parts.
+- **Layers are level-local and linear.** Recorded strokes are not propagated to higher levels; the base after non-layer edits is reconstructed as evaluated minus layer sum, approximate where clamping happened.
+- **Loop-guided retopo is triangle pairing, not a quad layout.** Quad share is 3 to 4 points below the plain greedy pairing on the stone head; loops can branch or stop at irregular vertices; distance before and after is equal because pairing does not move vertices.
+- **Carried over from v0.6.0:** hosted Stability provider mock-tested only; prompt grammar curated; image blockout single-view; windowed desktop app, native file dialogs on a live desktop, hardware GPU timings and macOS/Windows binaries unverified on the VM.
 
 ## Later ideas (not scheduled)
 
 - Hair and fiber brushes, cloth simulation brushes
-- Layer-like morph targets for expression or form tweaks (left out of v0.5.0)
 - Turntable and animation export
 - Tablet pressure support (wintab/xinput and udev on Linux)
 - Light mode theme reviewed separately

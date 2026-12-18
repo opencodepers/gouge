@@ -786,11 +786,8 @@ impl EditorApp {
                 if self.remesh_fill_holes {
                     extras.push(format!("fill holes {}", stats.holes_filled));
                 }
-                if stats.removed_higher_levels > 0 {
-                    extras.push(format!(
-                        "removed {} higher level(s)",
-                        stats.removed_higher_levels
-                    ));
+                if stats.higher_levels_kept > 0 {
+                    extras.push(format!("kept {} higher level(s)", stats.higher_levels_kept));
                 }
                 let summary = format!(
                     "{:.0} -> {:.0} v/unit (voxel {:.3} mm), {} blocks, {:.1} MiB, {:.0} ms{}",
@@ -1821,6 +1818,10 @@ impl EditorApp {
                         ui.separator();
                         ui.add_space(6.0);
                         self.ui_subtools(ui);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        self.ui_layers(ui);
                     }
                     InspectorTab::Export => {
 // ---- Export
@@ -2093,8 +2094,8 @@ impl EditorApp {
                 self.set_status(
                     StatusKind::Good,
                     format!(
-                        "Split polygroup {} into '{}' ({} triangles; {} remain).",
-                        group, res.new_subtool, res.new_triangles, res.remaining_triangles
+                        "Split polygroup {} into '{}' ({} triangles; {} remain; {} level(s), {} mask / {} group / {} colour blocks kept).",
+                        group, res.new_subtool, res.new_triangles, res.remaining_triangles, res.levels, res.masks_kept, res.groups_kept, res.colors_kept
                     ),
                 );
                 self.retopo_result = None;
@@ -2224,6 +2225,121 @@ impl EditorApp {
         }
     }
 
+    // ---------------- Morph layers ----------------
+
+    fn layer_refresh(&mut self) {
+        self.retopo_result = None;
+        self.request_mesh();
+    }
+
+    /// Add a morph layer on the active level, select it and start recording strokes into it.
+    pub fn add_layer(&mut self, name: &str) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.add_layer(name) {
+            Ok(info) => {
+                let l = info.layers.last();
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Added layer '{}' on level {} and selected it: strokes now record into this layer.",
+                        l.map(|l| l.name.as_str()).unwrap_or(""),
+                        info.active_level
+                    ),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Select layer `index` of the active subtool for stroke recording, or `None` for the base.
+    pub fn select_layer(&mut self, index: Option<usize>) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.select_layer(index) {
+            Ok(info) => {
+                let msg = match index {
+                    Some(i) => format!(
+                        "Selected layer {} '{}' (level {}).",
+                        i,
+                        info.layers.get(i).map(|l| l.name.as_str()).unwrap_or(""),
+                        info.layers.get(i).map(|l| l.level).unwrap_or(0)
+                    ),
+                    None => "Selected no layer: strokes edit the base field.".to_owned(),
+                };
+                self.set_status(StatusKind::Info, msg);
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn set_layer_strength(&mut self, index: usize, strength: f32) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.set_layer_strength(index, strength) {
+            Ok(_) => {
+                self.set_status(
+                    StatusKind::Good,
+                    format!("Layer {index} strength = {strength:.2}."),
+                );
+                self.layer_refresh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn set_layer_muted(&mut self, index: usize, muted: bool) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.set_layer_muted(index, muted) {
+            Ok(_) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Layer {index} {}.", if muted { "muted" } else { "unmuted" }),
+                );
+                self.layer_refresh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn remove_layer(&mut self, index: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.remove_layer(index) {
+            Ok(_) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Removed layer {index} and took its effect out of the level."),
+                );
+                self.layer_refresh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn bake_layer(&mut self, index: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.bake_layer(index) {
+            Ok(_) => {
+                self.set_status(
+                    StatusKind::Good,
+                    format!("Baked layer {index} into the base field."),
+                );
+                self.layer_refresh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Layer summary of the active subtool (for tests and status).
+    pub fn layers_info(&self) -> Option<gouge_core::doc::LayersInfo> {
+        self.doc.as_ref().map(|d| d.layers_info())
+    }
+
+    /// Number of morph layers on the active subtool.
+    pub fn layer_count(&self) -> usize {
+        self.doc
+            .as_ref()
+            .map(|d| d.layers_info().layers.len())
+            .unwrap_or(0)
+    }
+
     pub fn set_retopo_target(&mut self, target_quads: u32, curvature: f32) {
         self.retopo_target = target_quads.clamp(50, 500_000);
         self.retopo_curvature = curvature.clamp(0.0, 1.0);
@@ -2269,6 +2385,7 @@ impl EditorApp {
             target_quads: self.retopo_target as usize,
             guides: self.guides.clone(),
             curvature: self.retopo_curvature,
+            loops: true,
         };
         match gouge_mesh::retopo_volume(&doc.volume, &opts) {
             Ok(res) => {
@@ -2278,8 +2395,8 @@ impl EditorApp {
                 self.set_status(
                     StatusKind::Good,
                     format!(
-                        "Retopo: {} quads + {} triangles ({:.1}% quads), mean surface distance {:.5}, max {:.5}, {} boundary edges.",
-                        st.quads, st.triangles, st.quad_percent, st.mean_surface_distance, st.max_surface_distance, st.boundary_edges
+                        "Retopo: {} quads + {} triangles ({:.1}% quads; {:.1}% with plain pairing), {} loops (mean {:.1} quads, {:.1}% of quads on loops of 4+), surface distance before {:.5}/{:.5} after {:.5}/{:.5}, {} boundary edges.",
+                        st.quads, st.triangles, st.quad_percent, st.quad_percent_baseline, st.loops, st.mean_loop_length, st.loop_quad_percent, st.mean_surface_distance_before, st.max_surface_distance_before, st.mean_surface_distance, st.max_surface_distance, st.boundary_edges
                     ),
                 );
             }
@@ -2306,8 +2423,8 @@ impl EditorApp {
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         let result = match fmt.as_str() {
-            "obj" => gouge_mesh::write_obj_quads(p, &res.mesh, true, true),
-            "ply" => gouge_mesh::write_ply_quads(p, &res.mesh, true),
+            "obj" => gouge_mesh::write_obj_faces(p, &res.mesh, true, &res.faces),
+            "ply" => gouge_mesh::write_ply_faces(p, &res.mesh, &res.faces),
             _ => Err("retopo export path must end in .obj or .ply".to_owned()),
         };
         match result {
@@ -3315,6 +3432,117 @@ impl EditorApp {
         }
         if let Some(i) = remove {
             self.remove_subtool(i);
+        }
+    }
+
+    /// Morph layer controls: one row per layer (select, mute, strength, bake, remove) and an
+    /// Add layer button. Compact enough to stay inside the Subtools tab at 900 px height.
+    fn ui_layers(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Morph layers");
+        ui.add_space(2.0);
+        let info = match &self.doc {
+            Some(d) => d.layers_info(),
+            None => {
+                ui.label(
+                    RichText::new("No sculpt open.")
+                        .size(12.0)
+                        .color(theme::FAINT),
+                );
+                return;
+            }
+        };
+        let mut select: Option<Option<usize>> = None;
+        let mut mute: Option<(usize, bool)> = None;
+        let mut strength: Option<(usize, f32)> = None;
+        let mut bake: Option<usize> = None;
+        let mut remove: Option<usize> = None;
+        for l in &info.layers {
+            ui.horizontal(|ui| {
+                let title = format!(
+                    "{}{}{}",
+                    l.name,
+                    if l.on_active_level { "" } else { " *lvl" },
+                    if l.muted { " (muted)" } else { "" }
+                );
+                let btn = ui
+                    .add(
+                        egui::Button::new(RichText::new(title).size(11.5))
+                            .selected(l.selected)
+                            .min_size(Vec2::new(96.0, 20.0)),
+                    )
+                    .on_hover_text("Select this layer to record strokes into it (click again to edit the base field)");
+                if btn.clicked() {
+                    select = Some(if l.selected { None } else { Some(l.index) });
+                }
+                let mut muted = l.muted;
+                if ui
+                    .checkbox(&mut muted, "")
+                    .on_hover_text("Mute or unmute this layer")
+                    .changed()
+                {
+                    mute = Some((l.index, muted));
+                }
+                let mut s = l.strength;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut s)
+                            .range(-1.0..=1.0)
+                            .speed(0.01)
+                            .max_decimals(2),
+                    )
+                    .on_hover_text("Layer strength, -1 to 1. Drag to change")
+                    .changed()
+                {
+                    strength = Some((l.index, s));
+                }
+                if ui
+                    .small_button("B")
+                    .on_hover_text("Bake this layer into the base field")
+                    .clicked()
+                {
+                    bake = Some(l.index);
+                }
+                if ui
+                    .small_button("x")
+                    .on_hover_text("Remove this layer and its effect")
+                    .clicked()
+                {
+                    remove = Some(l.index);
+                }
+            });
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.small_button("Add layer").clicked() {
+                self.add_layer("");
+            }
+            if ui
+                .small_button("Base")
+                .on_hover_text("Select no layer: strokes edit the base field")
+                .clicked()
+            {
+                self.select_layer(None);
+            }
+        });
+        ui.label(
+            RichText::new("Select a layer, then sculpt on its level: strokes are recorded into the layer (at full strength 1.0). Other levels stay unchanged.")
+                .size(10.5)
+                .color(theme::FAINT),
+        );
+        if let Some(i) = select {
+            self.select_layer(i);
+        }
+        if let Some((i, m)) = mute {
+            self.set_layer_muted(i, m);
+        }
+        if let Some((i, s)) = strength {
+            self.set_layer_strength(i, s);
+        }
+        if let Some(i) = bake {
+            self.bake_layer(i);
+        }
+        if let Some(i) = remove {
+            self.remove_layer(i);
         }
     }
 
