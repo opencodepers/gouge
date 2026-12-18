@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Gouge mark">
+  <title>Gouge mark</title>
+  <defs>
+    <mask id="scoop">
+      <rect width="64" height="64" fill="#ffffff"/>
+      <circle cx="51.84" cy="14.08" r="22.4" fill="#000000"/>
+    </mask>
+  </defs>
+  <g fill="currentColor" mask="url(#scoop)">
+    <circle cx="27.52" cy="35.2" r="25.6"/>
+    <circle cx="53.12" cy="45.44" r="5.44"/>
+  </g>
+</svg>

@@ -1,0 +1,428 @@
+//! MCP protocol tests: JSON-RPC handshake, tool list, a full sculpt session, error paths and
+//! determinism. These tests drive `Server::handle_line`, the exact function behind `gouge mcp`.
+
+use gouge_mcp::Server;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gouge-mcp-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn request(server: &mut Server, method: &str, params: Value) -> Value {
+    let line = json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).to_string();
+    let out = server.handle_line(&line).expect("server must answer");
+    let value: Value = serde_json::from_str(&out).expect("response is JSON");
+    assert_eq!(value["jsonrpc"], "2.0");
+    assert_eq!(value["id"], 7);
+    value
+}
+
+fn call(server: &mut Server, tool: &str, args: Value) -> Value {
+    let resp = request(
+        server,
+        "tools/call",
+        json!({"name": tool, "arguments": args}),
+    );
+    assert!(
+        resp.get("error").is_none(),
+        "unexpected protocol error: {resp}"
+    );
+    resp["result"].clone()
+}
+
+fn call_ok(server: &mut Server, tool: &str, args: Value) -> Value {
+    let result = call(server, tool, args);
+    assert_eq!(result["isError"], false, "{tool} failed: {result}");
+    let text = result["content"][0]["text"].as_str().expect("text content");
+    serde_json::from_str(text).expect("tool text is JSON")
+}
+
+fn call_err(server: &mut Server, tool: &str, args: Value) -> String {
+    let result = call(server, tool, args);
+    assert_eq!(result["isError"], true, "{tool} should fail: {result}");
+    result["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[test]
+fn initialize_handshake() {
+    let mut server = Server::new();
+    let resp = request(
+        &mut server,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "gouge-tests", "version": "0.1.0"}
+        }),
+    );
+    let result = &resp["result"];
+    assert_eq!(result["protocolVersion"], "2025-03-26");
+    assert_eq!(result["serverInfo"]["name"], "gouge");
+    assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(result["capabilities"]["tools"].is_object());
+    assert!(result["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("create_document"));
+
+    // Unknown requested versions fall back to the server's default.
+    let resp = request(
+        &mut server,
+        "initialize",
+        json!({"protocolVersion": "1999-01-01"}),
+    );
+    assert_eq!(resp["result"]["protocolVersion"], "2025-03-26");
+
+    // Notifications get no response; ping answers with an empty result.
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert!(server.handle_line(&note.to_string()).is_none());
+    let pong = request(&mut server, "ping", json!({}));
+    assert!(pong["result"].is_object());
+}
+
+#[test]
+fn tools_list_covers_the_documented_tools() {
+    let mut server = Server::new();
+    let resp = request(&mut server, "tools/list", json!({}));
+    let tools = resp["result"]["tools"].as_array().expect("tools array");
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for required in [
+        "create_document",
+        "open_document",
+        "save_document",
+        "apply_stroke",
+        "apply_stroke_spec",
+        "remesh",
+        "set_symmetry",
+        "undo",
+        "redo",
+        "sculpt_info",
+        "import_obj",
+        "export_mesh",
+        "render_viewport",
+        "list_brushes",
+    ] {
+        assert!(names.contains(&required), "missing tool {required}");
+    }
+    assert_eq!(names.len(), tools.len(), "tool names must be unique");
+    for tool in tools {
+        assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
+        assert_eq!(tool["inputSchema"]["type"], "object");
+    }
+}
+
+#[test]
+fn full_sculpt_session_over_json_rpc() {
+    let dir = tmp_dir("session");
+    let doc_path = dir.join("sculpt.gouge");
+    let mut server = Server::new();
+
+    // create_document saves to disk when `path` is given.
+    let created = call_ok(
+        &mut server,
+        "create_document",
+        json!({"shape": "sphere", "res": 24, "path": doc_path, "name": "Test"}),
+    );
+    assert_eq!(created["name"], "Test");
+    assert_eq!(created["resolution"], 24.0);
+    assert_eq!(created["symmetry_x"], false);
+    assert_eq!(created["undo_depth"], 0);
+    let t0 = created["triangles"].as_u64().expect("triangles");
+    assert!(
+        t0 > 1000,
+        "sphere should have a real mesh, got {t0} triangles"
+    );
+    assert!(doc_path.exists(), "create_document must save the file");
+
+    // A draw stroke adds a bump and one undo step.
+    let stroke = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({
+            "brush": "draw",
+            "points": [[0.30, 0.10, 0.25], [0.34, 0.10, 0.28]],
+            "radius": 0.09,
+            "strength": 0.8
+        }),
+    );
+    assert_eq!(stroke["brush"], "draw");
+    assert!(stroke["dabs"].as_u64().unwrap() > 0);
+    assert!(stroke["blocks_changed"].as_u64().unwrap() > 0);
+    assert_eq!(stroke["undo_depth"], 1);
+    let t1 = stroke["triangles"].as_u64().unwrap();
+    assert_ne!(t1, t0, "a stroke must change the extracted mesh");
+
+    // A second stroke (inflate) adds another undo step.
+    let stroke2 = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "inflate", "points": [[-0.2, -0.2, 0.35]], "radius": 0.1, "strength": 0.6}),
+    );
+    assert_eq!(stroke2["undo_depth"], 2);
+
+    // Symmetry mirror doubles the effect of an off-centre stroke.
+    let sym = call_ok(&mut server, "set_symmetry", json!({"x": true}));
+    assert_eq!(sym["symmetry_x"], true);
+    let mirrored = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "inflate", "points": [[0.28, 0.05, 0.3]], "radius": 0.07, "strength": 0.5}),
+    );
+    assert_eq!(
+        mirrored["dabs"], 2,
+        "symmetry applies the dab and its mirror"
+    );
+
+    let info = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(info["symmetry_x"], true);
+    assert_eq!(info["undo_depth"], 3);
+    assert!(info["volume"]["active_blocks"].as_u64().unwrap() > 0);
+    assert!(info["volume"]["memory_bytes"].as_u64().unwrap() > 0);
+    assert!(info["bounds"]["min"].is_array() && info["bounds"]["max"].is_array());
+    let t_before_remesh = info["triangles"].as_u64().unwrap();
+
+    // Remesh to a finer grid keeps the shape and is undoable.
+    let remeshed = call_ok(&mut server, "remesh", json!({"res": 32}));
+    assert_eq!(remeshed["remesh"]["old_res"], 24.0);
+    assert_eq!(remeshed["remesh"]["new_res"], 32.0);
+    let t_remesh = remeshed["triangles"].as_u64().unwrap();
+    assert!(
+        t_remesh > t_before_remesh,
+        "finer grid should give more triangles"
+    );
+    let info_remesh = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(info_remesh["resolution"], 32.0);
+    assert_eq!(info_remesh["undo_depth"], 4);
+
+    // Undo restores the old mesh; redo brings the remesh back.
+    let undone = call_ok(&mut server, "undo", json!({}));
+    assert!(
+        undone["undone"].as_str().unwrap().contains("remesh"),
+        "{undone}"
+    );
+    assert_eq!(undone["undo_depth"], 3);
+    assert_eq!(undone["can_redo"], true);
+    let after_undo = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(after_undo["resolution"], 24.0);
+    assert_eq!(after_undo["triangles"].as_u64().unwrap(), t_before_remesh);
+    let redone = call_ok(&mut server, "redo", json!({}));
+    assert_eq!(redone["undo_depth"], 4);
+    assert_eq!(redone["can_redo"], false);
+    let after_redo = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(after_redo["triangles"].as_u64().unwrap(), t_remesh);
+
+    // Export in all three formats.
+    for (ext, format) in [("obj", "obj"), ("ply", "ply"), ("stl", "stl")] {
+        let out = dir.join(format!("mesh.{ext}"));
+        let exported = call_ok(
+            &mut server,
+            "export_mesh",
+            json!({"path": out, "format": format}),
+        );
+        assert_eq!(exported["format"], format);
+        assert_eq!(exported["triangles"].as_u64().unwrap(), t_remesh);
+        let bytes = std::fs::metadata(&out).expect("export file").len();
+        assert_eq!(bytes, exported["bytes"].as_u64().unwrap());
+        assert!(bytes > 1000);
+    }
+    let obj = std::fs::read_to_string(dir.join("mesh.obj")).unwrap();
+    assert!(
+        obj.starts_with("# Gouge") || obj.contains("v "),
+        "OBJ header missing"
+    );
+
+    // Render a small PNG with the wgpu viewport renderer.
+    let png = dir.join("view.png");
+    let rendered = call_ok(
+        &mut server,
+        "render_viewport",
+        json!({"path": png, "width": 96, "height": 96, "supersample": 1, "material": "stone"}),
+    );
+    assert_eq!(rendered["width"], 96);
+    assert_eq!(rendered["height"], 96);
+    assert_eq!(rendered["triangles"].as_u64().unwrap(), t_remesh);
+    let bytes = std::fs::read(&png).expect("render file");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(bytes.len() as u64, rendered["bytes"].as_u64().unwrap());
+
+    // Save, reopen, and get the same numbers back.
+    let reopened_path = dir.join("reopened.gouge");
+    let saved = call_ok(&mut server, "save_document", json!({"path": reopened_path}));
+    assert!(saved["bytes"].as_u64().unwrap() > 0);
+    let reopened = call_ok(&mut server, "open_document", json!({"path": reopened_path}));
+    assert_eq!(reopened["resolution"], 32.0);
+    assert_eq!(reopened["symmetry_x"], true);
+    assert_eq!(reopened["triangles"].as_u64().unwrap(), t_remesh);
+
+    // list_brushes exposes the engine facts.
+    let brushes = call_ok(&mut server, "list_brushes", json!({}));
+    let names: Vec<&str> = brushes["brushes"]
+        .as_array()
+        .expect("brushes")
+        .iter()
+        .map(|b| b.as_str().unwrap())
+        .collect();
+    for b in [
+        "draw", "inflate", "smooth", "flatten", "pinch", "grab", "mask", "unmask",
+    ] {
+        assert!(names.contains(&b), "brush {b} missing from list_brushes");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stroke_spec_and_import_export_paths() {
+    let dir = tmp_dir("spec");
+    let mut server = Server::new();
+    call_ok(
+        &mut server,
+        "create_document",
+        json!({"shape": "cube", "res": 20, "symmetry_x": true}),
+    );
+    let spec = json!({
+        "brush": "draw",
+        "radius": 0.1,
+        "strength": 0.7,
+        "falloff": "smooth",
+        "spacing": 0.2,
+        "strokes": [
+            {"points": [[0.5, 0.1, 0.0], [0.55, 0.2, 0.1]]},
+            {"brush": "smooth", "radius": 0.08, "strength": 0.5, "points": [[0.5, 0.15, 0.05]]}
+        ]
+    });
+    let applied = call_ok(&mut server, "apply_stroke_spec", json!({"spec": spec}));
+    assert_eq!(applied["strokes"].as_array().unwrap().len(), 2);
+    assert_eq!(applied["undo_depth"], 2);
+
+    // Import the exported OBJ into a new document.
+    let obj = dir.join("cube.obj");
+    let exported = call_ok(&mut server, "export_mesh", json!({"path": obj}));
+    let imported = call_ok(
+        &mut server,
+        "import_obj",
+        json!({"path": obj, "res": 20, "out_path": dir.join("imported.gouge")}),
+    );
+    assert!(imported["triangles"].as_u64().unwrap() > 100);
+    assert!(dir.join("imported.gouge").exists());
+    let _ = exported;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn protocol_and_tool_errors() {
+    let mut server = Server::new();
+
+    // Parse error.
+    let out = server.handle_line("{not json").unwrap();
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["error"]["code"], -32700);
+    assert_eq!(v["id"], Value::Null);
+
+    // Unknown method.
+    let v = request(&mut server, "does/not/exist", json!({}));
+    assert_eq!(v["error"]["code"], -32601);
+    assert!(v["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("does/not/exist"));
+
+    // tools/call without a tool name.
+    let v = request(&mut server, "tools/call", json!({"arguments": {}}));
+    assert_eq!(v["error"]["code"], -32602);
+
+    // Tool-level errors use isError, not JSON-RPC errors.
+    let msg = call_err(&mut server, "sculpt_info", json!({}));
+    assert!(msg.to_lowercase().contains("no document"), "{msg}");
+    let msg = call_err(
+        &mut server,
+        "apply_stroke",
+        json!({"points": [[0.5, 0.0, 0.0]]}),
+    );
+    assert!(msg.to_lowercase().contains("no document"), "{msg}");
+    call_ok(
+        &mut server,
+        "create_document",
+        json!({"shape": "sphere", "res": 20}),
+    );
+    let msg = call_err(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "melt", "points": [[0.5, 0.0, 0.0]]}),
+    );
+    assert!(msg.contains("unknown brush"), "{msg}");
+    let msg = call_err(&mut server, "apply_stroke", json!({"points": []}));
+    assert!(msg.contains("points"), "{msg}");
+    let msg = call_err(&mut server, "apply_stroke", json!({"points": [[0.5, 0.0]]}));
+    assert!(msg.contains("[x, y, z]"), "{msg}");
+    let msg = call_err(&mut server, "remesh", json!({}));
+    assert!(msg.contains("res"), "{msg}");
+    let msg = call_err(&mut server, "set_symmetry", json!({}));
+    assert!(msg.contains("x"), "{msg}");
+    let msg = call_err(
+        &mut server,
+        "open_document",
+        json!({"path": "/definitely/not/here.gouge"}),
+    );
+    assert!(!msg.is_empty());
+    let msg = call_err(&mut server, "create_document", json!({"shape": "teapot"}));
+    assert!(msg.contains("shape"), "{msg}");
+    let msg = call_err(&mut server, "export_mesh", json!({}));
+    assert!(msg.contains("path"), "{msg}");
+    let msg = call_err(&mut server, "export_mesh", json!({"path": "/tmp/x.fbx"}));
+    assert!(msg.contains("format"), "{msg}");
+    let msg = call_err(&mut server, "render_viewport", json!({}));
+    assert!(msg.contains("path"), "{msg}");
+    let msg = call_err(&mut server, "unknown_tool", json!({}));
+    assert!(msg.to_lowercase().contains("unknown tool"), "{msg}");
+
+    // Undo with nothing to undo reports null instead of failing.
+    let undone = call_ok(&mut server, "undo", json!({}));
+    assert_eq!(undone["undone"], Value::Null);
+    assert_eq!(undone["can_undo"], false);
+}
+
+#[test]
+fn same_script_gives_same_result() {
+    let dir = tmp_dir("determinism");
+    let strokes = [
+        json!({"brush": "draw", "points": [[0.3, 0.1, 0.25], [0.36, 0.14, 0.2]], "radius": 0.08, "strength": 0.8}),
+        json!({"brush": "inflate", "points": [[-0.25, -0.1, 0.3]], "radius": 0.09, "strength": 0.5}),
+        json!({"brush": "smooth", "points": [[0.3, 0.1, 0.25]], "radius": 0.1, "strength": 0.6}),
+    ];
+    let mut results = Vec::new();
+    for run in 0..2 {
+        let mut server = Server::new();
+        call_ok(
+            &mut server,
+            "create_document",
+            json!({"shape": "blob", "res": 20}),
+        );
+        call_ok(&mut server, "set_symmetry", json!({"x": true}));
+        for s in &strokes {
+            call_ok(&mut server, "apply_stroke", s.clone());
+        }
+        let info = call_ok(&mut server, "sculpt_info", json!({}));
+        let obj = dir.join(format!("run{run}.obj"));
+        call_ok(&mut server, "export_mesh", json!({"path": obj}));
+        results.push((
+            info["triangles"].as_u64().unwrap(),
+            std::fs::read(&obj).unwrap(),
+        ));
+    }
+    assert_eq!(
+        results[0].0, results[1].0,
+        "triangle count must be deterministic"
+    );
+    assert_eq!(
+        results[0].1, results[1].1,
+        "exported OBJ bytes must be deterministic"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

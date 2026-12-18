@@ -1,0 +1,19 @@
+[package]
+name = "gouge-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Shared wgpu viewport renderer for Gouge. Works headlessly on software Vulkan (lavapipe)."
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+gouge-mesh.workspace = true
+png.workspace = true
+pollster.workspace = true
+wgpu.workspace = true

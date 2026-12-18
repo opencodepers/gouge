@@ -1,0 +1,15 @@
+{
+  "steps": [
+    {"cmd": "new", "shape": "sphere", "res": 96, "path": "out/quickstart.gouge", "symmetry_x": true},
+    {"cmd": "brush", "brush": "draw", "points": [[0.12, 0.30, 0.38], [0.26, 0.26, 0.34], [0.36, 0.14, 0.30]], "radius": 0.12, "strength": 0.8},
+    {"cmd": "brush", "brush": "inflate", "points": [[0.30, -0.10, 0.36]], "radius": 0.12, "strength": 0.6},
+    {"cmd": "brush", "brush": "smooth", "points": [[0.14, 0.28, 0.38], [0.30, 0.08, 0.33]], "radius": 0.14, "strength": 0.6},
+    {"cmd": "info"},
+    {"cmd": "remesh", "res": 128},
+    {"cmd": "save"},
+    {"cmd": "export", "out": "out/quickstart.obj"},
+    {"cmd": "export", "out": "out/quickstart.ply"},
+    {"cmd": "render", "out": "out/quickstart.png", "width": 640, "height": 640, "supersample": 2, "material": "clay", "yaw": 0.45, "pitch": 0.12},
+    {"cmd": "note", "text": "quickstart done"}
+  ]
+}

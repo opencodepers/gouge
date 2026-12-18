@@ -1,0 +1,14 @@
+{
+  "steps": [
+    {"cmd": "new", "shape": "head", "res": 224, "path": "out/stone-head.gouge", "name": "Stone head"},
+    {"cmd": "stroke", "file": "../strokes/stone.json"},
+    {"cmd": "info"},
+    {"cmd": "remesh", "res": 256},
+    {"cmd": "save"},
+    {"cmd": "export", "out": "out/stone-head.obj"},
+    {"cmd": "export", "out": "out/stone-head.ply"},
+    {"cmd": "render", "out": "out/stone-head.png", "width": 1200, "height": 1200, "supersample": 2, "material": "stone", "yaw": 0.42, "pitch": 0.08},
+    {"cmd": "render", "out": "out/stone-head-clay.png", "width": 1200, "height": 1200, "supersample": 2, "material": "clay", "yaw": -0.62, "pitch": 0.10},
+    {"cmd": "note", "text": "stone head done"}
+  ]
+}

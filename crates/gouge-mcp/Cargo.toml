@@ -1,0 +1,19 @@
+[package]
+name = "gouge-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Built-in Model Context Protocol server for Gouge over stdio."
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+gouge-core.workspace = true
+gouge-mesh.workspace = true
+gouge-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true

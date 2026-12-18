@@ -1,0 +1,15 @@
+[package]
+name = "gouge-mesh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Dual-contouring surface extraction and OBJ/PLY/STL mesh import and export for Gouge."
+
+[lints]
+workspace = true
+
+[dependencies]
+glam.workspace = true
+gouge-core.workspace = true

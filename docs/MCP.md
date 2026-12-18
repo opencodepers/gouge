@@ -1,0 +1,217 @@
+# MCP server
+
+`gouge mcp` is a Model Context Protocol server over stdio. It speaks JSON-RPC 2.0, one JSON object per line, on stdin and stdout. Logs and errors never go to stdout, so an MCP client can parse every line.
+
+The server keeps one active document per process. It starts empty. Call `create_document` or `open_document` first.
+
+## Client configuration
+
+Claude Desktop (`claude_desktop_config.json`), Cursor, and other MCP clients that launch stdio servers:
+
+```json
+{
+  "mcpServers": {
+    "gouge": {
+      "command": "/absolute/path/to/gouge",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+On Windows use `gouge.exe`. If you run from source, build first (`cargo build --release -p gouge-cli`) and point `command` at `target/release/gouge`.
+
+## Protocol
+
+| Item | Value |
+| --- | --- |
+| Transport | stdio, newline-delimited JSON |
+| JSON-RPC | 2.0 |
+| Server name | `gouge` |
+| Server version | `0.1.0` |
+| Default protocol version | `2025-03-26` |
+| Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
+
+Supported methods:
+
+- `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
+- `notifications/initialized` (and any `notifications/*` without an `id`): no response.
+- `ping`: returns `{}`.
+- `tools/list`: returns all 14 tool definitions with JSON Schema input schemas.
+- `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
+
+JSON-RPC errors:
+
+| Code | When |
+| --- | --- |
+| `-32700` | The line is not valid JSON |
+| `-32600` | The request has no `method` |
+| `-32601` | Unknown method |
+| `-32602` | `tools/call` without a tool `name` |
+
+## Tools
+
+Every tool result has `content: [{"type": "text", "text": "<JSON>"}]` and `isError`. The text is a JSON object, documented per tool below.
+
+### `create_document`
+
+Create a document from a built-in starter shape. Saves it when `path` is given.
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `shape` | string | `blob` | `sphere`, `cube`, `head` or `blob` |
+| `res` | number | 128 | Voxels per world unit, clamped to 8 to 8192 |
+| `path` | string | none | `.gouge` path to save to. Later edits autosave to this path |
+| `name` | string | `Untitled` | Document name |
+| `symmetry_x` | boolean | false | X mirror symmetry |
+
+Returns the `sculpt_info` object: `name`, `path`, `triangles`, `vertices`, `bounds {min, max}`, `resolution`, `voxel_size`, `symmetry_x`, `undo_depth`, `redo_depth`, `volume {active_blocks, solid_blocks, mask_blocks, memory_bytes}`, `history_bytes`.
+
+### `open_document`
+
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `path` | string, required | `.gouge` file |
+
+Returns the `sculpt_info` object. Undo history starts empty.
+
+### `save_document`
+
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `path` | string | Optional. Sets the save path when given |
+
+Returns `{"saved": "<path>", "bytes": 12345}`. Fails when no path is known.
+
+### `apply_stroke`
+
+Apply one brush stroke along world-space points. Points near the surface snap to it. Each call is one undo step. When the document has a save path, the document is saved after the stroke.
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `points` | array of `[x, y, z]`, required | | Non-empty |
+| `brush` | string | `draw` | `draw`, `inflate`, `smooth`, `flatten`, `pinch`, `grab`, `mask`, `unmask` |
+| `radius` | number | 0.1 | World units |
+| `strength` | number | 0.5 | -1 to 1. Negative strength carves with `inflate`, `flatten`, `pinch`, `smooth` |
+| `falloff` | string | `smooth` | `smooth`, `linear`, `dome`, `sharp` |
+| `spacing` | number | 0.25 | Fraction of the radius |
+| `symmetry_x` | boolean | document setting | Override X symmetry for this stroke only |
+
+Returns `{"brush", "dabs", "blocks_changed", "triangles_before", "triangles_after", "triangles", "undo_depth"}`. `triangles` is the extracted mesh after the stroke.
+
+### `apply_stroke_spec`
+
+Apply a JSON stroke spec: the same format as `gouge brush --stroke` (see [CLI.md](CLI.md#stroke-spec-json)). Each path is one undo step.
+
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `spec` | object | Inline spec |
+| `path` | string | Or read the spec from a file |
+
+Pass one of `spec` or `path`. Returns `{"strokes": [<StrokeStats>...], "triangles", "undo_depth"}`.
+
+### `remesh`
+
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `res` | number, required | New voxels per world unit, 8 to 8192 |
+
+Resamples the field to the new grid and keeps the shape. Undoable. Returns `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes"}, "triangles"}`.
+
+### `set_symmetry`
+
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `x` | boolean, required | Turn X mirror symmetry on or off |
+
+Returns `{"symmetry_x": true}`.
+
+### `undo` and `redo`
+
+No arguments. Returns `{"undone": "<label>" | null, "can_undo", "can_redo", "undo_depth"}` or `{"redone": "<label>" | null, "can_undo", "can_redo", "undo_depth"}`. Calling `undo` with an empty stack succeeds with `"undone": null`.
+
+### `sculpt_info`
+
+No arguments. Extracts the surface and reports the `sculpt_info` object described under `create_document`. `triangles` and `vertices` are real counts from the extracted mesh.
+
+### `import_obj`
+
+Voxelize an OBJ file into a new active document.
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `path` | string, required | | OBJ file |
+| `res` | number | 128 | Voxels per world unit, clamped to 8 to 4096 |
+| `out_path` | string | none | Optional `.gouge` path to save to |
+
+Returns the `sculpt_info` object, plus `input_triangles`.
+
+### `export_mesh`
+
+Extract the surface and write OBJ, PLY or STL.
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `path` | string, required | | Output file |
+| `format` | string | from extension | `obj`, `ply` or `stl` |
+| `normals` | boolean | true | Include vertex normals in OBJ output |
+
+Returns `{"output", "format", "bytes", "triangles", "vertices"}`.
+
+### `render_viewport`
+
+Extract the surface and render a PNG with the wgpu viewport renderer.
+
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `path` | string, required | | Output PNG |
+| `width`, `height` | integer | 1024 | Pixels, 1 to 4096 |
+| `yaw`, `pitch`, `distance` | number | auto | Camera overrides. Without them the camera frames the mesh |
+| `material` | string | `clay` | `clay`, `stone`, `terracotta`, `graphite` |
+| `supersample` | integer | 2 | 1 to 3 |
+| `show_floor` | boolean | true | Studio floor grid |
+
+Returns `{"rendered", "width", "height", "triangles", "bytes", "adapter"}`. `rendered` is the output path. `adapter` names the Vulkan adapter, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
+
+### `list_brushes`
+
+No arguments. Returns `{"brushes": [...], "falloffs": [...], "shapes": [...], "materials": [...]}` using the names the engine accepts.
+
+## Example session
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"example","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_document","arguments":{"shape":"sphere","res":96,"path":"/tmp/ball.gouge"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"apply_stroke","arguments":{"brush":"draw","points":[[0.30,0.10,0.25],[0.36,0.14,0.20]],"radius":0.1,"strength":0.8}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_symmetry","arguments":{"x":true}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"apply_stroke","arguments":{"brush":"inflate","points":[[0.32,0.05,0.3]],"radius":0.08,"strength":0.6}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"remesh","arguments":{"res":128}}}
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sculpt_info","arguments":{}}}
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"export_mesh","arguments":{"path":"/tmp/ball.obj"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"render_viewport","arguments":{"path":"/tmp/ball.png","width":800,"height":800,"supersample":2,"material":"clay"}}}
+```
+
+Try it from a shell:
+
+```bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"sh","version":"0"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_document","arguments":{"shape":"sphere","res":48}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sculpt_info","arguments":{}}}' \
+  | gouge mcp
+```
+
+## Error behaviour
+
+Tool errors set `"isError": true` and put a short message in `content[0].text`:
+
+- `No document is open. Call create_document or open_document first.`
+- `unknown brush 'melt'`
+- `` `points` must be an array of [x, y, z] world points ``
+- `Unknown tool 'x'.`
+
+Protocol errors (parse error, unknown method, missing tool name) use the JSON-RPC `error` object with the codes listed above.
+
+## Tests
+
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

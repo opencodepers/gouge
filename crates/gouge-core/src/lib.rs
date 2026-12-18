@@ -1,0 +1,22 @@
+//! Gouge core: headless sparse-voxel sculpt engine.
+//!
+//! The surface is stored as a signed distance field in 8x8x8 cell blocks that exist only near
+//! the surface. Brushes edit the field directly, remesh resamples it onto a new resolution, and
+//! `gouge-mesh` extracts the triangle surface with dual contouring.
+
+pub mod brush;
+pub mod doc;
+pub mod fileio;
+pub mod shapes;
+pub mod volume;
+pub mod voxelize;
+
+pub use brush::{BrushKind, BrushParams, Falloff};
+pub use doc::{RemeshStats, SculptDoc, StrokePath, StrokeSpec, StrokeStats};
+pub use fileio::{load_doc, save_doc};
+pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};
+pub use volume::{Block, BlockSnapshot, Volume, VolumeStats, BAND, BLOCK, BLOCK_POINTS};
+pub use voxelize::voxelize_mesh;
+
+/// Crate version string.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
