@@ -138,11 +138,31 @@ jobs:
           xdpyinfo -display :99 >/dev/null
           timeout 90 ./target/release/gouge-editor --demo stone --smoke-test >"${RUNNER_TEMP}/editor.log" 2>&1 &
           APP_PID=$!
-          sleep 5
-          xdotool search --name "Gouge" >"${RUNNER_TEMP}/window.txt" || true
+          FOUND=0
+          for _ in $(seq 1 40); do
+            if xdotool search --name "Gouge" >"${RUNNER_TEMP}/window.txt" 2>/dev/null; then
+              FOUND=1
+              break
+            fi
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          xwininfo -root -tree >"${RUNNER_TEMP}/tree.txt" 2>&1 || true
+          set +e
           wait "$APP_PID"
+          STATUS=$?
+          set -e
+          echo "--- editor log"
           cat "${RUNNER_TEMP}/editor.log"
-          if ! grep -q "Gouge" "${RUNNER_TEMP}/window.txt"; then
+          echo "--- xwininfo"
+          cat "${RUNNER_TEMP}/tree.txt"
+          if [ "$STATUS" -ne 0 ]; then
+            echo "editor exited with status $STATUS"
+            exit 1
+          fi
+          if [ "$FOUND" -ne 1 ] && ! grep -q '"Gouge"' "${RUNNER_TEMP}/tree.txt"; then
             echo "editor window was not mapped"
             exit 1
           fi
