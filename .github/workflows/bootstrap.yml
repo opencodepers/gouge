@@ -1,0 +1,35 @@
+name: Bootstrap
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Download source archive
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 10 \
+            -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36" \
+            -H "Referer: https://qu.ax/29PAA" \
+            -o /tmp/src.tar.gz "https://qu.ax/x/29PAA.gz"
+          echo "810b4750f448da4bb74e14438984747dde1a30bf483bca848a5e1cffbe66cb4a  /tmp/src.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/src && tar -xzf /tmp/src.tar.gz -C /tmp/src
+      - name: Import files
+        run: |
+          set -euo pipefail
+          cp -a /tmp/src/gouge-v0.2.0/. .
+          # Workflow files are updated by a separate commit; the Actions token cannot change them.
+          rm -f .github/workflows/bootstrap.yml .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/showcase.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Gouge v0.2.0: parallel sculpting, local undo, editor polish, remesh options, docs and showcase"
+          git push origin HEAD:main
