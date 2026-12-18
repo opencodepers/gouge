@@ -334,3 +334,158 @@ fn multires_remesh_polish_and_export_controls_work_headlessly() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v04_editor_topology_controls_work_headlessly_at_900_px() {
+    let ctx = new_ctx();
+    let dir = tmp_dir("v04controls");
+    let mut app = EditorApp::new();
+    app.create_document("sphere", 24.0);
+    app.wait_for_mesh();
+    frame(&mut app, &ctx, vec![]);
+
+    // Guide tool: a real pointer drag on the viewport records a guide polyline on the surface.
+    app.set_guide_mode(true);
+    assert_eq!(app.guide_count(), 0);
+    let p0 = Pos2::new(720.0, 450.0);
+    let p1 = Pos2::new(745.0, 452.0);
+    let p2 = Pos2::new(765.0, 458.0);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p0)]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::PointerMoved(p0),
+            Event::PointerButton {
+                pos: p0,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p1)]);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p2)]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::PointerMoved(p2),
+            Event::PointerButton {
+                pos: p2,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(
+        app.guide_count(),
+        1,
+        "drag in guide mode adds one guide: {}",
+        app.status_text()
+    );
+    app.set_guide_mode(false);
+
+    // Retopology controls and result stats.
+    app.set_retopo_target(300, 0.5);
+    app.run_retopo();
+    let st = app.retopo_stats().expect("retopo stats");
+    assert!(st.quads > 100 && st.triangles > 0);
+    assert!(st.quad_percent >= 70.0, "quad percent {}", st.quad_percent);
+    assert!(st.mean_surface_distance < 0.02);
+    assert!(st.guides <= 1);
+    assert!(
+        app.status_text().contains("Retopo:"),
+        "status: {}",
+        app.status_text()
+    );
+    let obj = dir.join("retopo.obj");
+    assert!(app.export_retopo(obj.to_str().unwrap()));
+    let text = std::fs::read_to_string(&obj).unwrap();
+    let quads = text
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 5)
+        .count();
+    assert_eq!(quads, st.quads);
+    app.clear_guides();
+    assert_eq!(app.guide_count(), 0);
+
+    // Polygroup paint/mask controls at a real surface point.
+    let probe = gouge_core::build_shape("sphere", 24.0).unwrap();
+    let hit = probe
+        .raycast(
+            glam::Vec3::new(5.0, 0.0, 0.0),
+            glam::Vec3::new(-1.0, 0.0, 0.0),
+            50.0,
+        )
+        .unwrap()
+        .1;
+    let before = app.undo_depth();
+    app.paint_group_at(hit, 0.2, 3);
+    assert!(
+        app.status_text().contains("Painted polygroup 3"),
+        "status: {}",
+        app.status_text()
+    );
+    app.mask_by_group(3, false);
+    assert!(
+        app.status_text().contains("protected cells"),
+        "status: {}",
+        app.status_text()
+    );
+    app.grow_mask(1);
+    app.shrink_mask(1);
+    app.invert_mask();
+    app.clear_mask();
+    assert!(
+        app.status_text().contains("Clear mask"),
+        "status: {}",
+        app.status_text()
+    );
+    assert!(app.undo_depth() > before);
+    app.wait_for_mesh();
+
+    // Subtool panel: split by polygroup, rename, select, merge, undo; frames keep rendering.
+    app.split_subtool(3);
+    assert_eq!(app.subtool_count(), 2, "status: {}", app.status_text());
+    app.wait_for_mesh();
+    frame(&mut app, &ctx, vec![]);
+    app.rename_subtool("wing");
+    assert!(
+        app.status_text().contains("wing"),
+        "status: {}",
+        app.status_text()
+    );
+    app.wait_for_mesh();
+    app.select_subtool(0);
+    app.wait_for_mesh();
+    assert!(
+        app.status_text().contains("Active subtool 0"),
+        "status: {}",
+        app.status_text()
+    );
+    app.merge_subtool(1);
+    assert_eq!(app.subtool_count(), 1, "status: {}", app.status_text());
+    app.wait_for_mesh();
+    app.add_subtool("cube", 20.0);
+    assert_eq!(app.subtool_count(), 2);
+    app.wait_for_mesh();
+    app.duplicate_subtool();
+    assert_eq!(app.subtool_count(), 3);
+    app.wait_for_mesh();
+    app.set_subtool_visible(2, false);
+    app.remove_subtool(2);
+    assert_eq!(app.subtool_count(), 2, "status: {}", app.status_text());
+    app.wait_for_mesh();
+    // Undo the removal.
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, true)], Modifiers::COMMAND);
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, false)], Modifiers::NONE);
+    app.wait_for_mesh();
+    assert_eq!(app.subtool_count(), 3);
+    // The whole new inspector still draws at 1440 x 900 without panicking.
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

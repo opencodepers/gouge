@@ -640,3 +640,187 @@ fn v03_multires_remesh_polish_and_export_options() {
     assert_eq!(e["quads"], 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v04_topology_tools_cover_retopo_polygroups_masks_and_subtools() {
+    let dir = tmp_dir("v04");
+    let mut s = Server::new();
+    let defs = request(&mut s, "tools/list", json!({}));
+    let names: Vec<String> = defs["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    for tool in [
+        "retopo",
+        "paint_polygroup",
+        "fill_polygroup",
+        "polygroups",
+        "clear_polygroups",
+        "mask_by_polygroup",
+        "grow_mask",
+        "shrink_mask",
+        "invert_mask",
+        "clear_mask",
+        "list_subtools",
+        "add_subtool",
+        "select_subtool",
+        "rename_subtool",
+        "set_subtool_visible",
+        "duplicate_subtool",
+        "remove_subtool",
+        "merge_subtool",
+        "split_subtool",
+    ] {
+        assert!(
+            names.contains(&tool.to_owned()),
+            "tools/list must include {tool}"
+        );
+    }
+    assert_eq!(names.len(), 39);
+
+    call_ok(
+        &mut s,
+        "create_document",
+        json!({"shape": "sphere", "res": 24}),
+    );
+    let painted = call_ok(
+        &mut s,
+        "paint_polygroup",
+        json!({
+            "points": [[0.40, 0.0, 0.0], [0.44, 0.0, 0.0]], "radius": 0.2, "group": 2
+        }),
+    );
+    assert!(painted["cells"].as_u64().unwrap() > 0);
+    let groups = call_ok(&mut s, "polygroups", json!({}));
+    assert_eq!(groups["groups"].as_array().unwrap().len(), 1);
+    let mask = call_ok(&mut s, "mask_by_polygroup", json!({"group": 2}));
+    assert!(mask["mask_blocks"].as_u64().unwrap() > 0);
+    let inv = call_ok(
+        &mut s,
+        "mask_by_polygroup",
+        json!({"group": 2, "invert": true}),
+    );
+    assert!(inv["protected_cells"].as_u64().unwrap() > mask["protected_cells"].as_u64().unwrap());
+    let grown = call_ok(&mut s, "grow_mask", json!({"steps": 1}));
+    assert!(grown["protected_cells"].as_u64().unwrap() >= inv["protected_cells"].as_u64().unwrap());
+    let shrunk = call_ok(&mut s, "shrink_mask", json!({"steps": 1}));
+    assert!(
+        shrunk["protected_cells"].as_u64().unwrap() <= grown["protected_cells"].as_u64().unwrap()
+    );
+    call_ok(&mut s, "invert_mask", json!({}));
+    let cleared = call_ok(&mut s, "clear_mask", json!({}));
+    assert_eq!(cleared["protected_cells"], 0);
+
+    // Retopology stats and OBJ output.
+    let obj = dir.join("retopo.obj");
+    let r1 = call_ok(
+        &mut s,
+        "retopo",
+        json!({"target_quads": 300, "out": obj.to_str().unwrap()}),
+    );
+    let r2 = call_ok(&mut s, "retopo", json!({"target_quads": 300}));
+    assert_eq!(r1["quads"], r2["quads"]);
+    assert_eq!(r1["triangles"], r2["triangles"]);
+    assert!(r1["quad_percent"].as_f64().unwrap() >= 70.0);
+    assert!(r1["mean_surface_distance"].as_f64().unwrap() < 0.02);
+    assert_eq!(r1["boundary_edges"], 0);
+    let obj_text = std::fs::read_to_string(&obj).unwrap();
+    let quads = obj_text
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 5)
+        .count();
+    assert_eq!(quads as u64, r1["quads"].as_u64().unwrap());
+    let guided = call_ok(
+        &mut s,
+        "retopo",
+        json!({
+            "target_quads": 300, "guides": [[[0.0, 0.0, 0.45], [0.2, 0.0, 0.4], [0.3, 0.0, 0.33]]]
+        }),
+    );
+    assert_eq!(guided["guides"], 1);
+
+    // Subtools: add, list, select, rename, hide, split, merge, duplicate, remove, export all.
+    let added = call_ok(
+        &mut s,
+        "add_subtool",
+        json!({"shape": "cube", "res": 20, "name": "block", "material": "stone"}),
+    );
+    assert_eq!(added["count"], 2);
+    assert_eq!(added["active"], 1);
+    let renamed = call_ok(
+        &mut s,
+        "rename_subtool",
+        json!({"index": 1, "name": "block renamed"}),
+    );
+    assert_eq!(renamed["subtools"][1]["name"], "block renamed");
+    let hidden = call_ok(
+        &mut s,
+        "set_subtool_visible",
+        json!({"index": 1, "visible": false}),
+    );
+    assert_eq!(hidden["subtools"][1]["visible"], false);
+    let selected = call_ok(&mut s, "select_subtool", json!({"index": 0}));
+    assert_eq!(selected["active"], 0);
+    let listed = call_ok(&mut s, "list_subtools", json!({}));
+    assert_eq!(listed["count"], 2);
+    let one_hidden = call_ok(
+        &mut s,
+        "export_mesh",
+        json!({"path": dir.join("one.obj").to_str().unwrap(), "all": true}),
+    );
+    call_ok(
+        &mut s,
+        "set_subtool_visible",
+        json!({"index": 1, "visible": true}),
+    );
+    let all_obj = dir.join("all.obj");
+    let one = call_ok(
+        &mut s,
+        "export_mesh",
+        json!({"path": dir.join("one.obj").to_str().unwrap()}),
+    );
+    assert_eq!(one["all_subtools"], false);
+    let all = call_ok(
+        &mut s,
+        "export_mesh",
+        json!({"path": all_obj.to_str().unwrap(), "all": true}),
+    );
+    assert_eq!(all["all_subtools"], true);
+    assert_eq!(
+        one_hidden["triangles"], one["triangles"],
+        "hidden subtool left out"
+    );
+    assert!(all["triangles"].as_u64().unwrap() > one["triangles"].as_u64().unwrap());
+    let dec = call_ok(
+        &mut s,
+        "export_mesh",
+        json!({
+            "path": dir.join("dec.obj").to_str().unwrap(), "all": true, "decimate": 0.5, "quads": true
+        }),
+    );
+    assert!(dec["triangles"].as_u64().unwrap() < all["triangles"].as_u64().unwrap());
+    assert!(dec["quads"].as_u64().unwrap() > 0);
+    let split = call_ok(&mut s, "split_subtool", json!({"group": 2}));
+    assert!(split["new_triangles"].as_u64().unwrap() > 0);
+    assert_eq!(split["subtools"]["count"], 3);
+    call_ok(&mut s, "select_subtool", json!({"index": 0}));
+    let merged = call_ok(&mut s, "merge_subtool", json!({"index": 1}));
+    assert_eq!(merged["removed_subtool"], true);
+    assert_eq!(merged["subtools"]["count"], 2);
+    let dup = call_ok(&mut s, "duplicate_subtool", json!({}));
+    assert_eq!(dup["count"], 3);
+    let removed = call_ok(&mut s, "remove_subtool", json!({"index": 2}));
+    assert_eq!(removed["count"], 2);
+    let info = call_ok(&mut s, "sculpt_info", json!({}));
+    assert_eq!(info["subtools"]["count"], 2);
+    assert!(info["active_subtool"].as_u64().unwrap() < 2);
+    // Undo restores the removed subtool.
+    call_ok(&mut s, "undo", json!({}));
+    let info = call_ok(&mut s, "sculpt_info", json!({}));
+    assert_eq!(info["subtools"]["count"], 3);
+    let err = call_err(&mut s, "split_subtool", json!({"group": 200}));
+    assert!(err.contains("polygroup 200"), "error: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

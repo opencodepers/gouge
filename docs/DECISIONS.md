@@ -259,3 +259,55 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** `scripts/build-showcase.sh` adds `multires-low.png` (head 64 base after a low inflate stroke), `multires-high.png` (same document subdivided to 128 and 256, stone strokes at level 2) and `multires-high-after-low.png` (back at level 2 after the base edit propagated up, detail kept), all at the same camera, plus `remesh-project-plain.png` and `remesh-project-projected.png` (the coarse stone head remeshed to 0.4 mm with one smoothing pass, without and with `--project`). The two projection renders look almost identical, which matches the measured 9.28e-5 against 9.27e-5 surface distance; the measured numbers, not the pictures, carry the claim. `editor.png` is re-rendered from the v0.3.0 UI and shows the new Multires section.
 
 **Why.** Real renders from the same script keep the showcase reproducible; where an effect is too small to see, the docs say so.
+
+## D-33: Retopology by resample, curvature-weighted collapse and quad pairing
+
+**Context.** v0.4.0 needs a ZRemesher-like result: a quad-dominant mesh from the active level, steered by curvature and guide strokes, with a target quad count, close to the surface and deterministic. A full remesher with explicit edge loops is a large research project.
+
+**Decision.** `gouge_mesh::retopo_volume(&Volume, &RetopoOptions)` estimates a working resolution from the target quad count and active block count (`res = vol.res * sqrt(target_quads / (40 * blocks))`, clamped to 8..vol.res), trilinearly resamples the field there, extracts with dual contouring, then runs QEM collapse (`decimate_mesh_weighted`) to about `2 * target_quads` triangles. Collapse cost is divided by the mean endpoint weight: curved vertices and vertices near guide polylines get a low weight (kept longer). Triangles are then paired with `quad_faces`. Stats report quads, triangles, faces, quad percentage, vertices, source and retopo resolution, extracted triangle count, mean and max surface distance from the retopo vertices to the active level's zero set, open boundary edges, guide count and curvature. Options are validated (target 50..500000). Tests check determinism, closure (Euler characteristic 2, zero boundary edges), quad share >= 70% and surface distance < 0.01 on a sphere, guide sensitivity, and the weighted decimation preference.
+
+**Why.** It ships a real, measurable, deterministic tool now and states clearly what is not there: there are no explicit edge loops, and the quad share drops on detailed surfaces (59% to 61% on the stone head). Surface distance and quad percentage are reported so the result can be judged by numbers.
+
+## D-34: Polygroups and masks as per-block byte planes
+
+**Context.** Polygroups are needed for masking by region and for splitting into subtools, and must survive save/load and level switches.
+
+**Decision.** `Volume.group` is a sparse map from block coordinate to `Box<[u8; 512]>` (same layout as masks, one id per voxel, 0 = ungrouped, 1..255). Both masks and groups are stored per level, so they survive level switches and save/load. `paint_group` writes ids on band cells within the radius around each point; `fill_group` validates a seed near the surface and sets every surface cell of the active level to the group (it does not stop at painted borders); `groups_info` counts cells and blocks. Mask ops: `mask_by_group` sets 255 on matching group cells (or the inverse), `grow_mask` is 6-neighbour dilation, `shrink_mask` removes cells that are not protected together with all 6 neighbours, `invert_mask` flips 0/255, `clear_mask` empties mask blocks. Every op is undoable through a block snapshot entry. A new subdivided level starts with no masks or groups; a remesh drops them on the remeshed level and undo restores them.
+
+**Why.** Reusing the proven mask plane layout keeps the format simple and saves only what exists. The rules are easy to state and test (see `crates/gouge-core/tests/v04.rs`).
+
+## D-35: Subtools as a list of independent level stacks
+
+**Context.** A document must hold several volumes, each with its own resolution, levels, visibility and material, while all existing single-volume APIs keep working.
+
+**Decision.** `SculptDoc` owns `subtools: Vec<SubTool>` where `SubTool { name, levels, active_level, visible, material }`. The active subtool's real level stack stays in `self.levels` / `self.active_level` for compatibility; the list entry mirrors it (`stash_active()` before reading the list, `load_active()` on switch). Every subtool operation is one undo entry (`Entry::Subtools`) and level entries carry `subtool`. `merge_subtool(source)` computes the boolean union by pointwise minimum on the active level, resampling the source when its resolution or origin differs, removes the source and drops the active subtool's higher levels. `apply_split` replaces the active subtool with the kept volume and appends the new subtool.
+
+**Why.** Keeping the active stack in place avoids rewriting the brush, history and remesh code; the mirror is small and tested (switch, undo/redo, save/load, merge, remove).
+
+## D-36: Split by polygroup in the mesh crate
+
+**Context.** Splitting needs the extracted triangles labelled by polygroup, which lives in `gouge-mesh`'s extraction layer rather than in core.
+
+**Decision.** `gouge_mesh::split_by_polygroup(doc, group)` extracts the active level, labels each triangle by the polygroup of the cell at its centroid, voxelizes the selected triangles into a new subtool (`<name> · group <id>`) and the remaining triangles back into the active subtool at the active resolution (`voxelize_mesh`), then calls `doc.apply_split`. An empty group or a group covering the whole surface is an error. Both parts become single-level and lose higher levels, masks and polygroups; undo restores the source.
+
+**Why.** It is real and simple, and its cost is stated: two triangle-soup voxelizations took 84.3 s at res 192 (347k triangles) on the VM and the cut edge is blocky. A faster region-based split is future work.
+
+## D-37: `.gouge` format version 3
+
+**Decision.** Header: `{format, format_version: 3, gouge_version, name, symmetry_x, active_subtool, subtools: [{name, visible, material, active_level, levels: [{res, origin, solid, blocks, masks, groups}]}]}`. Payload per subtool and level: field samples (f32), mask bytes (u8), group bytes (u8). Version 1 (flat header) and version 2 (one level stack) files open and save as version 3; version 4+ is rejected naming the supported versions; trailing bytes and truncation are errors. A single-subtool document is the old layout wrapped in a one-element list.
+
+**Why.** One format covers single and multiple subtools without a second code path. Files grow slightly because masks and group bytes are now always written; the old versions still open.
+
+## D-38: Export, render and editor coverage of subtools
+
+**Decision.** `export` (CLI) and `export_mesh` (MCP) export the active subtool by default; `--all` / `"all": true` merge all visible subtools in index order (`extract_doc_mesh`, deterministic), and decimation and quad pairing run on that merged mesh. `render` and the editor viewport extract all visible subtools merged and shade them with one material (the active subtool's material in the editor). Subtool materials are stored, saved and applied when a subtool becomes active.
+
+**Why.** Single-subtool behaviour stays exactly as in v0.3.0, multi-subtool export has a documented deterministic meaning, and the one-material limit is stated instead of hidden.
+
+## D-39: Showcase renders and `--wireframe` / `render --retopo`
+
+**Context.** v0.4.0 should show real retopology and subtool output. The renderer had no wireframe mode and renders only `.gouge` documents, while retopology returns a mesh.
+
+**Decision.** `RenderSettings.wireframe` adds a line-list pipeline over the same vertex buffer (edges pulled slightly toward the camera in clip space), exposed as `gouge render --wireframe` and batch `wireframe`. `gouge render --retopo N` builds the retopology mesh of the active level with target N and renders that mesh, which makes `retopo-head.png` a real wireframe of the retopology result (target 2500). `subtool-split.png` renders only the split-off subtool (other subtools hidden) and `subtools.png` renders two visible subtools of one document merged. No polygroup colour image was made because the renderer does not shade polygroups; the docs and ROADMAP say so.
+
+**Why.** The images are produced by the release engine from real documents and the showcase script reproduces them; no image claims a feature that does not exist.

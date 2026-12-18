@@ -189,6 +189,8 @@ pub struct RenderSettings {
     pub show_floor: bool,
     /// Supersampling factor: the image is rendered at `ss`x resolution and box-filtered down.
     pub supersample: u32,
+    /// Overlay the triangle edges as bright wire lines (for topology screenshots).
+    pub wireframe: bool,
 }
 
 impl Default for RenderSettings {
@@ -200,6 +202,7 @@ impl Default for RenderSettings {
             material: Material::Clay,
             show_floor: true,
             supersample: 2,
+            wireframe: false,
         }
     }
 }
@@ -244,6 +247,8 @@ struct MeshBuffers {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     index_count: u32,
+    wire_ibuf: wgpu::Buffer,
+    wire_index_count: u32,
     vertex_count: usize,
     key: u64,
 }
@@ -353,6 +358,22 @@ fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshO
     return out;
 }
 
+@vertex
+fn vs_wire(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshOut {
+    var out: MeshOut;
+    out.clip = g.view_proj * vec4<f32>(pos, 1.0);
+    // Pull the line a hair toward the camera so it wins the depth test against the surface.
+    out.clip.z = out.clip.z - 0.0006 * out.clip.w;
+    out.view_n = (g.view * vec4<f32>(normal, 0.0)).xyz;
+    out.world = pos;
+    return out;
+}
+
+@fragment
+fn fs_wire() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.93, 0.89, 0.80, 1.0);
+}
+
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var n = normalize(in.view_n);
@@ -396,6 +417,7 @@ pub struct Renderer {
     background_pipeline: wgpu::RenderPipeline,
     floor_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
+    wire_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     floor_buf: wgpu::Buffer,
@@ -588,6 +610,40 @@ impl Renderer {
             cache: None,
         });
 
+        let wire_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gouge-wire-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_wire"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_wire"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[color_target(None)],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: depth_state(false, wgpu::CompareFunction::LessEqual),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gouge-viewport-globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -616,6 +672,7 @@ impl Renderer {
             background_pipeline,
             floor_pipeline,
             mesh_pipeline,
+            wire_pipeline,
             uniform_buf,
             bind_group,
             floor_buf,
@@ -669,10 +726,26 @@ impl Renderer {
         });
         self.queue
             .write_buffer(&ibuf, 0, bytemuck::cast_slice(mesh.indices));
+        let mut wire: Vec<u32> = Vec::with_capacity(mesh.indices.len() * 2);
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            wire.extend_from_slice(&[tri[0], tri[1], tri[1], tri[2], tri[2], tri[0]]);
+        }
+        let wire_ibuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gouge-mesh-wire-indices"),
+            size: (wire.len().max(1) * 4) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if !wire.is_empty() {
+            self.queue
+                .write_buffer(&wire_ibuf, 0, bytemuck::cast_slice(&wire));
+        }
         self.mesh = Some(MeshBuffers {
             vbuf,
             ibuf,
             index_count: mesh.indices.len() as u32,
+            wire_ibuf,
+            wire_index_count: wire.len() as u32,
             vertex_count: n,
             key: mesh.key,
         });
@@ -818,6 +891,12 @@ impl Renderer {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.index_count, 0, 0..1);
+                    if settings.wireframe && m.wire_index_count >= 2 {
+                        pass.set_pipeline(&self.wire_pipeline);
+                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                        pass.set_index_buffer(m.wire_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..m.wire_index_count, 0, 0..1);
+                    }
                 }
             }
         }

@@ -1,20 +1,20 @@
-# Gouge specification (v0.3.0)
+# Gouge specification (v0.4.0)
 
-This document describes what v0.3.0 is, how the parts fit, and the formats and invariants the code keeps.
+This document describes what v0.4.0 is, how the parts fit, and the formats and invariants the code keeps.
 
 ## Goal
 
 A free, MIT-licensed sculpting engine that holds tens of millions of polygons in a normal amount of memory, works headless for automation, and ships a native desktop editor. Rust, wgpu, one Cargo workspace, no network access at runtime.
 
-## Non-goals for v0.3.0
+## Non-goals for v0.4.0
 
 These are planned for later releases (see [ROADMAP.md](ROADMAP.md)) and are not hidden behind dead buttons:
 
 - ZRemesher-style retopology, quad-dominant target meshes driven by curvature, subtools, polypaint, insert mesh.
 - AI prompt, sketch or image to base sculpt.
-- Adaptive remesh density (local voxel size where strokes happened). Not done in v0.3.0: the block engine and dual contouring assume one resolution per level. The [ROADMAP](ROADMAP.md) lists it for a later release.
+- Adaptive remesh density (local voxel size where strokes happened). Not done in v0.4.0: the block engine and dual contouring assume one resolution per level. The [ROADMAP](ROADMAP.md) lists it for a later release.
 - True all-quad output. Quad-dominant output pairs triangles where the pair is nearly planar; measured 89% of faces became quads on the undecimated stone head and 73% after 0.25 decimation, and the rest stay triangles.
-- GPU compute brushes. Brushes run on the CPU, on several threads. Partial re-extraction of changed blocks is not in v0.3.0; extraction covers the whole surface and runs on a worker thread in the editor.
+- GPU compute brushes. Brushes run on the CPU, on several threads. Partial re-extraction of changed blocks is not in v0.4.0; extraction covers the whole surface and runs on a worker thread in the editor.
 
 ## Workspace layout
 
@@ -145,15 +145,15 @@ Formats:
 
 ## Interfaces
 
-### `.gouge` file format (version 2, little-endian)
+### `.gouge` file format (version 3, little-endian)
 
 ```
 offset  size  contents
 0       6     magic "GOUGE\0"
-6       2     format version u16 = 2
+6       2     format version u16 = 3
 8       4     JSON header length u32
 12      n     JSON header (UTF-8)
-12+n    ...   per level, in order: f32 samples for each active block (729 floats, 9^3, x fastest, then y, then z) in sorted block order, then u8 masks (729 bytes; 0 = free, 255 = protected) for each mask block in sorted block order
+12+n    ...   per subtool, per level: f32 samples for each active block (729 floats, 9^3, x fastest, then y, then z) in sorted block order, then u8 masks (729 bytes; 0 = free, 255 = protected) for each mask block in sorted block order, then u8 groups (729 bytes; 0 = ungrouped, 1..255 = polygroup id) for each group block in sorted block order
 ```
 
 JSON header:
@@ -161,46 +161,66 @@ JSON header:
 ```json
 {
   "format": "gouge",
-  "format_version": 2,
-  "gouge_version": "0.3.0",
+  "format_version": 3,
+  "gouge_version": "0.4.0",
   "name": "head",
   "symmetry_x": false,
-  "active_level": 1,
-  "levels": [
+  "active_subtool": 0,
+  "subtools": [
     {
-      "res": 224.0,
-      "origin": [0.0, 0.0, 0.0],
-      "solid": [{"x": 0, "y": 0, "ranges": [[12, 14], [16, 17]]}],
-      "blocks": [[bx, by, bz], ...],
-      "masks": [[bx, by, bz], ...]
+      "name": "base",
+      "visible": true,
+      "material": "clay",
+      "active_level": 1,
+      "levels": [
+        {
+          "res": 224.0,
+          "origin": [0.0, 0.0, 0.0],
+          "solid": [{"x": 0, "y": 0, "ranges": [[12, 14], [16, 17]]}],
+          "blocks": [[bx, by, bz], ...],
+          "masks": [[bx, by, bz], ...],
+          "groups": [[bx, by, bz], ...]
+        }
+      ]
     }
   ]
 }
 ```
 
-- `levels[0]` is the base field; each higher level doubles the resolution. `active_level` is the active level index on save.
-- Per level, `blocks` lists every active block in sorted coordinate order and `masks` lists every mask block likewise; that level's sample and mask payloads follow in that order. `solid` carries the solid z-ranges per block column; a run `[a, b)` means block z-indices a to b-1 are solid.
-- The reader accepts version 1 (v0.1.0 and v0.2.0): a flat header with `res`, `origin`, `solid`, `blocks`, `masks` and one payload, which becomes a one-level document. The writer always writes version 2. Unknown versions fail with `unsupported .gouge format version N (this build reads versions 1 and 2)`.
+- Each subtool has its own level stack: `levels[0]` is the base field and each higher level doubles the resolution; `active_level` is the active level of that subtool on save. `active_subtool` is the active subtool index.
+- Per level, `blocks`, `masks` and `groups` list active, mask and group blocks in sorted coordinate order; that level's sample, mask and group payloads follow in that order. `solid` carries the solid z-ranges per block column; a run `[a, b)` means block z-indices a to b-1 are solid.
+- The reader accepts version 1 (flat header with `res`, `origin`, `solid`, `blocks`, `masks` and one payload) and version 2 (one level stack with `active_level`); both become a single-subtool document. The writer always writes version 3. Unknown versions fail with a message naming the supported versions (1 to 3); trailing bytes and truncation are errors.
 
 ### CLI
 
-`gouge` with the global option `--threads N` and the commands `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `import`, `export`, `render`, `batch`, `mcp`. Remesh takes `--snap-grid`, `--project`, `--fill-holes`, `--hole-limit`; export takes `--decimate` and `--quads`. See [CLI.md](CLI.md).
+`gouge` with the global option `--threads N` and the commands `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `groups`, `group-paint`, `group-fill`, `group-clear`, `mask-group`, `mask-grow`, `mask-shrink`, `mask-invert`, `mask-clear`, `subtools`, `subtool-add`, `subtool-select`, `subtool-rename`, `subtool-visible`, `subtool-duplicate`, `subtool-remove`, `subtool-merge`, `subtool-split`, `import`, `export`, `render`, `batch`, `mcp`. Remesh takes `--snap-grid`, `--project`, `--fill-holes`, `--hole-limit`; export takes `--decimate`, `--quads` and `--all`; render takes `--wireframe` and `--retopo N`. See [CLI.md](CLI.md).
 
 ### MCP
 
-`gouge mcp`, JSON-RPC 2.0 over stdio, 20 tools (including `history`, `set_history_budget`, `subdivide`, `levels`, `set_level`, `delete_higher_levels`; `remesh` takes `voxel_size_mm`, `smooth`, `snap_grid`, `project`, `fill_holes`, `hole_limit_blocks`; `export_mesh` takes `decimate` and `quads`). See [MCP.md](MCP.md).
+`gouge mcp`, JSON-RPC 2.0 over stdio, 39 tools: the 20 v0.3.0 tools plus `retopo`, `paint_polygroup`, `fill_polygroup`, `polygroups`, `clear_polygroups`, `mask_by_polygroup`, `grow_mask`, `shrink_mask`, `invert_mask`, `clear_mask`, `list_subtools`, `add_subtool`, `select_subtool`, `rename_subtool`, `set_subtool_visible`, `duplicate_subtool`, `remove_subtool`, `merge_subtool`, `split_subtool`; `export_mesh` takes `all`; `sculpt_info` reports `subtools`, `active_subtool` and `groups`. See [MCP.md](MCP.md).
 
 ### Editor
 
 `gouge-editor` with optional `--open`, `--demo stone`, `--screenshot`, `--social-card`, `--width`, `--height`, `--smoke-test`, `--version`. See [CLI.md](CLI.md#gouge-editor-desktop-app-binary).
 
-- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector (brush controls, Multires level controls with the active level shown, remesh with unit toggle, seam smoothing, Snap to voxel grid, Project detail and Fill small holes, material, export decimation slider and quad-dominant toggle, last-remesh summary, document stats), status bar with resolution, triangles, volume memory and undo history memory.
-- Viewport interaction: left drag sculpts; right drag orbits; Shift + right drag or middle drag pans; wheel zooms. Each live drag opens a `StrokeSession` at press, sends only new dabs per step, and commits one undo step on release.
+- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector in a vertical scroll area (brush controls, Multires level controls with the active level shown, remesh with unit toggle, seam smoothing, Snap to voxel grid, Project detail and Fill small holes, Subtools panel, Polygroup & mask section, Retopology section, material, export decimation slider and quad-dominant toggle, last-remesh summary, document stats), status bar with resolution, triangles, volume memory and undo history memory.
+- Viewport interaction: left drag sculpts; right drag orbits; Shift + right drag or middle drag pans; wheel zooms. Each live drag opens a `StrokeSession` at press, sends only new dabs per step, and commits one undo step on release. With the Retopology Guide tool on, a left drag records a guide polyline snapped to the surface instead. The viewport shows the active subtool; merged visible subtools are used for export `--all` and renders.
 - Mesh extraction runs on a worker thread with a generation counter; the previous mesh stays visible and the busy chip shows while a new mesh is built. `wait_for_mesh()` blocks for screenshots and exports.
 - Dropping `.gouge` or `.obj` files on the window opens or imports them, with a drop overlay while files hover.
 - Shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redo, Ctrl/Cmd+S save (save-as when no path), Ctrl/Cmd+O open, Ctrl/Cmd+N new, Escape closes dialogs.
 - Dialogs: New (shape and resolution) is an in-app dialog. Open, Save As, Import OBJ (path and resolution), Export OBJ and Export PLY use native dialogs through `rfd` 0.15 (XDG desktop portal on Linux).
 - `--screenshot`: runs the same UI through egui-wgpu on an offscreen texture, applying texture updates from two warm-up passes, then reads the RGBA texels back and writes a PNG.
+
+## v0.4.0 topology tools
+
+- **Polygroups.** `Volume.group` holds one `u8` per voxel in sparse blocks (same layout as masks), on every level. Id 0 is ungrouped, 1..255 are groups. `SculptDoc::paint_group(points, radius, group)` writes the group on band cells inside the radius around each point; `fill_group(seed, group)` requires a seed within one cell of the surface and sets every surface cell of the active level to that group (it does not stop at painted borders); `clear_groups` and `groups_info` (id, cells, blocks) complete the API. All are undoable.
+- **Mask ops.** `mask_by_group(group, invert)` sets 255 on cells whose group matches (all other cells 0) or the inverse; `grow_mask(steps)` and `shrink_mask(steps)` dilate and erode by 6-neighbour layers; `invert_mask` flips 0 and 255; `clear_mask` removes mask blocks. All undoable and saved per level.
+- **Subtools.** `SculptDoc` keeps `subtools: Vec<SubTool>` with `name`, `levels`, `active_level`, `visible`, `material`. The active subtool's stack stays in `levels`/`active_level`. Operations: `add_subtool(name, volume, material)`, `switch_subtool(index)`, `rename_subtool`, `set_subtool_visible`, `set_subtool_material`, `duplicate_subtool` (name `<name> copy`), `remove_subtool` (the last one cannot be removed), `merge_subtool(source)` (pointwise-minimum union on the active level, source resampled if its resolution or origin differs, source removed, higher levels of the active subtool dropped), `apply_split`. Each is one undo entry; level entries record the subtool index.
+- **Split by polygroup.** `gouge_mesh::split_by_polygroup(doc, group)` labels extracted triangles by the group at their centroid cell, voxelizes the group triangles into a new subtool named `<name> · group <id>` and the rest back into the source at the active resolution and calls `apply_split`. Both parts become single-level and lose masks and polygroups.
+- **Retopology.** `gouge_mesh::retopo_volume(&Volume, &RetopoOptions)` where `RetopoOptions { target_quads, guides, curvature }`. Working resolution `vol.res * sqrt(target_quads / (40 * blocks))` clamped to 8..vol.res; field resampled there with `resample_volume_opts`, extracted, collapsed with curvature- and guide-weighted QEM to roughly `2 * target_quads` triangles (`decimate_mesh_weighted`: collapse cost divided by mean endpoint weight; guide distance adds weight; curvature raises weight), then paired into quads. `RetopoStats` reports quads, triangles, faces, quad_percent, vertices, source_res, retopo_res, extracted_triangles, mean_surface_distance, max_surface_distance (vertex-to-active-level surface), boundary_edges, guides, curvature. Deterministic. Quad-dominant only: no explicit edge loops.
+- **Format v3.** Header `{format, format_version: 3, gouge_version, name, symmetry_x, active_subtool, subtools: [{name, visible, material, active_level, levels: [{res, origin, solid, blocks, masks, groups}]}]}`; payload per subtool per level: blocks (f32), masks (u8), groups (u8). Readers accept versions 1, 2 and 3; versions above 3 are rejected with a message naming the supported versions; trailing bytes or truncation are errors. Deterministic byte output.
+- **Export and render.** `export` / `export_mesh` default to the active subtool; `--all` / `"all": true` merge all visible subtools in index order. Decimation and quad pairing apply to whichever mesh is exported. `render` and the editor viewport use the merged visible subtools with one material; `--wireframe` overlays edges and `render --retopo N` renders a retopology mesh.
+- **Rules across operations.** Masks and polygroups: kept on level switch, save/load and undo/redo; new subdivided levels start empty; remesh drops them on the remeshed level. Subtools: saved and loaded; merge and split keep only the active level of the parts involved; hidden subtools are left out of merged exports and renders.
 
 ## Determinism
 
@@ -216,10 +236,12 @@ JSON header:
 | `crates/gouge-core/tests/golden.rs` | 2 | Field hashes against v0.1.0 with 1, 2 and 4 threads (head strokes, sphere remesh) |
 | `crates/gouge-core/tests/v02.rs` | 7 | Local undo and redo replay, session stroke equals `apply_stroke`, budget trimming, remesh options and errors, v0.1.0 file load, solid-column regression, idempotent solid columns |
 | `crates/gouge-core/tests/v03.rs` | 5 | Multires level round trip through save/load, detail kept across down/up, low-level edits propagate upward, delete higher and remesh truncation with undo/redo, level limits, snap grid, hole filling with limits, deterministic projection, projection accuracy |
+| `crates/gouge-core/tests/v04.rs` | 2 | Polygroup paint/fill, mask by group/grow/shrink/invert/clear, format v3 save/load, survival across level switches, dropped by remesh and restored by undo; subtool add/rename/visible/material/duplicate/switch/merge/remove with undo and persistence |
 | `crates/gouge-mesh/tests/mesh.rs` + `golden.rs` | 8 | Cube faces, extraction determinism and scaling, OBJ round trip and parser, PLY/STL layout, triangle counts, mesh hash against v0.1.0 |
 | `crates/gouge-mesh/tests/decimate.rs` + `quads.rs` | 5 | QEM decimation ratio, boundary and seam preservation, error bound, volume drift; quad-dominant pairing on a plane and on a sphere, mixed faces in OBJ and PLY |
-| `crates/gouge-app/tests/input.rs` | 5 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files, multires and remesh/export controls |
-| `crates/gouge-mcp/tests/protocol.rs` | 8 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options (history, remesh mm/smooth), v0.3 multires, remesh polish and export options |
-| `crates/gouge-cli/tests/cli.rs` | 10 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism, v0.3 multires, remesh polish and export options |
+| `crates/gouge-mesh/tests/topology.rs` | 4 | Retopology determinism, closure, quad share, surface distance, guides and option limits; weighted decimation; split by polygroup with undo and merged extraction; mesh merge |
+| `crates/gouge-app/tests/input.rs` | 6 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files, multires and remesh/export controls; guide drag on the viewport, retopo stats and export, polygroup/mask controls, subtool split/rename/select/merge/duplicate/remove/undo at 900 px |
+| `crates/gouge-mcp/tests/protocol.rs` | 9 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options, v0.3 multires/polish/export options, v0.4 retopo, polygroups, masks, subtools, merged export and undo |
+| `crates/gouge-cli/tests/cli.rs` | 11 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism, v0.3 multires, remesh polish and export options, v0.4 retopo, polygroups, masks, subtools, split, merged export and decimation |
 
-Total: 66 tests. `cargo test --workspace` runs them all.
+Total: 75 tests. `cargo test --workspace` runs them all.

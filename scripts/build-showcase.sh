@@ -69,6 +69,25 @@ echo "== remesh polish: same coarse head remeshed plain and with --project"
 "$G" render "$tmp/project.gouge" --out "$out/remesh-project-projected.png" \
   --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --distance 2.35
 
+echo "== v0.4.0 retopology wireframe of the stone head"
+"$G" render "$tmp/stone-head.gouge" --retopo 2500 --wireframe --out "$out/retopo-head.png" \
+  --width 1200 --height 1200 --supersample 2 --material stone --yaw 0.42 --pitch 0.08
+
+echo "== v0.4.0 subtools: split-by-polygroup part and a two-subtool document"
+"$G" new "$tmp/split.gouge" --shape sphere --res 96 --name "Split demo" --force
+"$G" group-paint "$tmp/split.gouge" --points "0.42,0.10,0.0;0.40,0.18,0.0" --radius 0.2 --group 2
+"$G" subtool-split "$tmp/split.gouge" --group 2
+"$G" subtool-visible "$tmp/split.gouge" --index 0 --visible false
+"$G" subtool-select "$tmp/split.gouge" --index 1
+"$G" render "$tmp/split.gouge" --out "$out/subtool-split.png" \
+  --width 1200 --height 1200 --supersample 2 --material terracotta --yaw 0.55 --pitch 0.12
+"$G" new "$tmp/subtools.gouge" --shape sphere --res 96 --name "Two parts" --force
+"$G" subtool-add "$tmp/subtools.gouge" --shape sphere --res 96 --name "stone orb" --material stone --offset "0.78,0.24,0.0"
+"$G" subtool-select "$tmp/subtools.gouge" --index 0
+"$G" subtool-rename "$tmp/subtools.gouge" --index 0 --name "clay body"
+"$G" render "$tmp/subtools.gouge" --out "$out/subtools.png" \
+  --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.35 --pitch 0.12
+
 echo "== editor screenshot and social card"
 "$E" --screenshot "$out/editor.png" --demo stone --width 1440 --height 900
 "$E" --screenshot "$out/social-card.png" --social-card --width 1280 --height 640

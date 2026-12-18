@@ -156,6 +156,9 @@ fn face_normal(pos: &[Vec3], t: &[u32; 3]) -> Option<Vec3> {
 
 struct Decimator {
     pos: Vec<Vec3>,
+    /// Per-vertex collapse weight: cost is divided by the mean weight of the edge ends, so a
+    /// larger weight collapses earlier. 1.0 is the plain QEM cost.
+    weight: Vec<f64>,
     alive: Vec<bool>,
     boundary: Vec<bool>,
     quadric: Vec<Quadric>,
@@ -239,6 +242,12 @@ impl Decimator {
             0.0
         } else {
             f64::MAX
+        };
+        let w = 0.5 * (self.weight[a as usize] + self.weight[b as usize]);
+        let cost = if cost == f64::MAX {
+            cost
+        } else {
+            cost / w.max(1e-6)
         };
         Some((cost.to_bits(), target))
     }
@@ -341,6 +350,7 @@ impl Decimator {
         self.faces_of[b as usize].clear();
         let qb = self.quadric[b as usize];
         self.quadric[a as usize].add(&qb);
+        self.weight[a as usize] = self.weight[a as usize].min(self.weight[b as usize]);
         self.pos[a as usize] = new_pos;
         self.boundary[a as usize] = self.boundary[a as usize] || self.boundary[b as usize];
         self.alive[b as usize] = false;
@@ -382,6 +392,18 @@ impl Decimator {
 /// is never modified. Non-manifold edges (more than two faces) and open-boundary interiors are
 /// left untouched, so a closed mesh stays closed and an open mesh keeps its boundary loop.
 pub fn decimate_mesh(mesh: &Mesh, target_ratio: f32) -> (Mesh, DecimateStats) {
+    decimate_mesh_weighted(mesh, target_ratio, &[])
+}
+
+/// Decimate like `decimate_mesh`, with an optional per-vertex weight (indexed by input vertex
+/// id). Edge collapse cost is divided by the mean weight of the two endpoints: a weight above
+/// 1.0 collapses earlier, below 1.0 later. Missing weights count as 1.0. Used by retopology to
+/// keep more edges in curved regions and near guide curves.
+pub fn decimate_mesh_weighted(
+    mesh: &Mesh,
+    target_ratio: f32,
+    weights: &[f32],
+) -> (Mesh, DecimateStats) {
     let before = mesh.triangle_count();
     let ratio = if target_ratio.is_finite() {
         target_ratio.clamp(0.01, 1.0)
@@ -483,8 +505,19 @@ pub fn decimate_mesh(mesh: &Mesh, target_ratio: f32) -> (Mesh, DecimateStats) {
         }
     }
 
+    let vweight: Vec<f64> = (0..nverts)
+        .map(|i| {
+            let w = weights.get(i).copied().unwrap_or(1.0);
+            if w.is_finite() && w > 0.0 {
+                w as f64
+            } else {
+                1.0
+            }
+        })
+        .collect();
     let mut dec = Decimator {
         pos,
+        weight: vweight,
         alive: vec![true; nverts],
         boundary,
         quadric,

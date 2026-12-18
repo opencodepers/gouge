@@ -493,7 +493,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 39);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);
@@ -824,5 +824,207 @@ fn v03_multilevel_remesh_polish_and_export_options() {
     let final_info = info(&out.join("final.gouge"));
     assert_eq!(final_info["level_count"], 1);
     assert_eq!(final_info["resolution"], 24.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v04_topology_commands_cover_retopo_polygroups_masks_and_subtools() {
+    let dir = tmp_dir("v04");
+    let doc = dir.join("topo.gouge");
+    let d = doc.to_str().unwrap();
+
+    // Polygroup paint, groups list, mask ops, clear.
+    run_ok(&["new", d, "--shape", "sphere", "--res", "24", "--force"]);
+    let painted = run_json(&[
+        "group-paint",
+        d,
+        "--points",
+        "0.40,0.0,0.0;0.44,0.0,0.0",
+        "--radius",
+        "0.2",
+        "--group",
+        "2",
+        "--json",
+    ]);
+    assert!(painted["cells"].as_u64().unwrap() > 0);
+    let groups = run_json(&["groups", d, "--json"]);
+    assert_eq!(groups["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(groups["groups"][0]["group"], 2);
+    let mask = run_json(&["mask-group", d, "--group", "2", "--json"]);
+    assert!(mask["mask_blocks"].as_u64().unwrap() > 0);
+    assert!(mask["protected_cells"].as_u64().unwrap() > 0);
+    let inv = run_json(&["mask-group", d, "--group", "2", "--invert", "--json"]);
+    assert!(inv["protected_cells"].as_u64().unwrap() > mask["protected_cells"].as_u64().unwrap());
+    let grown = run_json(&["mask-grow", d, "--steps", "1", "--json"]);
+    assert!(grown["protected_cells"].as_u64().unwrap() >= inv["protected_cells"].as_u64().unwrap());
+    let shrunk = run_json(&["mask-shrink", d, "--steps", "1", "--json"]);
+    assert!(
+        shrunk["protected_cells"].as_u64().unwrap() <= grown["protected_cells"].as_u64().unwrap()
+    );
+    let flipped = run_json(&["mask-invert", d, "--json"]);
+    assert!(flipped["protected_cells"].as_u64().unwrap() > 0);
+    let cleared = run_json(&["mask-clear", d, "--json"]);
+    assert_eq!(cleared["protected_cells"], 0);
+
+    // Info carries subtool and polygroup data.
+    let inf = info(&doc);
+    assert_eq!(inf["active_subtool"], 0);
+    assert_eq!(inf["subtools"]["count"], 1);
+    assert_eq!(inf["groups"].as_array().unwrap().len(), 1);
+    assert!(inf["volume"]["group_blocks"].as_u64().unwrap() > 0);
+
+    // Save/load keeps the polygroup.
+    let text = std::fs::read(&doc).unwrap();
+    std::fs::write(&doc, &text).unwrap();
+    let again = info(&doc);
+    assert_eq!(again["groups"].as_array().unwrap().len(), 1);
+
+    // Retopology: quad-dominant, close, deterministic, and OBJ holds quads.
+    let obj = dir.join("retopo.obj");
+    let r1 = run_json(&[
+        "retopo",
+        d,
+        "--target-quads",
+        "300",
+        "--out",
+        obj.to_str().unwrap(),
+        "--json",
+    ]);
+    let r2 = run_json(&["retopo", d, "--target-quads", "300", "--json"]);
+    assert_eq!(r1["quads"], r2["quads"]);
+    assert_eq!(r1["triangles"], r2["triangles"]);
+    assert!(r1["quads"].as_u64().unwrap() > 100);
+    assert!(r1["quad_percent"].as_f64().unwrap() >= 70.0);
+    assert!(r1["mean_surface_distance"].as_f64().unwrap() < 0.02);
+    assert_eq!(r1["boundary_edges"], 0);
+    let obj_text = std::fs::read_to_string(&obj).unwrap();
+    let quads = obj_text
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 5)
+        .count();
+    let tris = obj_text
+        .lines()
+        .filter(|l| l.starts_with("f ") && l.split_whitespace().count() == 4)
+        .count();
+    assert_eq!(quads as u64, r1["quads"].as_u64().unwrap());
+    assert_eq!(tris as u64, r1["triangles"].as_u64().unwrap());
+    // Guide strokes are accepted and change the mesh statistics or positions.
+    let guided = run_json(&[
+        "retopo",
+        d,
+        "--target-quads",
+        "300",
+        "--curvature",
+        "0.5",
+        "--json",
+        "--guides",
+        "0.0,0.0,0.45;0.2,0.0,0.4;0.3,0.0,0.33",
+    ]);
+    assert_eq!(guided["guides"], 1);
+    assert!(guided["quad_percent"].as_f64().unwrap() >= 70.0);
+
+    // Subtool split by polygroup: the painted region becomes its own subtool.
+    let split = run_json(&["subtool-split", d, "--group", "2", "--json"]);
+    assert!(split["new_triangles"].as_u64().unwrap() > 0);
+    assert!(split["remaining_triangles"].as_u64().unwrap() > 0);
+    assert_eq!(split["subtools"]["count"], 2);
+    assert!(split["new_subtool"].as_str().unwrap().contains("group 2"));
+
+    // Export: active subtool by default, all visible merged with --all.
+    let one = run_json(&["export", d, dir.join("one.obj").to_str().unwrap(), "--json"]);
+    assert_eq!(one["all_subtools"], false);
+    let all = run_json(&[
+        "export",
+        d,
+        dir.join("all.obj").to_str().unwrap(),
+        "--all",
+        "--json",
+    ]);
+    assert_eq!(all["all_subtools"], true);
+    assert!(all["triangles"].as_u64().unwrap() > one["triangles"].as_u64().unwrap());
+    // Decimation and --quads work on the merged export too.
+    let dec = run_json(&[
+        "export",
+        d,
+        dir.join("dec.obj").to_str().unwrap(),
+        "--all",
+        "--decimate",
+        "0.5",
+        "--quads",
+        "--json",
+    ]);
+    assert!(dec["triangles"].as_u64().unwrap() < all["triangles"].as_u64().unwrap());
+    assert!(dec["quads"].as_u64().unwrap() > 0);
+
+    // Subtool panel commands: add, rename, hide, select, duplicate, remove, merge.
+    let added = run_json(&[
+        "subtool-add",
+        d,
+        "--shape",
+        "cube",
+        "--res",
+        "20",
+        "--name",
+        "block",
+        "--material",
+        "stone",
+        "--json",
+    ]);
+    assert_eq!(added["count"], 3);
+    assert_eq!(added["active"], 2);
+    assert_eq!(added["subtools"][2]["res"], 20.0);
+    let renamed = run_json(&[
+        "subtool-rename",
+        d,
+        "--index",
+        "2",
+        "--name",
+        "block renamed",
+        "--json",
+    ]);
+    assert_eq!(renamed["subtools"][2]["name"], "block renamed");
+    let hidden = run_json(&[
+        "subtool-visible",
+        d,
+        "--index",
+        "2",
+        "--visible",
+        "false",
+        "--json",
+    ]);
+    assert_eq!(hidden["subtools"][2]["visible"], false);
+    // Hidden subtools are left out of the merged export.
+    let all_hidden = run_json(&[
+        "export",
+        d,
+        dir.join("all2.obj").to_str().unwrap(),
+        "--all",
+        "--json",
+    ]);
+    assert_eq!(all_hidden["triangles"], all["triangles"]);
+    let selected = run_json(&["subtool-select", d, "--index", "0", "--json"]);
+    assert_eq!(selected["active"], 0);
+    let dup = run_json(&["subtool-duplicate", d, "--json"]);
+    assert_eq!(dup["count"], 4);
+    let removed = run_json(&["subtool-remove", d, "--index", "3", "--json"]);
+    assert_eq!(removed["count"], 3);
+    run_ok(&["subtool-select", d, "--index", "0"]);
+    let merged = run_json(&["subtool-merge", d, "--index", "2", "--json"]);
+    assert_eq!(merged["removed_subtool"], true);
+    assert_eq!(merged["target"], "base");
+    assert_eq!(merged["subtools"]["count"], 2);
+    let listed = run_json(&["subtools", d, "--json"]);
+    assert_eq!(listed["count"], 2);
+    let help = run_ok(&["--help"]);
+    for cmd in [
+        "retopo",
+        "subtools",
+        "subtool-split",
+        "group-paint",
+        "mask-group",
+        "mask-grow",
+    ] {
+        assert!(help.contains(cmd), "--help must list {cmd}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

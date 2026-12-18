@@ -166,6 +166,77 @@ impl RemeshOptions {
     }
 }
 
+/// One subtool: its own multires stack, visibility and material. The active subtool's levels
+/// live in `SculptDoc::levels`; `SubTool::levels` mirrors them and is refreshed by
+/// `stash_active`.
+#[derive(Clone)]
+pub struct SubTool {
+    pub name: String,
+    pub levels: Vec<Volume>,
+    pub active_level: usize,
+    pub visible: bool,
+    pub material: String,
+}
+
+/// Summary of one subtool.
+#[derive(Clone, Debug, Serialize)]
+pub struct SubToolInfo {
+    pub index: usize,
+    pub name: String,
+    pub res: f32,
+    pub active_level: usize,
+    pub level_count: usize,
+    pub visible: bool,
+    pub material: String,
+    pub active_blocks: usize,
+    pub memory_bytes: usize,
+    pub active: bool,
+}
+
+/// Summary of the subtool list.
+#[derive(Clone, Debug, Serialize)]
+pub struct SubtoolsInfo {
+    pub active: usize,
+    pub count: usize,
+    pub subtools: Vec<SubToolInfo>,
+}
+
+/// Result of adding, switching or merging subtools.
+#[derive(Clone, Debug, Serialize)]
+pub struct MergeStats {
+    pub source: String,
+    pub target: String,
+    pub target_res: f32,
+    pub source_resampled: bool,
+    pub merged_active_blocks: usize,
+    pub memory_bytes: usize,
+    pub removed_subtool: bool,
+}
+
+/// Summary of one polygroup on the active level.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GroupInfo {
+    pub group: u8,
+    pub cells: usize,
+    pub blocks: usize,
+}
+
+/// Result of a polygroup operation.
+#[derive(Clone, Debug, Serialize)]
+pub struct GroupStats {
+    pub group: u8,
+    pub cells: usize,
+    pub blocks_changed: usize,
+}
+
+/// Result of a mask operation.
+#[derive(Clone, Debug, Serialize)]
+pub struct MaskStats {
+    pub action: String,
+    pub protected_cells: usize,
+    pub mask_blocks: usize,
+}
+
 /// Level-stack operation recorded in history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LevelAction {
@@ -179,6 +250,7 @@ enum Entry {
     /// changed by propagation of the low-frequency delta.
     Blocks {
         label: String,
+        subtool: usize,
         level: usize,
         before: BlockSnapshot,
         dabs: Vec<Dab>,
@@ -188,6 +260,7 @@ enum Entry {
     /// levels are removed by a remesh).
     Remesh {
         label: String,
+        subtool: usize,
         level: usize,
         before_levels: Vec<Volume>,
         opts: RemeshOptions,
@@ -195,9 +268,27 @@ enum Entry {
     /// Stack change: subdivide or delete higher levels. `before_levels` holds the whole stack.
     Levels {
         label: String,
+        subtool: usize,
         before_levels: Vec<Volume>,
         before_active: usize,
         action: LevelAction,
+        memory: usize,
+    },
+    /// Masks or polygroup blocks changed on `level`; before/after hold only the changed blocks.
+    Snapshots {
+        label: String,
+        subtool: usize,
+        level: usize,
+        before: BlockSnapshot,
+        after: BlockSnapshot,
+    },
+    /// Subtool list changed: add, duplicate, remove, split, merge or geometry replace.
+    Subtools {
+        label: String,
+        before: Vec<SubTool>,
+        before_active: usize,
+        after: Vec<SubTool>,
+        after_active: usize,
         memory: usize,
     },
 }
@@ -208,6 +299,8 @@ impl Entry {
             Entry::Blocks { label, .. } => label,
             Entry::Remesh { label, .. } => label,
             Entry::Levels { label, .. } => label,
+            Entry::Snapshots { label, .. } => label,
+            Entry::Subtools { label, .. } => label,
         }
     }
 
@@ -236,6 +329,8 @@ impl Entry {
                 .map(|v| v.stats().memory_bytes)
                 .sum(),
             Entry::Levels { memory, .. } => *memory,
+            Entry::Snapshots { before, after, .. } => before.memory_bytes() + after.memory_bytes(),
+            Entry::Subtools { memory, .. } => *memory,
         }
     }
 }
@@ -327,6 +422,9 @@ pub struct SculptDoc {
     /// Multires stack: `levels[0]` is the base field, each next level doubles the resolution.
     levels: Vec<Volume>,
     active_level: usize,
+    /// All subtools. `subtools[active_subtool]` mirrors the active levels and metadata.
+    subtools: Vec<SubTool>,
+    active_subtool: usize,
     undo_stack: Vec<Entry>,
     redo_stack: Vec<Entry>,
     total_steps: u64,
@@ -339,8 +437,16 @@ impl SculptDoc {
             name: name.into(),
             volume: volume.clone(),
             symmetry_x: false,
-            levels: vec![volume],
+            subtools: vec![SubTool {
+                name: "base".to_owned(),
+                levels: Vec::new(),
+                active_level: 0,
+                visible: true,
+                material: "clay".to_owned(),
+            }],
+            levels: vec![volume.clone()],
             active_level: 0,
+            active_subtool: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             total_steps: 0,
@@ -359,17 +465,117 @@ impl SculptDoc {
         }
         let active_level = active_level.min(levels.len() - 1);
         let volume = levels[active_level].clone();
+        let doc_name = name.into();
+        Ok(Self {
+            name: doc_name.clone(),
+            volume,
+            symmetry_x: false,
+            subtools: vec![SubTool {
+                name: doc_name,
+                levels: Vec::new(),
+                active_level,
+                visible: true,
+                material: "clay".to_owned(),
+            }],
+            levels,
+            active_level,
+            active_subtool: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            total_steps: 0,
+            history_budget: HISTORY_BUDGET_BYTES,
+        })
+    }
+
+    /// Build a document from several saved subtools (used by the file reader and split).
+    pub fn from_subtools(
+        name: impl Into<String>,
+        mut subtools: Vec<SubTool>,
+        active_subtool: usize,
+    ) -> Result<Self, String> {
+        if subtools.is_empty() {
+            return Err("document has no subtools".to_owned());
+        }
+        let active = active_subtool.min(subtools.len() - 1);
+        for st in &mut subtools {
+            if st.levels.is_empty() {
+                return Err("subtool has no levels".to_owned());
+            }
+            st.active_level = st.active_level.min(st.levels.len() - 1);
+        }
+        let levels = subtools[active].levels.clone();
+        let active_level = subtools[active].active_level;
+        let volume = levels[active_level].clone();
         Ok(Self {
             name: name.into(),
             volume,
             symmetry_x: false,
             levels,
             active_level,
+            subtools,
+            active_subtool: active,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             total_steps: 0,
             history_budget: HISTORY_BUDGET_BYTES,
         })
+    }
+
+    /// Copy the active levels into the active subtool slot so the subtool list is current.
+    fn stash_active(&mut self) {
+        let i = self.active_subtool;
+        self.subtools[i].levels = self.levels.clone();
+        self.subtools[i].active_level = self.active_level;
+    }
+
+    /// Make subtool `i` active, loading its levels. The caller must have stashed the current one.
+    fn load_active(&mut self, i: usize) {
+        self.active_subtool = i;
+        self.levels = self.subtools[i].levels.clone();
+        self.active_level = self.subtools[i].active_level.min(self.levels.len() - 1);
+        self.sync_active();
+    }
+
+    /// Restore every subtool from a saved state (undo/redo of subtool operations).
+    fn apply_state(&mut self, subtools: &[SubTool], active: usize) {
+        self.subtools = subtools.to_vec();
+        let active = active.min(self.subtools.len() - 1);
+        self.load_active(active);
+    }
+
+    /// Snapshot of subtool `i` with the live active levels substituted for the active subtool.
+    pub fn subtool_snapshot(&self, i: usize) -> Option<SubTool> {
+        let mut st = self.subtools.get(i)?.clone();
+        if i == self.active_subtool {
+            st.levels = self.levels.clone();
+            st.active_level = self.active_level;
+        }
+        Some(st)
+    }
+
+    /// Snapshot of all subtools with the active one stashed.
+    fn snapshot_subtools(&mut self) -> (Vec<SubTool>, usize) {
+        self.stash_active();
+        (self.subtools.clone(), self.active_subtool)
+    }
+
+    fn change_subtools(
+        &mut self,
+        label: &str,
+        before: Vec<SubTool>,
+        before_active: usize,
+        memory: usize,
+    ) {
+        let (after, after_active) = self.snapshot_subtools();
+        self.push_entry(Entry::Subtools {
+            label: label.to_owned(),
+            before,
+            before_active,
+            after,
+            after_active,
+            memory,
+        });
+        self.total_steps += 1;
     }
 
     /// Number of multires levels.
@@ -460,6 +666,7 @@ impl SculptDoc {
         self.volume = self.levels[new_level].clone();
         self.push_entry(Entry::Levels {
             label: format!("subdivide -> level {new_level}"),
+            subtool: self.active_subtool,
             before_levels,
             before_active,
             action: LevelAction::Subdivide,
@@ -494,6 +701,7 @@ impl SculptDoc {
         self.volume = self.levels[self.active_level].clone();
         self.push_entry(Entry::Levels {
             label,
+            subtool: self.active_subtool,
             before_levels,
             before_active: self.active_level,
             action: LevelAction::DeleteHigher,
@@ -588,6 +796,14 @@ impl SculptDoc {
         self.volume = self.levels[self.active_level].clone();
     }
 
+    /// Switch to subtool `i` if it is not already active (stashing the current one first).
+    fn activate_for(&mut self, i: usize) {
+        if i != self.active_subtool && i < self.subtools.len() {
+            self.stash_active();
+            self.load_active(i);
+        }
+    }
+
     /// Undo the last edit. Returns the label of the undone step. The active level switches to
     /// the level the undone step belongs to.
     pub fn undo(&mut self) -> Option<String> {
@@ -596,10 +812,12 @@ impl SculptDoc {
         match &entry {
             Entry::Blocks {
                 before,
+                subtool,
                 level,
                 higher_before,
                 ..
             } => {
+                self.activate_for(*subtool);
                 self.levels[*level].restore(before);
                 for (j, snap) in higher_before {
                     self.levels[*j].restore(snap);
@@ -608,10 +826,12 @@ impl SculptDoc {
                 self.sync_active();
             }
             Entry::Remesh {
+                subtool,
                 level,
                 before_levels,
                 ..
             } => {
+                self.activate_for(*subtool);
                 let mut restored: Vec<Volume> = self.levels[..*level].to_vec();
                 restored.extend(before_levels.iter().cloned());
                 self.levels = restored;
@@ -619,13 +839,34 @@ impl SculptDoc {
                 self.sync_active();
             }
             Entry::Levels {
+                subtool,
                 before_levels,
                 before_active,
                 ..
             } => {
+                self.activate_for(*subtool);
                 self.levels = before_levels.clone();
                 self.active_level = *before_active;
                 self.sync_active();
+            }
+            Entry::Snapshots {
+                subtool,
+                level,
+                before,
+                ..
+            } => {
+                self.activate_for(*subtool);
+                self.levels[*level].restore(before);
+                if *level == self.active_level {
+                    self.sync_active();
+                }
+            }
+            Entry::Subtools {
+                before,
+                before_active,
+                ..
+            } => {
+                self.apply_state(before, *before_active);
             }
         }
         self.redo_stack.push(entry);
@@ -639,11 +880,13 @@ impl SculptDoc {
         match &entry {
             Entry::Blocks {
                 before,
+                subtool,
                 dabs,
                 level,
                 higher_before,
                 ..
             } => {
+                self.activate_for(*subtool);
                 self.levels[*level].restore(before);
                 for (j, snap) in higher_before {
                     self.levels[*j].restore(snap);
@@ -665,11 +908,13 @@ impl SculptDoc {
                 self.sync_active();
             }
             Entry::Remesh {
+                subtool,
                 level,
                 before_levels,
                 opts,
                 ..
             } => {
+                self.activate_for(*subtool);
                 let vol = remesh_volume(&before_levels[0], opts)
                     .expect("recorded remesh options are valid");
                 self.levels.truncate(*level + 1);
@@ -677,19 +922,43 @@ impl SculptDoc {
                 self.active_level = *level;
                 self.sync_active();
             }
-            Entry::Levels { action, .. } => match action {
-                LevelAction::Subdivide => {
-                    let top = self.levels.last().expect("at least one level");
-                    let new_vol = resample_volume(top, top.res * 2.0);
-                    self.levels.push(new_vol);
-                    self.active_level = self.levels.len() - 1;
+            Entry::Levels {
+                subtool, action, ..
+            } => {
+                self.activate_for(*subtool);
+                match action {
+                    LevelAction::Subdivide => {
+                        let top = self.levels.last().expect("at least one level");
+                        let new_vol = resample_volume(top, top.res * 2.0);
+                        self.levels.push(new_vol);
+                        self.active_level = self.levels.len() - 1;
+                        self.sync_active();
+                    }
+                    LevelAction::DeleteHigher => {
+                        self.levels.truncate(self.active_level + 1);
+                        self.sync_active();
+                    }
+                }
+            }
+            Entry::Snapshots {
+                subtool,
+                level,
+                after,
+                ..
+            } => {
+                self.activate_for(*subtool);
+                self.levels[*level].restore(after);
+                if *level == self.active_level {
                     self.sync_active();
                 }
-                LevelAction::DeleteHigher => {
-                    self.levels.truncate(self.active_level + 1);
-                    self.sync_active();
-                }
-            },
+            }
+            Entry::Subtools {
+                after,
+                after_active,
+                ..
+            } => {
+                self.apply_state(after, *after_active);
+            }
         }
         self.undo_stack.push(entry);
         Some(label)
@@ -745,6 +1014,7 @@ impl SculptDoc {
             let snap = BlockSnapshot {
                 blocks: session.before_blocks.clone().into_iter().collect(),
                 masks: session.before_masks.clone().into_iter().collect(),
+                groups: Vec::new(),
             };
             self.volume.restore(&snap);
             session.before_blocks.clear();
@@ -806,6 +1076,7 @@ impl SculptDoc {
         let before = BlockSnapshot {
             blocks: session.before_blocks.into_iter().collect(),
             masks: session.before_masks.into_iter().collect(),
+            groups: Vec::new(),
         };
         let changed = before.blocks.len().max(before.masks.len());
         let dab_count = session.dabs.len();
@@ -817,6 +1088,7 @@ impl SculptDoc {
             let higher_before = self.propagate_after_edit(level, &session.base);
             self.push_entry(Entry::Blocks {
                 label: session.label.clone(),
+                subtool: self.active_subtool,
                 level,
                 before,
                 dabs: session.dabs,
@@ -933,6 +1205,7 @@ impl SculptDoc {
         self.sync_active();
         self.push_entry(Entry::Remesh {
             label: format!("remesh {} -> {}", old_res.round(), target.round()),
+            subtool: self.active_subtool,
             level,
             before_levels,
             opts: opts.clone(),
@@ -940,6 +1213,826 @@ impl SculptDoc {
         self.total_steps += 1;
         Ok(stats)
     }
+
+    // ---------------- Subtools ----------------
+
+    /// Index of the active subtool.
+    pub fn active_subtool(&self) -> usize {
+        self.active_subtool
+    }
+
+    /// Summary of every subtool, including the active one.
+    pub fn subtools_info(&mut self) -> SubtoolsInfo {
+        self.stash_active();
+        let subtools = self
+            .subtools
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                let vol = &st.levels[st.active_level.min(st.levels.len() - 1)];
+                let stat = vol.stats();
+                SubToolInfo {
+                    index: i,
+                    name: st.name.clone(),
+                    res: vol.res,
+                    active_level: st.active_level,
+                    level_count: st.levels.len(),
+                    visible: st.visible,
+                    material: st.material.clone(),
+                    active_blocks: stat.active_blocks,
+                    memory_bytes: stat.memory_bytes,
+                    active: i == self.active_subtool,
+                }
+            })
+            .collect();
+        SubtoolsInfo {
+            active: self.active_subtool,
+            count: self.subtools.len(),
+            subtools,
+        }
+    }
+
+    /// Active-level volume of subtool `i` (the live active volume for the active subtool).
+    pub fn subtool_active_volume(&self, i: usize) -> Option<Volume> {
+        if i == self.active_subtool {
+            Some(self.volume.clone())
+        } else {
+            let st = self.subtools.get(i)?;
+            Some(st.levels[st.active_level.min(st.levels.len() - 1)].clone())
+        }
+    }
+
+    /// Name, visibility and material of every subtool in index order.
+    pub fn subtool_meta(&self) -> Vec<(String, bool, String)> {
+        self.subtools
+            .iter()
+            .map(|st| (st.name.clone(), st.visible, st.material.clone()))
+            .collect()
+    }
+
+    /// Switch the active subtool. Not an undo step.
+    pub fn switch_subtool(&mut self, index: usize) -> Result<SubtoolsInfo, String> {
+        if index >= self.subtools.len() {
+            return Err(format!(
+                "subtool {index} does not exist (subtools 0..{})",
+                self.subtools.len() - 1
+            ));
+        }
+        if index != self.active_subtool {
+            self.stash_active();
+            self.load_active(index);
+        }
+        Ok(self.subtools_info())
+    }
+
+    /// Add a new subtool from a volume and make it active. Undoable.
+    pub fn add_subtool(
+        &mut self,
+        name: &str,
+        volume: Volume,
+        material: &str,
+    ) -> Result<SubtoolsInfo, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("subtool name must not be empty".to_owned());
+        }
+        let (before, before_active) = self.snapshot_subtools();
+        let memory = volume.stats().memory_bytes;
+        self.subtools.push(SubTool {
+            name: name.to_owned(),
+            levels: vec![volume],
+            active_level: 0,
+            visible: true,
+            material: material.to_owned(),
+        });
+        let idx = self.subtools.len() - 1;
+        self.load_active(idx);
+        self.change_subtools(
+            &format!("add subtool {name}"),
+            before,
+            before_active,
+            memory,
+        );
+        Ok(self.subtools_info())
+    }
+
+    /// Duplicate the active subtool (all levels) and make the copy active. Undoable.
+    pub fn duplicate_subtool(&mut self) -> Result<SubtoolsInfo, String> {
+        let (before, before_active) = self.snapshot_subtools();
+        let src = &self.subtools[self.active_subtool];
+        let copy = SubTool {
+            name: format!("{} copy", src.name),
+            levels: src.levels.clone(),
+            active_level: src.active_level,
+            visible: src.visible,
+            material: src.material.clone(),
+        };
+        let memory: usize = copy.levels.iter().map(|v| v.stats().memory_bytes).sum();
+        let name = copy.name.clone();
+        self.subtools.push(copy);
+        let idx = self.subtools.len() - 1;
+        self.load_active(idx);
+        self.change_subtools(
+            &format!("duplicate subtool {name}"),
+            before,
+            before_active,
+            memory,
+        );
+        Ok(self.subtools_info())
+    }
+
+    /// Remove subtool `index`. The last subtool cannot be removed. Undoable.
+    pub fn remove_subtool(&mut self, index: usize) -> Result<SubtoolsInfo, String> {
+        if self.subtools.len() <= 1 {
+            return Err("cannot remove the last subtool".to_owned());
+        }
+        if index >= self.subtools.len() {
+            return Err(format!(
+                "subtool {index} does not exist (subtools 0..{})",
+                self.subtools.len() - 1
+            ));
+        }
+        let (before, before_active) = self.snapshot_subtools();
+        let removed = self.subtools.remove(index);
+        let new_active = if index == self.active_subtool {
+            index.min(self.subtools.len() - 1)
+        } else if index < self.active_subtool {
+            self.active_subtool - 1
+        } else {
+            self.active_subtool
+        };
+        self.load_active(new_active);
+        self.change_subtools(
+            &format!("remove subtool {}", removed.name),
+            before,
+            before_active,
+            0,
+        );
+        Ok(self.subtools_info())
+    }
+
+    /// Rename subtool `index`. Not undoable.
+    pub fn rename_subtool(&mut self, index: usize, name: &str) -> Result<SubtoolsInfo, String> {
+        if index >= self.subtools.len() {
+            return Err(format!("subtool {index} does not exist"));
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("subtool name must not be empty".to_owned());
+        }
+        self.subtools[index].name = name.to_owned();
+        Ok(self.subtools_info())
+    }
+
+    /// Show or hide subtool `index`. Not undoable.
+    pub fn set_subtool_visible(
+        &mut self,
+        index: usize,
+        visible: bool,
+    ) -> Result<SubtoolsInfo, String> {
+        if index >= self.subtools.len() {
+            return Err(format!("subtool {index} does not exist"));
+        }
+        self.subtools[index].visible = visible;
+        Ok(self.subtools_info())
+    }
+
+    /// Set the material name of subtool `index` (clay, stone, terracotta, graphite). Not undoable.
+    pub fn set_subtool_material(
+        &mut self,
+        index: usize,
+        material: &str,
+    ) -> Result<SubtoolsInfo, String> {
+        if index >= self.subtools.len() {
+            return Err(format!("subtool {index} does not exist"));
+        }
+        if !matches!(material, "clay" | "stone" | "terracotta" | "graphite") {
+            return Err(format!(
+                "unknown material '{material}' (clay, stone, terracotta, graphite)"
+            ));
+        }
+        self.subtools[index].material = material.to_owned();
+        Ok(self.subtools_info())
+    }
+
+    /// Merge subtool `source` into the active subtool and remove the source. The source's
+    /// active level is resampled to the active level's resolution when they differ; the union
+    /// is the pointwise minimum of the two fields on the active subtool's active level. Higher
+    /// levels of the active subtool are removed because their grids no longer match. Undoable.
+    pub fn merge_subtool(&mut self, source: usize) -> Result<MergeStats, String> {
+        if source >= self.subtools.len() {
+            return Err(format!(
+                "subtool {source} does not exist (subtools 0..{})",
+                self.subtools.len() - 1
+            ));
+        }
+        if source == self.active_subtool {
+            return Err("cannot merge the active subtool into itself".to_owned());
+        }
+        let (before, before_active) = self.snapshot_subtools();
+        let target_name = self.subtools[self.active_subtool].name.clone();
+        let source_name = self.subtools[source].name.clone();
+        let src_vol = self.subtools[source].levels[self.subtools[source]
+            .active_level
+            .min(self.subtools[source].levels.len() - 1)]
+        .clone();
+        let active_vol = self.levels[self.active_level].clone();
+        let source_resampled =
+            (active_vol.res - src_vol.res).abs() > 1e-4 || active_vol.origin != src_vol.origin;
+        let level = self.active_level;
+        let union = union_volumes(&active_vol, &src_vol);
+        let blocks = union.block_count();
+        let memory = union.stats().memory_bytes;
+        let before_levels: Vec<Volume> = self.levels[level..].to_vec();
+        let removed_higher = before_levels.len() - 1;
+        self.levels.truncate(level + 1);
+        self.levels[level] = union;
+        self.sync_active();
+        if removed_higher > 0 {
+            // Part of the same logical operation: keep only the subtool snapshot entry.
+        }
+        // Remove the source; adjust the active index when the source sits before it.
+        let mut new_active = self.active_subtool;
+        self.subtools.remove(source);
+        if source < new_active {
+            new_active -= 1;
+        }
+        self.subtools[new_active].levels = self.levels.clone();
+        self.subtools[new_active].active_level = self.active_level;
+        self.active_subtool = new_active;
+        self.change_subtools(
+            &format!("merge {source_name} into {target_name}"),
+            before,
+            before_active,
+            memory,
+        );
+        Ok(MergeStats {
+            source: source_name,
+            target: target_name,
+            target_res: active_vol.res,
+            source_resampled,
+            merged_active_blocks: blocks,
+            memory_bytes: memory,
+            removed_subtool: true,
+        })
+    }
+
+    /// Replace the active subtool with `kept` (one level) and add `new_volume` as a new subtool
+    /// `new_name`. Used by split by polygroup; the active subtool stays active. Undoable.
+    pub fn apply_split(
+        &mut self,
+        kept: Volume,
+        new_name: &str,
+        new_volume: Volume,
+        material: &str,
+    ) -> Result<SubtoolsInfo, String> {
+        let (before, before_active) = self.snapshot_subtools();
+        let memory = kept.stats().memory_bytes + new_volume.stats().memory_bytes;
+        let active = self.active_subtool;
+        self.subtools[active].levels = vec![kept];
+        self.subtools[active].active_level = 0;
+        self.subtools.push(SubTool {
+            name: new_name.to_owned(),
+            levels: vec![new_volume],
+            active_level: 0,
+            visible: true,
+            material: material.to_owned(),
+        });
+        self.load_active(active);
+        self.change_subtools(
+            &format!("split off {new_name}"),
+            before,
+            before_active,
+            memory,
+        );
+        Ok(self.subtools_info())
+    }
+
+    // ---------------- Polygroups and masks ----------------
+
+    /// Paint polygroup `group` (1..=255) into surface cells within `radius` of each point.
+    /// Points snap to the surface. Undoable. Returns the number of cells painted.
+    pub fn paint_group(
+        &mut self,
+        points: &[Vec3],
+        radius: f32,
+        group: u8,
+    ) -> Result<GroupStats, String> {
+        if group == 0 {
+            return Err("polygroup id must be 1 to 255 (0 means ungrouped)".to_owned());
+        }
+        if points.is_empty() {
+            return Err("polygroup stroke has no points".to_owned());
+        }
+        if !(radius.is_finite() && radius > 0.0) {
+            return Err("polygroup radius must be positive".to_owned());
+        }
+        let vol = self.levels[self.active_level].clone();
+        let mut changed: BTreeMap<BCoord, [u8; BLOCK_POINTS]> = BTreeMap::new();
+        let mut cells = 0usize;
+        for &raw in points {
+            let p = vol.snap_world(raw).unwrap_or(raw);
+            let g = vol.world_to_grid(p);
+            let r = radius * vol.res;
+            for b in vol.blocks_in_grid_sphere(g, r) {
+                let Some(data) = vol.active_block(b) else {
+                    continue;
+                };
+                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                let entry = changed.entry(b).or_insert_with(|| {
+                    *vol.group_block_at(b)
+                        .unwrap_or_else(|| Box::new([0u8; BLOCK_POINTS]))
+                });
+                for lx in 0..8i32 {
+                    for ly in 0..8i32 {
+                        for lz in 0..8i32 {
+                            let idx = li(lx, ly, lz);
+                            if data[idx].abs() > BAND {
+                                continue;
+                            }
+                            if entry[idx] == group {
+                                continue;
+                            }
+                            let gp = [base[0] + lx, base[1] + ly, base[2] + lz];
+                            let d = Vec3::new(gp[0] as f32, gp[1] as f32, gp[2] as f32) - g;
+                            if d.length_squared() <= r * r {
+                                entry[idx] = group;
+                                cells += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let blocks_changed = changed.len();
+        if blocks_changed > 0 {
+            let mut before = BlockSnapshot::default();
+            let mut after = BlockSnapshot::default();
+            let mut level = self.levels[self.active_level].clone();
+            for (b, arr) in changed {
+                before.groups.push((b, vol.group_block_at(b)));
+                let boxed = Box::new(arr);
+                after.groups.push((b, Some(boxed.clone())));
+                level.set_group_block(b, Some(boxed));
+            }
+            let lvl = self.active_level;
+            self.levels[lvl] = level;
+            self.sync_active();
+            self.push_entry(Entry::Snapshots {
+                label: format!("paint polygroup {group}"),
+                subtool: self.active_subtool,
+                level: lvl,
+                before,
+                after,
+            });
+            self.total_steps += 1;
+        }
+        Ok(GroupStats {
+            group,
+            cells,
+            blocks_changed,
+        })
+    }
+
+    /// Assign polygroup `group` to every surface cell of the active level (a region fill of
+    /// the connected surface). The seed must be near the surface and is snapped to it.
+    /// Undoable. Returns the number of cells assigned.
+    pub fn fill_group(&mut self, seed: Vec3, group: u8) -> Result<GroupStats, String> {
+        if group == 0 {
+            return Err("polygroup id must be 1 to 255 (0 means ungrouped)".to_owned());
+        }
+        let vol = self.levels[self.active_level].clone();
+        let snapped = vol
+            .snap_world(seed)
+            .ok_or_else(|| "fill group: no surface near the seed point".to_owned())?;
+        let g = vol.world_to_grid(snapped);
+        let near = vol.blocks_in_grid_sphere(g, (BAND + 2.0).sqrt() + 4.0);
+        if !near.iter().any(|b| vol.has_active(*b)) {
+            return Err("fill group: no surface near the seed point".to_owned());
+        }
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut level = vol.clone();
+        let mut cells = 0usize;
+        let mut blocks = 0usize;
+        for b in vol.active_coords() {
+            let Some(data) = vol.active_block(b) else {
+                continue;
+            };
+            let old = vol.group_block_at(b);
+            let mut arr = *old.clone().unwrap_or_else(|| Box::new([0u8; BLOCK_POINTS]));
+            let mut any = false;
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        if data[idx].abs() <= BAND && arr[idx] != group {
+                            arr[idx] = group;
+                            cells += 1;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            if any || old.is_none() {
+                // Only store blocks that hold at least one grouped cell.
+                if arr.iter().any(|&v| v != 0) {
+                    before.groups.push((b, old));
+                    after.groups.push((b, Some(Box::new(arr))));
+                    level.set_group_block(b, Some(Box::new(arr)));
+                    blocks += 1;
+                }
+            }
+        }
+        if blocks > 0 {
+            let lvl = self.active_level;
+            self.levels[lvl] = level;
+            self.sync_active();
+            self.push_entry(Entry::Snapshots {
+                label: format!("fill polygroup {group}"),
+                subtool: self.active_subtool,
+                level: lvl,
+                before,
+                after,
+            });
+            self.total_steps += 1;
+        }
+        Ok(GroupStats {
+            group,
+            cells,
+            blocks_changed: blocks,
+        })
+    }
+
+    /// Remove all polygroup labels on the active level. Undoable.
+    pub fn clear_groups(&mut self) -> Result<GroupStats, String> {
+        let vol = self.levels[self.active_level].clone();
+        let coords = vol.group_coords();
+        if coords.is_empty() {
+            return Ok(GroupStats {
+                group: 0,
+                cells: 0,
+                blocks_changed: 0,
+            });
+        }
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut level = vol.clone();
+        for b in coords {
+            before.groups.push((b, vol.group_block_at(b)));
+            after.groups.push((b, None));
+            level.set_group_block(b, None);
+        }
+        let blocks = before.groups.len();
+        let lvl = self.active_level;
+        self.levels[lvl] = level;
+        self.sync_active();
+        self.push_entry(Entry::Snapshots {
+            label: "clear polygroups".to_owned(),
+            subtool: self.active_subtool,
+            level: lvl,
+            before,
+            after,
+        });
+        self.total_steps += 1;
+        Ok(GroupStats {
+            group: 0,
+            cells: 0,
+            blocks_changed: blocks,
+        })
+    }
+
+    /// Count surface cells per polygroup on the active level, sorted by group id.
+    pub fn groups_info(&self) -> Vec<GroupInfo> {
+        let vol = &self.levels[self.active_level];
+        let mut cells: BTreeMap<u8, (usize, usize)> = BTreeMap::new();
+        for b in vol.group_coords() {
+            let Some(data) = vol.active_block(b) else {
+                continue;
+            };
+            let grp = vol.group_block_at(b).expect("group block exists");
+            let mut block_groups: BTreeMap<u8, usize> = BTreeMap::new();
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        let g = grp[idx];
+                        if g != 0 && data[idx].abs() <= BAND {
+                            *block_groups.entry(g).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            for (g, n) in block_groups {
+                let e = cells.entry(g).or_insert((0, 0));
+                e.0 += n;
+                e.1 += 1;
+            }
+        }
+        cells
+            .into_iter()
+            .map(|(group, (c, b))| GroupInfo {
+                group,
+                cells: c,
+                blocks: b,
+            })
+            .collect()
+    }
+
+    fn count_mask(vol: &Volume) -> (usize, usize) {
+        let mut cells = 0usize;
+        let coords = vol.active_coords();
+        for b in &coords {
+            if vol.mask_block_at(*b).is_none() {
+                continue;
+            }
+            let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        if vol.mask_at([base[0] + lx, base[1] + ly, base[2] + lz]) >= 128 {
+                            cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (cells, vol.mask_block_count())
+    }
+
+    fn commit_mask_change(
+        &mut self,
+        label: &str,
+        before: BlockSnapshot,
+        after: BlockSnapshot,
+        new_vol: Volume,
+    ) -> MaskStats {
+        let lvl = self.active_level;
+        self.levels[lvl] = new_vol;
+        self.sync_active();
+        let (protected_cells, mask_blocks) = Self::count_mask(&self.levels[lvl]);
+        if !(before.masks.is_empty() && after.masks.is_empty()) {
+            self.push_entry(Entry::Snapshots {
+                label: label.to_owned(),
+                subtool: self.active_subtool,
+                level: lvl,
+                before,
+                after,
+            });
+            self.total_steps += 1;
+        }
+        MaskStats {
+            action: label.to_owned(),
+            protected_cells,
+            mask_blocks,
+        }
+    }
+
+    /// Build the protection mask from polygroup `group` on the active level: cells in the group
+    /// become fully masked (255), all other cells become 0. With `invert`, every surface cell
+    /// not in `group` is masked instead. Undoable.
+    pub fn mask_by_group(&mut self, group: u8, invert: bool) -> Result<MaskStats, String> {
+        let vol = self.levels[self.active_level].clone();
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut level = vol.clone();
+        for b in vol.active_coords() {
+            let data = vol.active_block(b).expect("active");
+            let grp = vol.group_block_at(b);
+            let old = vol.mask_block_at(b);
+            let mut arr = [0u8; BLOCK_POINTS];
+            let mut any = false;
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        if data[idx].abs() > BAND {
+                            continue;
+                        }
+                        let g = grp.as_ref().map(|g| g[idx]).unwrap_or(0);
+                        let in_group = if group == 0 { g == 0 } else { g == group };
+                        let protected = if invert { !in_group } else { in_group };
+                        if protected {
+                            arr[idx] = 255;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            // Keep blocks that already had a mask (so clearing can be undone), drop empty new ones.
+            if any || old.is_some() {
+                let new = if any { Some(Box::new(arr)) } else { None };
+                before.masks.push((b, old));
+                after.masks.push((b, new.clone()));
+                level.set_mask_block(b, new);
+            }
+        }
+        Ok(self.commit_mask_change("mask by polygroup", before, after, level))
+    }
+
+    /// Grow the protection mask by `iterations` cell layers (6-neighbour dilation). Undoable.
+    pub fn grow_mask(&mut self, iterations: usize) -> Result<MaskStats, String> {
+        let iterations = iterations.clamp(1, 32);
+        let mut vol = self.levels[self.active_level].clone();
+        let coords = vol.active_coords();
+        let mut before = BlockSnapshot::default();
+        let mut after: BTreeMap<BCoord, Option<Box<[u8; BLOCK_POINTS]>>> = BTreeMap::new();
+        for b in &coords {
+            let old = vol.mask_block_at(*b);
+            // Ensure an entry is recorded even if the block had no mask before.
+            before.masks.push((*b, old.clone()));
+            after.entry(*b).or_insert(old);
+        }
+        for _ in 0..iterations {
+            let cur = vol.clone();
+            for b in &coords {
+                let data = cur.active_block(*b).expect("active");
+                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                let mut arr = [0u8; BLOCK_POINTS];
+                let mut any = false;
+                for lx in 0..8i32 {
+                    for ly in 0..8i32 {
+                        for lz in 0..8i32 {
+                            let idx = li(lx, ly, lz);
+                            if data[idx].abs() > BAND {
+                                continue;
+                            }
+                            let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                            let mut prot = cur.mask_at(p) >= 128;
+                            if !prot {
+                                for d in 0..3 {
+                                    for s in [-1i32, 1] {
+                                        let mut q = p;
+                                        q[d] += s;
+                                        if cur.mask_at(q) >= 128 {
+                                            prot = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if prot {
+                                arr[idx] = 255;
+                                any = true;
+                            }
+                        }
+                    }
+                }
+                let new = if any { Some(Box::new(arr)) } else { None };
+                vol.set_mask_block(*b, new.clone());
+                after.insert(*b, new);
+            }
+        }
+        let after_snap = BlockSnapshot {
+            blocks: Vec::new(),
+            masks: after.into_iter().collect(),
+            groups: Vec::new(),
+        };
+        Ok(self.commit_mask_change("grow mask", before, after_snap, vol))
+    }
+
+    /// Shrink the protection mask by `iterations` cell layers: a cell stays protected only when
+    /// it and all six of its neighbours are protected. Undoable.
+    pub fn shrink_mask(&mut self, iterations: usize) -> Result<MaskStats, String> {
+        let iterations = iterations.clamp(1, 32);
+        let mut vol = self.levels[self.active_level].clone();
+        let coords = vol.active_coords();
+        let mut before = BlockSnapshot::default();
+        let mut after: BTreeMap<BCoord, Option<Box<[u8; BLOCK_POINTS]>>> = BTreeMap::new();
+        for b in &coords {
+            let old = vol.mask_block_at(*b);
+            before.masks.push((*b, old.clone()));
+            after.entry(*b).or_insert(old);
+        }
+        for _ in 0..iterations {
+            let cur = vol.clone();
+            for b in &coords {
+                let data = cur.active_block(*b).expect("active");
+                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                let mut arr = [0u8; BLOCK_POINTS];
+                let mut any = false;
+                for lx in 0..8i32 {
+                    for ly in 0..8i32 {
+                        for lz in 0..8i32 {
+                            let idx = li(lx, ly, lz);
+                            if data[idx].abs() > BAND {
+                                continue;
+                            }
+                            let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                            let mut prot = cur.mask_at(p) >= 128;
+                            if prot {
+                                'nb: for d in 0..3 {
+                                    for s in [-1i32, 1] {
+                                        let mut q = p;
+                                        q[d] += s;
+                                        if cur.mask_at(q) < 128 {
+                                            prot = false;
+                                            break 'nb;
+                                        }
+                                    }
+                                }
+                            }
+                            if prot {
+                                arr[idx] = 255;
+                                any = true;
+                            }
+                        }
+                    }
+                }
+                let new = if any { Some(Box::new(arr)) } else { None };
+                vol.set_mask_block(*b, new.clone());
+                after.insert(*b, new);
+            }
+        }
+        let after_snap = BlockSnapshot {
+            blocks: Vec::new(),
+            masks: after.into_iter().collect(),
+            groups: Vec::new(),
+        };
+        Ok(self.commit_mask_change("shrink mask", before, after_snap, vol))
+    }
+
+    /// Remove every mask block on the active level. Undoable.
+    pub fn clear_mask(&mut self) -> Result<MaskStats, String> {
+        let vol = self.levels[self.active_level].clone();
+        let coords = vol.mask_coords();
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut level = vol.clone();
+        for b in coords {
+            before.masks.push((b, vol.mask_block_at(b)));
+            after.masks.push((b, None));
+            level.set_mask_block(b, None);
+        }
+        Ok(self.commit_mask_change("clear mask", before, after, level))
+    }
+
+    /// Swap protected and free surface cells on the active level. Undoable.
+    pub fn invert_mask(&mut self) -> Result<MaskStats, String> {
+        let vol = self.levels[self.active_level].clone();
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut level = vol.clone();
+        for b in vol.active_coords() {
+            let data = vol.active_block(b).expect("active");
+            let old = vol.mask_block_at(b);
+            let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+            let mut arr = [0u8; BLOCK_POINTS];
+            let mut any = false;
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        if data[idx].abs() > BAND {
+                            continue;
+                        }
+                        let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                        if vol.mask_at(p) < 128 {
+                            arr[idx] = 255;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            let new = if any { Some(Box::new(arr)) } else { None };
+            if new.is_some() || old.is_some() {
+                before.masks.push((b, old));
+                after.masks.push((b, new.clone()));
+                level.set_mask_block(b, new);
+            }
+        }
+        Ok(self.commit_mask_change("invert mask", before, after, level))
+    }
+}
+
+/// Union of two fields on `base`'s grid: `other` is resampled to `base`'s resolution and origin
+/// when needed, then every sample of a block active in either field becomes the minimum of the
+/// two fields. Deterministic.
+pub fn union_volumes(base: &Volume, other: &Volume) -> Volume {
+    let src = if (base.res - other.res).abs() < 1e-4 && base.origin == other.origin {
+        other.clone()
+    } else {
+        resample_volume_opts(other, base.res, base.origin, false)
+    };
+    let mut out = base.clone();
+    for b in src.active_coords() {
+        let Some(data) = src.block_data(b) else {
+            continue;
+        };
+        let base_p = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+        let mut merged = [0.0f32; BLOCK_POINTS];
+        for lx in 0..9i32 {
+            for ly in 0..9i32 {
+                for lz in 0..9i32 {
+                    let p = [base_p[0] + lx, base_p[1] + ly, base_p[2] + lz];
+                    let f0 = out.sample_grid_f(p);
+                    let f1 = data[li(lx, ly, lz)];
+                    merged[li(lx, ly, lz)] = f0.min(f1);
+                }
+            }
+        }
+        out.put_block(b, merged);
+    }
+    out
 }
 
 /// Build the remeshed volume for `old` with the given options. Pure and deterministic.

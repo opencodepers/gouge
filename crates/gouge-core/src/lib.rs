@@ -15,8 +15,9 @@ pub mod voxelize;
 
 pub use brush::{BrushKind, BrushParams, Falloff};
 pub use doc::{
-    LevelInfo, LevelsInfo, RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession,
-    StrokeSpec, StrokeStats, SubdivideStats, MM_PER_UNIT,
+    union_volumes, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats, MergeStats,
+    RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession, StrokeSpec, StrokeStats,
+    SubTool, SubToolInfo, SubdivideStats, SubtoolsInfo, MM_PER_UNIT,
 };
 pub use fileio::{load_doc, save_doc};
 pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};

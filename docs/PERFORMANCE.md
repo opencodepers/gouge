@@ -1,6 +1,87 @@
 # Performance
 
-This page records what was measured for v0.3.0, v0.2.0 and v0.1.0 on the same machine, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v0.4.0 on the build VM (measured 2026-12-18)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X (4 vCPUs visible), 7.9 GiB RAM, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`, `gouge 0.4.0` release binary, rustc 1.100.1. The VM is shared, so repeats differ; ranges below are three runs unless stated. Earlier releases in this file were measured in sessions where the VM reported 2 vCPU and 3.9 GiB RAM; compare ranges and orders of magnitude, not single milliseconds.
+
+### Retopology (`gouge retopo`)
+
+Each run is one CLI invocation on a saved document (includes load and process start). `--out` writes the quad-dominant OBJ/PLY. Output is deterministic: every repeat gave the same counts and positions.
+
+| Input | Target quads | Quads | Triangles | Quad % | Vertices | Mean surface distance | Max surface distance | Boundary edges | Retopo res | Extracted tris | Time (3 runs) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Sphere, res 256 (142,708 tris) | 1000 | 894 | 212 | 80.8% | 1002 | 2.3e-5 | 4.6e-5 | 0 | 15 v/unit | 2124 | 6,615 / 7,389 / 5,920 ms |
+| Sphere, res 256 | 4000 | 3580 | 840 | 81.0% | 4002 | 5e-6 | 2.3e-5 | 0 | 30 v/unit | 8604 | 1,804 / 1,946 / 2,507 ms |
+| Stone head, res 256 (750,576 tris) | 2000 | 1487 | 1026 | 59.2% | 2004 | 2.5e-5 | 4.6e-5 | 0 | 19 v/unit | 6268 | 3,660 / 4,033 / 4,460 ms |
+| Stone head, res 256 | 4000 | 3030 | 1940 | 61.0% | 4004 | 2.2e-5 | 4.6e-5 | 0 | 27 v/unit | 12,780 | 2,763 / 2,622 / 2,416 ms |
+| Stone head, res 256, 2 guide strokes | 2000 | 1486 | 1028 | 59.1% | 2004 | 2.5e-5 | 4.6e-5 | 0 | 19 v/unit | 6268 | 3,993 ms (1 run) |
+
+Surface distance is measured from retopo vertices to the active level's zero level set in world units (1 unit = 100 mm). Quad share is clearly lower on the detailed stone head than on a sphere. Retopology is a batch tool at these sizes on CPU, not interactive. The stone head itself: built at 224 v/unit in 1,541 ms; stone strokes; remesh to 256 in 826 ms; `info` load 51.0 ms and extraction 175.6 ms, 750,576 triangles, 375,290 vertices, 9,214 active blocks, 25.7 MiB, saved file 20,473,301 bytes.
+
+### Polygroups and mask operations (batch, sphere res 256, 7,232 blocks)
+
+One process, in-process `Instant` timings:
+
+| Operation | Result | Time |
+| --- | --- | --- |
+| `group_paint` (3 points, radius 0.18, group 2) | 156,853 cells, 376 blocks | 2.4 ms |
+| `mask_group` group 2 | 156,853 protected cells, 374 mask blocks | 12.8 ms |
+| `mask_grow` 1 step | 162,683 cells, 378 blocks | 550.5 ms |
+| `mask_grow` 4 steps | 186,169 cells, 455 blocks | 2,738.7 ms |
+| `mask_shrink` 1 step | 153,446 cells, 423 blocks | 120.2 ms |
+| `mask_invert` | 3,549,338 cells, 7,201 blocks | 238.6 ms |
+| `mask_group` group 2, invert | 3,545,931 cells, 7,000 blocks | 123.7 ms |
+| `mask_clear` | 0 cells, 0 blocks | 12.6 ms |
+| `group_fill` (seed on surface, group 1) | 3,702,784 cells, 7,232 blocks | 15.2 ms |
+| `mask_group` group 1 | 3,702,784 cells, 7,232 blocks | 122.3 ms |
+| `mask_invert` (after full mask) | 0 cells | 133.3 ms |
+| `mask_clear` | 0 cells | 9.2 ms |
+
+Grow and shrink walk the whole active band cell set per step, so they cost roughly 0.12 to 0.7 s per step at res 256. `group_clear` changed 7,232 blocks in one batch step.
+
+### Subtools (batch: sphere res 192, 4,144 blocks + cube res 128)
+
+| Operation | Result | Time |
+| --- | --- | --- |
+| `subtool_add` cube res 128 (`block`) | active 1, 17.1 ms | 17.1 ms |
+| `subtool_select` 0 and 1 | res 192 and 128 | 0.2 to 0.4 ms |
+| `group_paint` on sphere | 38,567 cells, 106 blocks | 1.2 ms |
+| `subtool_split` group 3 | 6,572 new triangles, 340,384 remaining, 3 subtools | 84,299.5 ms |
+| `subtool_merge` `block` into base | source resampled (128 to 192), 5,555 blocks, 2 subtools | 515.7 ms |
+| `subtool_duplicate` / `rename` / `visible` / `remove` | 3, then 2 subtools | 0.7 ms (duplicate) |
+
+Split took 84.3 s because it voxelizes two triangle soups (347k triangles at res 192) on CPU. Merging a differently resolved subtool took 0.52 s. Saving the 256 v/unit stone head with an added 64 v/unit sphere subtool gave a 28,458,433-byte file; loading and `info` took 36.7 ms load and 24.8 ms extraction. `subtool-select` is effectively free (0.2 to 0.4 ms).
+
+### Other measured v0.4.0 numbers
+
+- Quickstart batch (`new` blob 128 + `info`): 131.6 ms total; 148,324 triangles, 74,164 vertices, 1,821 blocks, 5.1 MiB; saved file 5,332,796 bytes; `info` load 51 ms and extraction 109 to 176 ms in separate CLI runs.
+- Remesh 600 to 800 v/unit on a sphere with one draw stroke (batch): sphere build, stroke 345.4 ms (1,049 blocks), remesh 4,102.1 ms (71,095 active blocks), batch total 5,316.8 ms.
+- Render with `--wireframe` on the 2500-quad retopology of the stone head (5,000 faces, 1200 x 1200, supersample 2): `render_ms` 682.5 ms, shared with the 750,576-triangle head render. Render of the 148,324-triangle blob at 64 x 64, supersample 1: 240.6 ms. Adapter: `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
+- Editor headless screenshot (`gouge-editor --screenshot`, 1440 x 900, `--demo stone`): 1.26 s wall.
+
+### v0.3.0 against v0.4.0
+
+Same VM type and llvmpipe; v0.3.0 numbers are the recorded ones from the previous section.
+
+| Scenario | v0.3.0 | v0.4.0 |
+| --- | --- | --- |
+| Remesh 600 to 800 v/unit (sphere, one stroke) | 3.79 s | 4.10 s (+8%) |
+| Editor screenshot 1440 x 900 (`--demo stone`) | 1.55 s | 1.26 s |
+| Quickstart batch (new blob 128 + info) | 0.96 s | 0.13 s |
+| Saved res 256 stone head | not recorded separately | 20,473,301 bytes |
+| Saved res 1200 sphere after stroke | 491,628,964 bytes | v3 adds mask and group bytes per block; not re-run at res 1200 in this session |
+
+The remesh difference is within the VM's run-to-run variation and the extra mask/group handling of format v3. Files grow slightly because version 3 always writes mask and group bytes for each block. Format v3, polygroups and subtools add no cost to a single-subtool brush stroke or to `info` extraction beyond the stored bytes.
+
+### v0.4.0 limits
+
+- **Retopology is quad-dominant, not loop-based.** 59% to 61% of faces were quads on the detailed stone head and 81% on a sphere; the rest are triangles. Guides and curvature steer density only.
+- **Retopology is slow on CPU at these resolutions.** 1.8 to 7.4 s per call on the VM; see the table.
+- **Split by polygroup is slow.** 84.3 s at res 192 on 347k triangles; cut edges are voxelized and blocky.
+- **Grow and shrink are per-step whole-band passes.** 0.12 to 0.7 s per step at res 256.
+- **Old limits stay open:** adaptive remesh density is not built; low-level multires propagation is slow; windowed interaction, native dialogs on a live desktop, hardware GPU timings and the macOS/Windows binaries are unverified on the VM.
 
 ## Machine
 
@@ -245,8 +326,8 @@ Triangle count grows with the square of the resolution for a closed surface. Vol
 - **Timings vary.** The VM is shared and 2 vCPU; rerun the commands above to get numbers for your own machine.
 - **Multires memory is the sum of levels and base-level strokes are slow.** A 3-level head (64, 128, 256 v/unit) uses 33.6 MiB of volume memory. A low-level stroke propagates to every higher level: a 4-dab stroke on the base took 9.1 to 10.1 s on 2 vCPU. Stroke at the top level instead when the change is fine, and at the base level only when the low form really changes; a faster propagation pass is future work.
 - **Remesh `--project` is expensive and its measured gain is small.** 5.5 times a plain remesh without smoothing and 12 to 15 times with one smoothing pass, for a 9.28e-5 to 9.27e-5 world-unit surface distance change on the test sphere. Use it when a distance-like field near the surface matters more than time.
-- **Adaptive density is not in v0.3.0.** There is one voxel size per level. The roadmap keeps it for a later release.
+- **Adaptive density is not in v0.3.0 or v0.4.0.** There is one voxel size per level. The roadmap keeps it for a later release.
 - **Quad-dominant output is partial.** 73% to 89% of faces became quads in the measurements; the remaining faces are triangles. STL stays all triangles.
 - **Decimation takes seconds on a half-million-triangle mesh.** 4.9 s for `--decimate 0.25` on 574,696 triangles on 2 vCPU, while plain OBJ writing takes 0.26 s. Decimate for delivery, not in an interactive loop.
 - **A remesh removes higher multires levels.** The undo entry keeps them, so undo restores the stack in-process; the saved file after a remesh has one level.
-- **Old v0.2.0 documents open.** Version 1 files load as one-level documents and are saved as version 2. Version 2 files need v0.3.0 or later.
+- **Old documents open.** Version 1 files load as one-level documents, version 2 files load their level stack, and both save as version 3. Version 3 files need v0.4.0 or later.

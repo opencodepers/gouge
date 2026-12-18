@@ -314,12 +314,12 @@ fn v010_files_still_load_and_history_is_not_saved() {
     assert_eq!(doc.undo_depth(), 1);
 
     let saved = bytes(&doc);
-    // Header: magic + format version 2 (multires header with one level).
+    // Header: magic + format version 3 (subtool list with one subtool and one level).
     assert_eq!(&saved[..6], &b"GOUGE\0"[..]);
-    assert_eq!(u16::from_le_bytes([saved[6], saved[7]]), 2);
+    assert_eq!(u16::from_le_bytes([saved[6], saved[7]]), 3);
 
     // A file in the old version 1 layout (single level, flat header) still opens and rewrites
-    // as version 2 with the same field.
+    // as version 3 with the same field.
     let vol = &doc.volume;
     let active = vol.active_coords();
     let masks = vol.mask_coords();
@@ -372,7 +372,7 @@ fn v010_files_still_load_and_history_is_not_saved() {
 
     // A future format version is rejected with a clear message.
     let mut future = saved.clone();
-    future[6] = 3;
+    future[6] = 4;
     let err = match fileio::from_bytes(&future) {
         Ok(_) => panic!("future format version must be rejected"),
         Err(e) => e,

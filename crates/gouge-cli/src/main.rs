@@ -7,7 +7,7 @@ use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     build_shape, load_doc, save_doc, voxelize_mesh, BrushParams, Falloff, SHAPE_NAMES,
 };
-use gouge_mesh::Mesh;
+use gouge_mesh::{Mesh, RetopoOptions};
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -48,6 +48,44 @@ enum Commands {
     SetLevel(SetLevelArgs),
     /// Delete every multires level above the active one
     DeleteHigher(LevelReadArgs),
+    /// List the subtools of a document
+    Subtools(JsonPathArgs),
+    /// Add a subtool from a built-in shape and make it active
+    SubtoolAdd(SubtoolAddArgs),
+    /// Switch the active subtool
+    SubtoolSelect(IndexArgs),
+    /// Rename a subtool
+    SubtoolRename(RenameArgs),
+    /// Show or hide a subtool
+    SubtoolVisible(VisibleArgs),
+    /// Duplicate the active subtool
+    SubtoolDuplicate(JsonPathArgs),
+    /// Remove a subtool
+    SubtoolRemove(IndexArgs),
+    /// Merge a subtool into the active subtool
+    SubtoolMerge(IndexArgs),
+    /// Split a polygroup off the active subtool into a new subtool
+    SubtoolSplit(GroupArgs),
+    /// Paint a polygroup into surface cells along points
+    GroupPaint(GroupPaintArgs),
+    /// Fill a polygroup on the whole connected surface of the active level
+    GroupFill(GroupFillArgs),
+    /// List polygroups on the active level
+    Groups(JsonPathArgs),
+    /// Remove all polygroup labels on the active level
+    GroupClear(JsonPathArgs),
+    /// Build the protection mask from a polygroup
+    MaskGroup(MaskGroupArgs),
+    /// Grow the protection mask by cell layers
+    MaskGrow(StepsArgs),
+    /// Shrink the protection mask by cell layers
+    MaskShrink(StepsArgs),
+    /// Invert the protection mask
+    MaskInvert(JsonPathArgs),
+    /// Remove every mask block
+    MaskClear(JsonPathArgs),
+    /// Build a curvature-driven quad-dominant retopology mesh from the active level
+    Retopo(RetopoArgs),
     /// Voxelize an OBJ mesh into a new .gouge document
     Import(ImportArgs),
     /// Export the extracted mesh as OBJ, PLY or STL
@@ -179,6 +217,136 @@ struct SetLevelArgs {
 }
 
 #[derive(Args, Debug)]
+struct JsonPathArgs {
+    path: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct IndexArgs {
+    path: PathBuf,
+    #[arg(long, value_name = "N")]
+    index: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SubtoolAddArgs {
+    path: PathBuf,
+    /// Starter shape: sphere, cube, head or blob
+    #[arg(long, default_value = "sphere")]
+    shape: String,
+    #[arg(long, default_value_t = 64.0)]
+    res: f32,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, default_value = "clay")]
+    material: String,
+    /// Move the new subtool in world units: "x,y,z"
+    #[arg(long)]
+    offset: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct RenameArgs {
+    path: PathBuf,
+    #[arg(long, value_name = "N")]
+    index: usize,
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct VisibleArgs {
+    path: PathBuf,
+    #[arg(long, value_name = "N")]
+    index: usize,
+    #[arg(long, action = clap::ArgAction::Set)]
+    visible: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct GroupArgs {
+    path: PathBuf,
+    #[arg(long, value_name = "G")]
+    group: u8,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct GroupPaintArgs {
+    path: PathBuf,
+    #[arg(long)]
+    points: String,
+    #[arg(long, default_value_t = 0.1)]
+    radius: f32,
+    #[arg(long, value_name = "G")]
+    group: u8,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct GroupFillArgs {
+    path: PathBuf,
+    #[arg(long)]
+    seed: String,
+    #[arg(long, value_name = "G")]
+    group: u8,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct MaskGroupArgs {
+    path: PathBuf,
+    #[arg(long, value_name = "G")]
+    group: u8,
+    #[arg(long)]
+    invert: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct StepsArgs {
+    path: PathBuf,
+    #[arg(long, default_value_t = 1)]
+    steps: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct RetopoArgs {
+    path: PathBuf,
+    /// Target quad count (50 to 500000); the result is usually 80% to 100% of this
+    #[arg(long, default_value_t = 2000)]
+    target_quads: usize,
+    /// Guide polyline "x,y,z;x,y,z" (repeatable). Guides keep vertices near them, they do not
+    /// create edge loops
+    #[arg(long)]
+    guides: Vec<String>,
+    /// Curvature weighting, 0 (uniform) to 1 (strong)
+    #[arg(long, default_value_t = 0.5)]
+    curvature: f32,
+    /// Write the quad-dominant mesh to this .obj or .ply file
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct ImportArgs {
     /// Input OBJ file
     input: PathBuf,
@@ -210,9 +378,12 @@ struct ExportArgs {
     /// QEM decimation target triangle ratio, 0.01 to 1 (for example 0.5 halves the triangles)
     #[arg(long, value_name = "RATIO")]
     decimate: Option<f32>,
-    /// Write quad-dominant faces (OBJ and PLY only; about 73% of faces become quads, STL stays triangles)
+    /// Write quad-dominant faces (OBJ and PLY only; about 73% to 89% of faces become quads, STL stays triangles)
     #[arg(long)]
     quads: bool,
+    /// Export all visible subtools merged into one mesh instead of only the active subtool
+    #[arg(long)]
+    all: bool,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -247,6 +418,12 @@ struct RenderArgs {
     /// Hide the studio floor grid
     #[arg(long)]
     no_floor: bool,
+    /// Draw the triangle edges as bright wire lines over the shaded surface
+    #[arg(long)]
+    wireframe: bool,
+    /// Render a retopology mesh of the active level with this target quad count instead of the voxel mesh
+    #[arg(long, value_name = "QUADS")]
+    retopo: Option<usize>,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -320,8 +497,10 @@ fn parse_json_points(value: &Value) -> Result<Vec<Vec3>, String> {
     Ok(out)
 }
 
-fn mesh_info_json(doc: &SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms: f64) -> Value {
+fn mesh_info_json(doc: &mut SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms: f64) -> Value {
     let stats = doc.volume.stats();
+    let subtools = doc.subtools_info();
+    let groups = doc.groups_info();
     let bounds = mesh
         .bounds()
         .map(|(lo, hi)| json!({"min": lo, "max": hi}))
@@ -338,6 +517,9 @@ fn mesh_info_json(doc: &SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms: f64
         "symmetry_x": doc.symmetry_x,
         "active_level": doc.active_level(),
         "level_count": doc.level_count(),
+        "active_subtool": doc.active_subtool(),
+        "subtools": subtools,
+        "groups": groups,
         "undo_depth": doc.undo_depth(),
         "redo_depth": doc.redo_depth(),
         "threads": gouge_core::threads::count(),
@@ -345,6 +527,7 @@ fn mesh_info_json(doc: &SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms: f64
             "active_blocks": stats.active_blocks,
             "solid_blocks": stats.solid_blocks,
             "mask_blocks": stats.mask_blocks,
+            "group_blocks": stats.group_blocks,
             "memory_bytes": stats.memory_bytes
         },
         "history_bytes": doc.history_bytes(),
@@ -384,6 +567,24 @@ fn print_info_text(info: &Value) {
         "levels: {} (active {})",
         info["level_count"], info["active_level"]
     );
+    println!(
+        "subtools: {} (active {}: {})",
+        info["subtools"]["count"],
+        info["subtools"]["active"],
+        info["subtools"]["subtools"][info["subtools"]["active"].as_u64().unwrap_or(0) as usize]
+            ["name"]
+            .as_str()
+            .unwrap_or("")
+    );
+    if let Some(gs) = info["groups"].as_array() {
+        if !gs.is_empty() {
+            let parts: Vec<String> = gs
+                .iter()
+                .map(|g| format!("{}:{} cells", g["group"], g["cells"]))
+                .collect();
+            println!("polygroups: {}", parts.join(", "));
+        }
+    }
     println!(
         "blocks: {} active, {} solid, {} mask",
         info["volume"]["active_blocks"],
@@ -461,11 +662,11 @@ fn cmd_new(args: NewArgs) -> Result<(), String> {
 }
 
 fn cmd_info(args: InfoArgs) -> Result<(), String> {
-    let (doc, load_ms) = load_doc_timed(&args.path)?;
+    let (mut doc, load_ms) = load_doc_timed(&args.path)?;
     let t = Instant::now();
     let mesh = gouge_mesh::extract_mesh(&doc.volume);
     let extraction_ms = t.elapsed().as_secs_f64() * 1000.0;
-    let info = mesh_info_json(&doc, &mesh, extraction_ms, load_ms);
+    let info = mesh_info_json(&mut doc, &mesh, extraction_ms, load_ms);
     if args.json {
         println!(
             "{}",
@@ -851,7 +1052,7 @@ fn cmd_import(args: ImportArgs) -> Result<(), String> {
 fn cmd_export(args: ExportArgs) -> Result<(), String> {
     let doc = load_doc(&args.path)?;
     let t = Instant::now();
-    let mesh = gouge_mesh::extract_mesh(&doc.volume);
+    let mesh = gouge_mesh::extract_doc_mesh(&doc, args.all);
     let extraction_ms = t.elapsed().as_secs_f64() * 1000.0;
     let format = match args.format {
         Some(f) => f.to_ascii_lowercase(),
@@ -878,6 +1079,7 @@ fn cmd_export(args: ExportArgs) -> Result<(), String> {
         "vertices": outcome.vertices,
         "quads": outcome.quads,
         "decimate": args.decimate,
+        "all_subtools": args.all,
         "extraction_ms": extraction_ms,
         "write_ms": write_ms
     });
@@ -916,6 +1118,377 @@ fn cmd_export(args: ExportArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn json_out(v: &Value, json: bool, text: impl FnOnce()) -> Result<(), String> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(v).map_err(|e| e.to_string())?
+        );
+    } else {
+        text();
+    }
+    Ok(())
+}
+
+fn subtools_value(doc: &mut SculptDoc) -> Value {
+    serde_json::to_value(doc.subtools_info()).unwrap_or(Value::Null)
+}
+
+fn print_subtools_text(v: &Value) {
+    println!("subtools: {} (active {})", v["count"], v["active"]);
+    if let Some(list) = v["subtools"].as_array() {
+        for st in list {
+            println!(
+                "  [{}] {}  res={} levels={} (active {}) visible={} material={} blocks={} memory={:.1} MiB{}",
+                st["index"],
+                st["name"].as_str().unwrap_or(""),
+                st["res"],
+                st["level_count"],
+                st["active_level"],
+                st["visible"],
+                st["material"].as_str().unwrap_or(""),
+                st["active_blocks"],
+                st["memory_bytes"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0),
+                if st["active"].as_bool().unwrap_or(false) { "  <- active" } else { "" }
+            );
+        }
+    }
+}
+
+fn save_after(doc: &SculptDoc, path: &Path) -> Result<u64, String> {
+    save_doc(doc, path)
+}
+
+fn cmd_subtools(args: JsonPathArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let v = subtools_value(&mut doc);
+    json_out(&v, args.json, || print_subtools_text(&v))
+}
+
+fn cmd_subtool_add(args: SubtoolAddArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let mut vol = build_shape(&args.shape, args.res)?;
+    if let Some(off) = &args.offset {
+        let o = parse_points(off)?;
+        let o = *o.first().ok_or("offset is missing")?;
+        vol.origin -= o;
+    }
+    let name = args
+        .name
+        .unwrap_or_else(|| format!("subtool {}", doc.subtools_info().count));
+    let info = doc.add_subtool(&name, vol, &args.material)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "Added subtool '{}' at {} voxels/unit and made it active",
+            name, args.res
+        );
+        print_subtools_text(&v);
+    })
+}
+
+fn cmd_subtool_select(args: IndexArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.switch_subtool(args.index)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || print_subtools_text(&v))
+}
+
+fn cmd_subtool_rename(args: RenameArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.rename_subtool(args.index, &args.name)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || print_subtools_text(&v))
+}
+
+fn cmd_subtool_visible(args: VisibleArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.set_subtool_visible(args.index, args.visible)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || print_subtools_text(&v))
+}
+
+fn cmd_subtool_duplicate(args: JsonPathArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.duplicate_subtool()?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || print_subtools_text(&v))
+}
+
+fn cmd_subtool_remove(args: IndexArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.remove_subtool(args.index)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || print_subtools_text(&v))
+}
+
+fn cmd_subtool_merge(args: IndexArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.merge_subtool(args.index)?;
+    save_after(&doc, &args.path)?;
+    let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    v["subtools"] = subtools_value(&mut doc);
+    json_out(&v, args.json, || {
+        println!(
+            "Merged '{}' into '{}': res {:.0} v/unit (source resampled: {}), {} active blocks, {:.1} MiB",
+            stats.source,
+            stats.target,
+            stats.target_res,
+            stats.source_resampled,
+            stats.merged_active_blocks,
+            stats.memory_bytes as f64 / (1024.0 * 1024.0)
+        );
+        print_subtools_text(&v["subtools"]);
+    })
+}
+
+fn cmd_subtool_split(args: GroupArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let res = gouge_mesh::split_by_polygroup(&mut doc, args.group)?;
+    save_after(&doc, &args.path)?;
+    let mut v = json!({
+        "group": res.group,
+        "new_subtool": res.new_subtool,
+        "new_triangles": res.new_triangles,
+        "remaining_triangles": res.remaining_triangles
+    });
+    v["subtools"] = subtools_value(&mut doc);
+    json_out(&v, args.json, || {
+        println!(
+            "Split polygroup {} into '{}': {} triangles split off, {} triangles remain in the source",
+            res.group, res.new_subtool, res.new_triangles, res.remaining_triangles
+        );
+        print_subtools_text(&v["subtools"]);
+    })
+}
+
+fn cmd_group_paint(args: GroupPaintArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let pts = parse_points(&args.points)?;
+    let stats = doc.paint_group(&pts, args.radius, args.group)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "Painted polygroup {}: {} cells, {} blocks changed",
+            stats.group, stats.cells, stats.blocks_changed
+        );
+    })
+}
+
+fn cmd_group_fill(args: GroupFillArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let pts = parse_points(&args.seed)?;
+    let seed = *pts.first().ok_or("seed point is missing")?;
+    let stats = doc.fill_group(seed, args.group)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "Filled polygroup {}: {} cells, {} blocks changed",
+            stats.group, stats.cells, stats.blocks_changed
+        );
+    })
+}
+
+fn cmd_groups(args: JsonPathArgs) -> Result<(), String> {
+    let doc = load_doc(&args.path)?;
+    let v = json!({ "groups": doc.groups_info(), "active_level": doc.active_level() });
+    json_out(&v, args.json, || {
+        let list = v["groups"].as_array().cloned().unwrap_or_default();
+        if list.is_empty() {
+            println!("no polygroups on the active level");
+        }
+        for g in list {
+            println!(
+                "  polygroup {}: {} cells in {} blocks",
+                g["group"], g["cells"], g["blocks"]
+            );
+        }
+    })
+}
+
+fn cmd_group_clear(args: JsonPathArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.clear_groups()?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "Cleared polygroups: {} blocks changed",
+            stats.blocks_changed
+        );
+    })
+}
+
+fn cmd_mask_group(args: MaskGroupArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.mask_by_group(args.group, args.invert)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "{}: {} protected cells, {} mask blocks",
+            stats.action, stats.protected_cells, stats.mask_blocks
+        );
+    })
+}
+
+fn cmd_mask_grow(args: StepsArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.grow_mask(args.steps)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "grow mask ({} steps): {} protected cells, {} mask blocks",
+            args.steps, stats.protected_cells, stats.mask_blocks
+        );
+    })
+}
+
+fn cmd_mask_shrink(args: StepsArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.shrink_mask(args.steps)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "shrink mask ({} steps): {} protected cells, {} mask blocks",
+            args.steps, stats.protected_cells, stats.mask_blocks
+        );
+    })
+}
+
+fn cmd_mask_invert(args: JsonPathArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.invert_mask()?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "invert mask: {} protected cells, {} mask blocks",
+            stats.protected_cells, stats.mask_blocks
+        );
+    })
+}
+
+fn cmd_mask_clear(args: JsonPathArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.clear_mask()?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "clear mask: {} protected cells, {} mask blocks",
+            stats.protected_cells, stats.mask_blocks
+        );
+    })
+}
+
+fn parse_guides(list: &[String]) -> Result<Vec<Vec<[f32; 3]>>, String> {
+    let mut out = Vec::new();
+    for text in list {
+        let pts = parse_points(text)?;
+        if pts.len() >= 2 {
+            out.push(pts.iter().map(|p| p.to_array()).collect());
+        }
+    }
+    Ok(out)
+}
+
+/// Run retopology on the active level and return the JSON stats and mesh.
+fn run_retopo(
+    doc: &SculptDoc,
+    opts: &RetopoOptions,
+) -> Result<(gouge_mesh::RetopoResult, f64), String> {
+    let t = Instant::now();
+    let res = gouge_mesh::retopo_volume(&doc.volume, opts)?;
+    Ok((res, t.elapsed().as_secs_f64() * 1000.0))
+}
+
+fn retopo_json(res: &gouge_mesh::RetopoResult, ms: f64, out: Option<&Path>) -> Value {
+    let st = &res.stats;
+    json!({
+        "target_quads": st.target_quads,
+        "quads": st.quads,
+        "triangles": st.triangles,
+        "faces": st.faces,
+        "quad_percent": st.quad_percent,
+        "vertices": st.vertices,
+        "source_res": st.source_res,
+        "retopo_res": st.retopo_res,
+        "extracted_triangles": st.extracted_triangles,
+        "mean_surface_distance": st.mean_surface_distance,
+        "max_surface_distance": st.max_surface_distance,
+        "boundary_edges": st.boundary_edges,
+        "guides": st.guides,
+        "curvature": st.curvature,
+        "ms": ms,
+        "output": out.map(|p| p.display().to_string())
+    })
+}
+
+fn cmd_retopo(args: RetopoArgs) -> Result<(), String> {
+    let (doc, load_ms) = load_doc_timed(&args.path)?;
+    let opts = RetopoOptions {
+        target_quads: args.target_quads,
+        guides: parse_guides(&args.guides)?,
+        curvature: args.curvature,
+    };
+    let (res, ms) = run_retopo(&doc, &opts)?;
+    if let Some(out) = &args.out {
+        let fmt = out
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        match fmt.as_str() {
+            "obj" => {
+                gouge_mesh::write_obj_quads(out, &res.mesh, true, true)?;
+            }
+            "ply" => {
+                gouge_mesh::write_ply_quads(out, &res.mesh, true)?;
+            }
+            _ => return Err("retopo --out must end in .obj or .ply".to_owned()),
+        }
+    }
+    let mut v = retopo_json(&res, ms, args.out.as_deref());
+    v["load_ms"] = json!(load_ms);
+    json_out(&v, args.json, || {
+        println!(
+            "retopo: {} quads + {} triangles = {} faces ({:.1}% quads), {} vertices, target {} quads",
+            v["quads"], v["triangles"], v["faces"], v["quad_percent"].as_f64().unwrap_or(0.0), v["vertices"], v["target_quads"]
+        );
+        println!(
+            "surface distance to active level: mean {:.6}, max {:.6} world units; boundary edges {}; guides {}",
+            v["mean_surface_distance"].as_f64().unwrap_or(0.0),
+            v["max_surface_distance"].as_f64().unwrap_or(0.0),
+            v["boundary_edges"],
+            v["guides"]
+        );
+        println!(
+            "resolution {:.0} -> retopo {:.0} v/unit, extracted {} triangles, {} ms",
+            v["source_res"].as_f64().unwrap_or(0.0),
+            v["retopo_res"].as_f64().unwrap_or(0.0),
+            v["extracted_triangles"],
+            v["ms"].as_f64().unwrap_or(0.0)
+        );
+        if let Some(out) = &args.out {
+            println!(
+                "wrote {} ({})",
+                out.display(),
+                v["output"].as_str().unwrap_or("")
+            );
+        }
+    })
+}
+
 struct RenderOutcome {
     json: Value,
 }
@@ -924,7 +1497,19 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
     let material = Material::parse(&args.material)
         .ok_or_else(|| format!("unknown material '{}'", args.material))?;
     let t = Instant::now();
-    let mesh = gouge_mesh::extract_mesh(&doc.volume);
+    let mesh = if let Some(target) = args.retopo {
+        gouge_mesh::retopo_volume(
+            &doc.volume,
+            &RetopoOptions {
+                target_quads: target,
+                guides: Vec::new(),
+                curvature: 0.5,
+            },
+        )?
+        .mesh
+    } else {
+        gouge_mesh::extract_doc_mesh(doc, true)
+    };
     let extraction_ms = t.elapsed().as_secs_f64() * 1000.0;
     let mut settings = RenderSettings {
         width: args.width,
@@ -932,6 +1517,7 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
         material,
         show_floor: !args.no_floor,
         supersample: args.supersample.clamp(1, 3),
+        wireframe: args.wireframe,
         ..RenderSettings::default()
     };
     let mut camera = Camera::default();
@@ -967,6 +1553,7 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
             "width": settings.width,
             "height": settings.height,
             "supersample": settings.supersample,
+            "wireframe": settings.wireframe,
             "material": material.name(),
             "triangles": mesh.triangle_count(),
             "vertices": mesh.vertex_count(),
@@ -1250,6 +1837,246 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     d.level_resolutions()
                 );
             }
+            "subtool_add" | "subtool_duplicate" | "subtool_remove" | "subtool_select"
+            | "subtool_rename" | "subtool_visible" | "subtool_merge" | "subtool_split"
+            | "group_paint" | "group_fill" | "group_clear" | "mask_group" | "mask_grow"
+            | "mask_shrink" | "mask_invert" | "mask_clear" | "retopo" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let t = Instant::now();
+                match cmd {
+                    "subtool_add" => {
+                        let shape = step
+                            .get("shape")
+                            .and_then(Value::as_str)
+                            .unwrap_or("sphere");
+                        let res = step.get("res").and_then(Value::as_f64).unwrap_or(64.0) as f32;
+                        let mut vol = build_shape(shape, res).map_err(step_no)?;
+                        if let Some(arr) = step.get("offset").and_then(Value::as_array) {
+                            if arr.len() == 3 {
+                                vol.origin -= Vec3::new(
+                                    arr[0].as_f64().unwrap_or(0.0) as f32,
+                                    arr[1].as_f64().unwrap_or(0.0) as f32,
+                                    arr[2].as_f64().unwrap_or(0.0) as f32,
+                                );
+                            }
+                        }
+                        let name = step
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("subtool {}", d.subtools_info().count));
+                        let material = step
+                            .get("material")
+                            .and_then(Value::as_str)
+                            .unwrap_or("clay");
+                        d.add_subtool(&name, vol, material).map_err(step_no)?;
+                        println!(
+                            "[{index}] subtool_add shape={shape} res={res} name='{name}' active={} ms={:.1}",
+                            d.active_subtool(),
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "subtool_duplicate" => {
+                        d.duplicate_subtool().map_err(step_no)?;
+                        println!(
+                            "[{index}] subtool_duplicate active={} ms={:.1}",
+                            d.active_subtool(),
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "subtool_remove" => {
+                        let idx = step.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        d.remove_subtool(idx).map_err(step_no)?;
+                        println!(
+                            "[{index}] subtool_remove index={idx} active={}",
+                            d.active_subtool()
+                        );
+                    }
+                    "subtool_select" => {
+                        let idx = step.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        d.switch_subtool(idx).map_err(step_no)?;
+                        println!(
+                            "[{index}] subtool_select index={idx} res={} ms={:.1}",
+                            d.volume.res,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "subtool_rename" => {
+                        let idx = step.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let name = step
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| step_no("\"name\" is required".to_owned()))?;
+                        d.rename_subtool(idx, name).map_err(step_no)?;
+                        println!("[{index}] subtool_rename index={idx} name='{name}'");
+                    }
+                    "subtool_visible" => {
+                        let idx = step.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let v = step.get("visible").and_then(Value::as_bool).unwrap_or(true);
+                        d.set_subtool_visible(idx, v).map_err(step_no)?;
+                        println!("[{index}] subtool_visible index={idx} visible={v}");
+                    }
+                    "subtool_merge" => {
+                        let idx = step.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let st = d.merge_subtool(idx).map_err(step_no)?;
+                        println!(
+                            "[{index}] subtool_merge source='{}' target='{}' res={} resampled={} blocks={} subtools={} ms={:.1}",
+                            st.source,
+                            st.target,
+                            st.target_res,
+                            st.source_resampled,
+                            st.merged_active_blocks,
+                            d.subtools_info().count,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "subtool_split" => {
+                        let g = step.get("group").and_then(Value::as_u64).unwrap_or(1) as u8;
+                        let r = gouge_mesh::split_by_polygroup(d, g).map_err(step_no)?;
+                        println!(
+                            "[{index}] subtool_split group={} new='{}' new_tris={} remaining_tris={} subtools={} ms={:.1}",
+                            r.group,
+                            r.new_subtool,
+                            r.new_triangles,
+                            r.remaining_triangles,
+                            d.subtools_info().count,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "group_paint" => {
+                        let pts =
+                            parse_json_points(step.get("points").ok_or("`points` is required")?)
+                                .map_err(step_no)?;
+                        let radius =
+                            step.get("radius").and_then(Value::as_f64).unwrap_or(0.1) as f32;
+                        let g = step.get("group").and_then(Value::as_u64).unwrap_or(1) as u8;
+                        let st = d.paint_group(&pts, radius, g).map_err(step_no)?;
+                        println!(
+                            "[{index}] group_paint group={} cells={} blocks={} ms={:.1}",
+                            st.group,
+                            st.cells,
+                            st.blocks_changed,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "group_fill" => {
+                        let pts = parse_json_points(step.get("seed").ok_or("`seed` is required")?)
+                            .map_err(step_no)?;
+                        let seed = *pts
+                            .first()
+                            .ok_or_else(|| step_no("seed is empty".to_owned()))?;
+                        let g = step.get("group").and_then(Value::as_u64).unwrap_or(1) as u8;
+                        let st = d.fill_group(seed, g).map_err(step_no)?;
+                        println!(
+                            "[{index}] group_fill group={} cells={} blocks={} ms={:.1}",
+                            st.group,
+                            st.cells,
+                            st.blocks_changed,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "group_clear" => {
+                        let st = d.clear_groups().map_err(step_no)?;
+                        println!("[{index}] group_clear blocks={}", st.blocks_changed);
+                    }
+                    "mask_group" => {
+                        let g = step.get("group").and_then(Value::as_u64).unwrap_or(1) as u8;
+                        let inv = step.get("invert").and_then(Value::as_bool).unwrap_or(false);
+                        let st = d.mask_by_group(g, inv).map_err(step_no)?;
+                        println!(
+                            "[{index}] mask_group group={} invert={} protected_cells={} mask_blocks={} ms={:.1}",
+                            g,
+                            inv,
+                            st.protected_cells,
+                            st.mask_blocks,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "mask_grow" | "mask_shrink" => {
+                        let steps = step.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize;
+                        let st = if cmd == "mask_grow" {
+                            d.grow_mask(steps)
+                        } else {
+                            d.shrink_mask(steps)
+                        }
+                        .map_err(step_no)?;
+                        println!(
+                            "[{index}] {cmd} steps={steps} protected_cells={} mask_blocks={} ms={:.1}",
+                            st.protected_cells,
+                            st.mask_blocks,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "mask_invert" => {
+                        let st = d.invert_mask().map_err(step_no)?;
+                        println!(
+                            "[{index}] mask_invert protected_cells={} mask_blocks={} ms={:.1}",
+                            st.protected_cells,
+                            st.mask_blocks,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "mask_clear" => {
+                        let st = d.clear_mask().map_err(step_no)?;
+                        println!(
+                            "[{index}] mask_clear protected_cells={} mask_blocks={} ms={:.1}",
+                            st.protected_cells,
+                            st.mask_blocks,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "retopo" => {
+                        let opts = RetopoOptions {
+                            target_quads: step
+                                .get("target_quads")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(2000) as usize,
+                            guides: Vec::new(),
+                            curvature: step.get("curvature").and_then(Value::as_f64).unwrap_or(0.5)
+                                as f32,
+                        };
+                        let (res, ms) = run_retopo(d, &opts).map_err(step_no)?;
+                        if let Some(out) = step.get("out").and_then(Value::as_str) {
+                            let full = resolve(out);
+                            let fmt = full
+                                .extension()
+                                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                                .unwrap_or_default();
+                            match fmt.as_str() {
+                                "obj" => gouge_mesh::write_obj_quads(&full, &res.mesh, true, true)
+                                    .map_err(step_no)?,
+                                "ply" => gouge_mesh::write_ply_quads(&full, &res.mesh, true)
+                                    .map_err(step_no)?,
+                                _ => {
+                                    return Err(step_no(
+                                        "retopo out must be .obj or .ply".to_owned(),
+                                    ))
+                                }
+                            };
+                        }
+                        let st = &res.stats;
+                        println!(
+                            "[{index}] retopo quads={} triangles={} faces={} quad_percent={:.1} vertices={} target={} mean_dist={:.6} max_dist={:.6} boundary_edges={} ms={:.1}",
+                            st.quads,
+                            st.triangles,
+                            st.faces,
+                            st.quad_percent,
+                            st.vertices,
+                            st.target_quads,
+                            st.mean_surface_distance,
+                            st.max_surface_distance,
+                            st.boundary_edges,
+                            ms
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+            }
             "history_budget" => {
                 let d = doc
                     .as_mut()
@@ -1352,7 +2179,10 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .unwrap_or_default(),
                 };
                 let t = Instant::now();
-                let mesh = gouge_mesh::extract_mesh(&d.volume);
+                let mesh = gouge_mesh::extract_doc_mesh(
+                    d,
+                    step.get("all").and_then(Value::as_bool).unwrap_or(false),
+                );
                 let opts = gouge_mcp::ExportOptions {
                     normals: true,
                     decimate: step
@@ -1375,19 +2205,22 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
             }
             "info" => {
                 let d = doc
-                    .as_ref()
+                    .as_mut()
                     .ok_or_else(|| step_no("no document open".to_owned()))?;
                 let t = Instant::now();
                 let mesh = gouge_mesh::extract_mesh(&d.volume);
                 let info = mesh_info_json(d, &mesh, t.elapsed().as_secs_f64() * 1000.0, 0.0);
                 if step.get("print").and_then(Value::as_bool).unwrap_or(true) {
                     println!(
-                        "[{index}] info triangles={} vertices={} res={} active_blocks={} memory={:.1} MiB",
+                        "[{index}] info triangles={} vertices={} res={} active_blocks={} memory={:.1} MiB subtool={} subtools={} groups={}",
                         info["triangles"],
                         info["vertices"],
                         info["resolution"],
                         info["volume"]["active_blocks"],
-                        info["volume"]["memory_bytes"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0)
+                        info["volume"]["memory_bytes"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0),
+                        info["active_subtool"],
+                        info["subtools"]["count"],
+                        info["groups"].as_array().map(|a| a.len()).unwrap_or(0)
                     );
                 }
             }
@@ -1417,6 +2250,11 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .to_owned(),
                     supersample: step.get("supersample").and_then(Value::as_u64).unwrap_or(2)
                         as u32,
+                    wireframe: step
+                        .get("wireframe")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    retopo: None,
                     no_floor: !step
                         .get("show_floor")
                         .and_then(Value::as_bool)
@@ -1497,6 +2335,25 @@ fn main() {
         Commands::Levels(a) => cmd_levels(a),
         Commands::SetLevel(a) => cmd_set_level(a),
         Commands::DeleteHigher(a) => cmd_delete_higher(a),
+        Commands::Subtools(a) => cmd_subtools(a),
+        Commands::SubtoolAdd(a) => cmd_subtool_add(a),
+        Commands::SubtoolSelect(a) => cmd_subtool_select(a),
+        Commands::SubtoolRename(a) => cmd_subtool_rename(a),
+        Commands::SubtoolVisible(a) => cmd_subtool_visible(a),
+        Commands::SubtoolDuplicate(a) => cmd_subtool_duplicate(a),
+        Commands::SubtoolRemove(a) => cmd_subtool_remove(a),
+        Commands::SubtoolMerge(a) => cmd_subtool_merge(a),
+        Commands::SubtoolSplit(a) => cmd_subtool_split(a),
+        Commands::GroupPaint(a) => cmd_group_paint(a),
+        Commands::GroupFill(a) => cmd_group_fill(a),
+        Commands::Groups(a) => cmd_groups(a),
+        Commands::GroupClear(a) => cmd_group_clear(a),
+        Commands::MaskGroup(a) => cmd_mask_group(a),
+        Commands::MaskGrow(a) => cmd_mask_grow(a),
+        Commands::MaskShrink(a) => cmd_mask_shrink(a),
+        Commands::MaskInvert(a) => cmd_mask_invert(a),
+        Commands::MaskClear(a) => cmd_mask_clear(a),
+        Commands::Retopo(a) => cmd_retopo(a),
         Commands::Import(a) => cmd_import(a),
         Commands::Export(a) => cmd_export(a),
         Commands::Render(a) => cmd_render(a),

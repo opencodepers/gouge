@@ -29,7 +29,7 @@ Global options:
 
 Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. Errors go to stderr as `error: <message>`.
 
-`gouge --version` prints `gouge 0.3.0`.
+`gouge --version` prints `gouge 0.4.0`.
 
 ## World space and the `.gouge` format
 
@@ -38,7 +38,7 @@ Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. E
 - One world unit is 100 mm (`mm_per_unit: 100`). A voxel at resolution 224 is 100 / 224 = 0.446 mm; a 2 mm voxel target equals 50 voxels per unit.
 - Field edits, remesh resampling and mesh extraction run on several threads (`--threads N` or `GOUGE_THREADS=N`). The result never depends on the thread count: the same input gives byte-identical output with 1 or 8 threads.
 - Brush radius is in world units. Points passed to a stroke snap onto the nearest surface; points further than the active band from the surface are ignored.
-- A `.gouge` file (format version 2) stores the multires level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask blocks (`u8`), solid z-ranges per block column, resolution and origin, plus the document name, symmetry flag and active level. Version 1 files (v0.1.0 and v0.2.0) still open and become one-level documents. Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh.
+- A `.gouge` file (format version 3) stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask blocks (`u8`), solid z-ranges per block column, resolution and origin, plus the document name, symmetry flag, active subtool, and for each subtool its name, visibility, material and active level; mask and polygroup bytes are stored per block per level. Version 1 files (v0.1.0 and v0.2.0) still open and become one-level documents. Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh.
 - Files are deterministic: the same shape and resolution produce byte-identical files.
 
 ## `gouge new`
@@ -350,6 +350,39 @@ Runs steps in order inside one process, so undo history spans steps. Relative pa
 | `note`, `echo` | `text` | Prints the text |
 
 Every step prints one line `[n] ...` so a batch log reads like a transcript. Batch scripts do not have `--json`.
+
+
+## Topology commands (v0.4.0)
+
+### `gouge retopo <PATH> --target-quads N [--guides "x,y,z;x,y,z"]... [--curvature 0..1] [--out FILE.obj|.ply] [--json]`
+
+Builds a curvature- and guide-weighted quad-dominant retopology mesh from the active level. It does not modify the document. `--target-quads` is 50 to 500000 (default 2000); the quad count lands near the target (about 80% of it on a sphere, 59% to 61% on a detailed stone head). Guide polylines keep vertices near them (density steer only, no edge loops). JSON fields: `target_quads`, `quads`, `triangles`, `faces`, `quad_percent`, `vertices`, `source_res`, `retopo_res`, `extracted_triangles`, `mean_surface_distance`, `max_surface_distance`, `boundary_edges`, `guides`, `curvature`, `ms`, `output`, `load_ms`.
+
+### Polygroups and masks
+
+- `gouge group-paint <PATH> --points "x,y,z;x,y,z" --radius R --group 1..255 [--json]`: paint the group on band cells within the radius around the points.
+- `gouge group-fill <PATH> --seed "x,y,z" --group G [--json]`: fill the whole surface of the active level; the seed must be within one cell of the surface. It does not stop at painted borders.
+- `gouge groups <PATH> [--json]`: list groups on the active level (`group`, `cells`, `blocks`).
+- `gouge group-clear <PATH> [--json]`.
+- `gouge mask-group <PATH> --group G [--invert] [--json]`: mask = group cells (or the inverse).
+- `gouge mask-grow <PATH> --steps N [--json]`, `mask-shrink <PATH> --steps N`, `mask-invert <PATH>`, `mask-clear <PATH>`.
+Each mutating command saves the document. Mask JSON: `action`, `protected_cells`, `mask_blocks`. Group JSON: `group`, `cells`, `blocks_changed`.
+
+### Subtools
+
+- `gouge subtools <PATH> [--json]`: list subtools (`index`, `name`, `res`, `active_level`, `level_count`, `visible`, `material`, `active_blocks`, `memory_bytes`, `active`), plus `active` and `count`.
+- `gouge subtool-add <PATH> --shape sphere| cube|head|blob --res R [--name N] [--material clay|stone|terracotta|graphite] [--offset "x,y,z"] [--json]`: add from a built-in shape and make it active. `--offset` moves the new subtool in world units.
+- `gouge subtool-select <PATH> --index N`, `subtool-rename <PATH> --index N --name NEW`, `subtool-visible <PATH> --index N --visible true|false`.
+- `gouge subtool-duplicate <PATH>` (copy named `<name> copy`, becomes active), `subtool-remove <PATH> --index N` (the last one cannot be removed).
+- `gouge subtool-merge <PATH> --index N [--json]`: merge subtool N into the active subtool (boolean union on the active level, pointwise minimum). The source is resampled when its resolution or origin differs; the active subtool's higher levels are dropped. JSON adds `source`, `target`, `target_res`, `source_resampled`, `merged_active_blocks`, `memory_bytes`, `removed_subtool`.
+- `gouge subtool-split <PATH> --group G [--json]`: split the polygroup off the active subtool into a new subtool `<name> · group <id>`. Both parts are voxelized at the active resolution, become single-level and lose higher levels, masks and polygroups; the cut edge is blocky. JSON: `group`, `new_subtool`, `new_triangles`, `remaining_triangles`, `subtools`.
+
+### Export, render and batch changes
+
+- `export ... --all`: merge all visible subtools into one mesh instead of exporting only the active subtool. `--decimate` and `--quads` apply to the merged mesh. JSON adds `all_subtools`.
+- `render ... --wireframe`: overlay triangle edges as bright lines. `render ... --retopo N`: render a retopology mesh of the active level with target N instead of the voxel mesh. Render uses all visible subtools merged.
+- `info` adds `active_subtool`, `subtools` (same shape as `subtools --json`), `groups`, and `volume.group_blocks`.
+- Batch steps: `retopo` (`target_quads`, `curvature`, `out`), `group_paint` (`points`, `radius`, `group`), `group_fill` (`seed`, `group`), `group_clear`, `mask_group` (`group`, `invert`), `mask_grow` / `mask_shrink` (`steps`), `mask_invert`, `mask_clear`, `subtool_add` (`shape`, `res`, `name`, `material`, `offset`), `subtool_select` (`index`), `subtool_rename` (`index`, `name`), `subtool_visible` (`index`, `visible`), `subtool_duplicate`, `subtool_remove` (`index`), `subtool_merge` (`index`), `subtool_split` (`group`), and `export` accepts `all`; `render` accepts `wireframe`.
 
 ## `gouge mcp`
 

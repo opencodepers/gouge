@@ -47,6 +47,25 @@ pub fn tool_names() -> Vec<&'static str> {
         "export_mesh",
         "render_viewport",
         "list_brushes",
+        "retopo",
+        "paint_polygroup",
+        "fill_polygroup",
+        "polygroups",
+        "clear_polygroups",
+        "mask_by_polygroup",
+        "grow_mask",
+        "shrink_mask",
+        "invert_mask",
+        "clear_mask",
+        "list_subtools",
+        "add_subtool",
+        "select_subtool",
+        "rename_subtool",
+        "set_subtool_visible",
+        "duplicate_subtool",
+        "remove_subtool",
+        "merge_subtool",
+        "split_subtool",
     ]
 }
 
@@ -54,7 +73,7 @@ pub fn tool_names() -> Vec<&'static str> {
 pub fn tool_definitions() -> Value {
     let brush_enum = BrushKind::ALL.iter().map(|b| b.name()).collect::<Vec<_>>();
     let falloff_enum = Falloff::ALL.iter().map(|f| f.name()).collect::<Vec<_>>();
-    json!([
+    let mut tools = json!([
         {
             "name": "create_document",
             "description": "Create a new sculpt document from a built-in starter shape. Saves it to disk when `path` is given.",
@@ -248,7 +267,147 @@ pub fn tool_definitions() -> Value {
             "description": "List the available brushes, falloff curves and starter shape names.",
             "inputSchema": {"type": "object", "properties": {}}
         }
-    ])
+    ]);
+    let more = json!([
+        {
+            "name": "retopo",
+            "description": "Build a quad-dominant retopology mesh from the active level. Curvature-weighted QEM collapse steers triangles toward curved areas; guides keep vertices near the guide polylines (density steer only, no explicit edge loops). Reports quad count and percentage, surface distance to the active level, and open boundary edges. Deterministic. Optional `out` writes OBJ or PLY.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_quads": {"type": "integer", "minimum": 50, "maximum": 500000, "default": 2000},
+                    "guides": {"type": "array", "description": "Guide polylines, each an array of [x,y,z] points or a \"x,y,z;x,y,z\" string.", "items": {"type": "string"}},
+                    "curvature": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.5, "description": "Curvature weighting: 0 uniform, 1 strong."},
+                    "out": {"type": "string", "description": "Optional .obj or .ply file to write the retopology mesh to."}
+                }
+            }
+        },
+        {
+            "name": "paint_polygroup",
+            "description": "Paint a polygroup (1..255) into the surface cells of the active level in a sphere around each point. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                    "points_text": {"type": "string", "description": "Alternative to points: \"x,y,z;x,y,z\"."},
+                    "radius": {"type": "number", "default": 0.1},
+                    "group": {"type": "integer", "minimum": 1, "maximum": 255, "default": 1}
+                }
+            }
+        },
+        {
+            "name": "fill_polygroup",
+            "description": "Fill every surface cell of the active level with a polygroup (1..255). The seed point must be within one cell of the surface. It does not stop at painted polygroup borders. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seed": {"type": "array", "items": {"type": "number"}},
+                    "seed_text": {"type": "string"},
+                    "group": {"type": "integer", "minimum": 1, "maximum": 255, "default": 1}
+                }
+            }
+        },
+        {
+            "name": "polygroups",
+            "description": "List the polygroups on the active level: id, surface cell count and block count.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "clear_polygroups",
+            "description": "Remove all polygroup labels on the active level. Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "mask_by_polygroup",
+            "description": "Set the protection mask from a polygroup: surface cells of that group become protected (255), all other cells 0. `invert` flips the result. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group": {"type": "integer", "minimum": 1, "maximum": 255},
+                    "invert": {"type": "boolean", "default": false}
+                },
+                "required": ["group"]
+            }
+        },
+        {
+            "name": "grow_mask",
+            "description": "Grow the protection mask by cell layers (6-neighbour dilation). Undoable.",
+            "inputSchema": {"type": "object", "properties": {"steps": {"type": "integer", "minimum": 1, "default": 1}}}
+        },
+        {
+            "name": "shrink_mask",
+            "description": "Shrink the protection mask by cell layers. Undoable.",
+            "inputSchema": {"type": "object", "properties": {"steps": {"type": "integer", "minimum": 1, "default": 1}}}
+        },
+        {
+            "name": "invert_mask",
+            "description": "Invert the protection mask. Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "clear_mask",
+            "description": "Remove every mask block. Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "list_subtools",
+            "description": "List the subtools of the document: name, visibility, material, resolution, level stack, active level and memory.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "add_subtool",
+            "description": "Add a subtool from a built-in shape at its own resolution and make it active. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "shape": {"type": "string", "enum": SHAPE_NAMES, "default": "sphere"},
+                    "res": {"type": "number", "default": 64},
+                    "name": {"type": "string"},
+                    "material": {"type": "string", "enum": ["clay", "stone", "terracotta", "graphite"], "default": "clay"},
+                    "offset": {"type": "array", "items": {"type": "number"}, "description": "Optional [x,y,z] world offset for the new subtool."}
+                }
+            }
+        },
+        {
+            "name": "select_subtool",
+            "description": "Switch the active subtool by index.",
+            "inputSchema": {"type": "object", "properties": {"index": {"type": "integer", "minimum": 0}}, "required": ["index"]}
+        },
+        {
+            "name": "rename_subtool",
+            "description": "Rename a subtool.",
+            "inputSchema": {"type": "object", "properties": {"index": {"type": "integer"}, "name": {"type": "string"}}, "required": ["index", "name"]}
+        },
+        {
+            "name": "set_subtool_visible",
+            "description": "Show or hide a subtool. Hidden subtools are left out of merged exports and renders.",
+            "inputSchema": {"type": "object", "properties": {"index": {"type": "integer"}, "visible": {"type": "boolean"}}, "required": ["index", "visible"]}
+        },
+        {
+            "name": "duplicate_subtool",
+            "description": "Duplicate the active subtool (all levels) and make the copy active. Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "remove_subtool",
+            "description": "Remove a subtool by index. The document must keep at least one subtool. Undoable.",
+            "inputSchema": {"type": "object", "properties": {"index": {"type": "integer"}}, "required": ["index"]}
+        },
+        {
+            "name": "merge_subtool",
+            "description": "Merge a subtool into the active subtool by boolean union (pointwise minimum of the fields) on the active level and remove the source. The source is resampled when its resolution differs. Higher levels of the active subtool are dropped. Undoable.",
+            "inputSchema": {"type": "object", "properties": {"index": {"type": "integer", "description": "Source subtool index."}}, "required": ["index"]}
+        },
+        {
+            "name": "split_subtool",
+            "description": "Split a polygroup off the active subtool into a new subtool. Both parts are voxelized at the active level's resolution, so higher levels, masks and polygroups of the source are cleared. Undoable.",
+            "inputSchema": {"type": "object", "properties": {"group": {"type": "integer", "minimum": 1, "maximum": 255}}, "required": ["group"]}
+        }
+    ]);
+    if let (Some(a), Some(b)) = (tools.as_array_mut(), more.as_array()) {
+        a.extend(b.iter().cloned());
+    }
+    tools
 }
 
 /// Result of one tool call: Ok(text) or Err(message).
@@ -287,12 +446,14 @@ impl Server {
         Ok(())
     }
 
-    fn info_value(&self) -> Result<Value, String> {
-        let doc = self.doc.as_ref().ok_or_else(|| {
+    fn info_value(&mut self) -> Result<Value, String> {
+        let doc = self.doc.as_mut().ok_or_else(|| {
             "No document is open. Call create_document or open_document first.".to_owned()
         })?;
         let mesh = gouge_mesh::extract_mesh(&doc.volume);
         let stats = doc.volume.stats();
+        let subtools = doc.subtools_info();
+        let groups = doc.groups_info();
         let bounds = mesh
             .bounds()
             .map(|(lo, hi)| json!({"min": lo, "max": hi}))
@@ -310,6 +471,9 @@ impl Server {
             "symmetry_x": doc.symmetry_x,
             "active_level": doc.active_level(),
             "level_count": doc.level_count(),
+            "active_subtool": doc.active_subtool(),
+            "subtools": subtools,
+            "groups": groups,
             "undo_depth": doc.undo_depth(),
             "redo_depth": doc.redo_depth(),
             "threads": gouge_core::threads::count(),
@@ -317,6 +481,7 @@ impl Server {
                 "active_blocks": stats.active_blocks,
                 "solid_blocks": stats.solid_blocks,
                 "mask_blocks": stats.mask_blocks,
+                "group_blocks": stats.group_blocks,
                 "memory_bytes": stats.memory_bytes
             },
             "history_bytes": doc.history_bytes(),
@@ -568,8 +733,9 @@ impl Server {
                         .map(|v| v as f32),
                     quads: args.get("quads").and_then(Value::as_bool).unwrap_or(false),
                 };
+                let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let doc = self.doc()?;
-                let mesh = gouge_mesh::extract_mesh(&doc.volume);
+                let mesh = gouge_mesh::extract_doc_mesh(doc, all);
                 let out = export_with_options(Path::new(&path), &mesh, &format, &opts)?;
                 Ok(json!({
                     "exported": path,
@@ -579,13 +745,14 @@ impl Server {
                     "vertices": out.vertices,
                     "triangles_before": out.triangles_before,
                     "quads": out.quads,
-                    "decimate": opts.decimate
+                    "decimate": opts.decimate,
+                    "all_subtools": all
                 }))
             }
             "render_viewport" => {
                 let path = req_str(args, "path")?;
                 let doc = self.doc()?;
-                let mesh = gouge_mesh::extract_mesh(&doc.volume);
+                let mesh = gouge_mesh::extract_doc_mesh(doc, true);
                 let mut settings = RenderSettings {
                     width: args.get("width").and_then(Value::as_u64).unwrap_or(1024) as u32,
                     height: args.get("height").and_then(Value::as_u64).unwrap_or(1024) as u32,
@@ -646,6 +813,264 @@ impl Server {
                     "bytes": bytes,
                     "adapter": renderer.adapter_description()
                 }))
+            }
+            "retopo" => {
+                let doc = self.doc()?;
+                let mut guides: Vec<Vec<[f32; 3]>> = Vec::new();
+                if let Some(list) = args.get("guides").and_then(Value::as_array) {
+                    for g in list {
+                        if let Some(t) = g.as_str() {
+                            let pts = parse_points_text(t)?;
+                            if pts.len() >= 2 {
+                                guides.push(pts.iter().map(|p| p.to_array()).collect());
+                            }
+                        } else if let Some(arr) = g.as_array() {
+                            let mut line = Vec::new();
+                            for p in arr {
+                                let c = p
+                                    .as_array()
+                                    .filter(|c| c.len() == 3)
+                                    .ok_or("each guide point must be [x,y,z]")?;
+                                line.push([
+                                    c[0].as_f64().unwrap_or(0.0) as f32,
+                                    c[1].as_f64().unwrap_or(0.0) as f32,
+                                    c[2].as_f64().unwrap_or(0.0) as f32,
+                                ]);
+                            }
+                            if line.len() >= 2 {
+                                guides.push(line);
+                            }
+                        }
+                    }
+                }
+                let opts = gouge_mesh::RetopoOptions {
+                    target_quads: args
+                        .get("target_quads")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(2000) as usize,
+                    guides,
+                    curvature: args.get("curvature").and_then(Value::as_f64).unwrap_or(0.5) as f32,
+                };
+                let t = std::time::Instant::now();
+                let res = gouge_mesh::retopo_volume(&doc.volume, &opts)?;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                let mut out_value = Value::Null;
+                if let Some(out) = args.get("out").and_then(Value::as_str) {
+                    let fmt = Path::new(out)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    match fmt.as_str() {
+                        "obj" => {
+                            gouge_mesh::write_obj_quads(Path::new(out), &res.mesh, true, true)?;
+                        }
+                        "ply" => {
+                            gouge_mesh::write_ply_quads(Path::new(out), &res.mesh, true)?;
+                        }
+                        _ => return Err("retopo `out` must end in .obj or .ply".to_owned()),
+                    }
+                    out_value = json!(out);
+                }
+                let st = &res.stats;
+                Ok(json!({
+                    "target_quads": st.target_quads,
+                    "quads": st.quads,
+                    "triangles": st.triangles,
+                    "faces": st.faces,
+                    "quad_percent": st.quad_percent,
+                    "vertices": st.vertices,
+                    "source_res": st.source_res,
+                    "retopo_res": st.retopo_res,
+                    "extracted_triangles": st.extracted_triangles,
+                    "mean_surface_distance": st.mean_surface_distance,
+                    "max_surface_distance": st.max_surface_distance,
+                    "boundary_edges": st.boundary_edges,
+                    "guides": st.guides,
+                    "curvature": st.curvature,
+                    "ms": ms,
+                    "output": out_value
+                }))
+            }
+            "paint_polygroup" => {
+                let pts = tool_points(args, "points", "points_text")?;
+                let radius = args.get("radius").and_then(Value::as_f64).unwrap_or(0.1) as f32;
+                let group = args.get("group").and_then(Value::as_u64).unwrap_or(1) as u8;
+                let doc = self.doc()?;
+                let stats = doc.paint_group(&pts, radius, group)?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "fill_polygroup" => {
+                let pts = tool_points(args, "seed", "seed_text")?;
+                let seed = *pts.first().ok_or("seed point is missing")?;
+                let group = args.get("group").and_then(Value::as_u64).unwrap_or(1) as u8;
+                let doc = self.doc()?;
+                let stats = doc.fill_group(seed, group)?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "polygroups" => {
+                let doc = self.doc()?;
+                Ok(json!({"groups": doc.groups_info(), "active_level": doc.active_level()}))
+            }
+            "clear_polygroups" => {
+                let doc = self.doc()?;
+                let stats = doc.clear_groups()?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "mask_by_polygroup" => {
+                let group = args
+                    .get("group")
+                    .and_then(Value::as_u64)
+                    .ok_or("`group` is required")? as u8;
+                let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+                let doc = self.doc()?;
+                let stats = doc.mask_by_group(group, invert)?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "grow_mask" | "shrink_mask" => {
+                let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let doc = self.doc()?;
+                let stats = if name == "grow_mask" {
+                    doc.grow_mask(steps)?
+                } else {
+                    doc.shrink_mask(steps)?
+                };
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "invert_mask" => {
+                let doc = self.doc()?;
+                let stats = doc.invert_mask()?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "clear_mask" => {
+                let doc = self.doc()?;
+                let stats = doc.clear_mask()?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "list_subtools" => {
+                let doc = self.doc()?;
+                Ok(json!(doc.subtools_info()))
+            }
+            "add_subtool" => {
+                let shape = args
+                    .get("shape")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sphere");
+                let res = args.get("res").and_then(Value::as_f64).unwrap_or(64.0) as f32;
+                let material = args
+                    .get("material")
+                    .and_then(Value::as_str)
+                    .unwrap_or("clay");
+                let mut vol = build_shape(shape, res)?;
+                if let Some(arr) = args.get("offset").and_then(Value::as_array) {
+                    if arr.len() == 3 {
+                        vol.origin -= glam::Vec3::new(
+                            arr[0].as_f64().unwrap_or(0.0) as f32,
+                            arr[1].as_f64().unwrap_or(0.0) as f32,
+                            arr[2].as_f64().unwrap_or(0.0) as f32,
+                        );
+                    }
+                }
+                let doc = self.doc()?;
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("subtool {}", doc.subtools_info().count));
+                doc.add_subtool(&name, vol, material)?;
+                self.autosave()?;
+                let doc = self.doc()?;
+                Ok(json!(doc.subtools_info()))
+            }
+            "select_subtool" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or("`index` is required")? as usize;
+                let doc = self.doc()?;
+                doc.switch_subtool(index)?;
+                self.autosave()?;
+                let doc = self.doc()?;
+                Ok(json!(doc.subtools_info()))
+            }
+            "rename_subtool" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or("`index` is required")? as usize;
+                let new_name = req_str(args, "name")?;
+                let doc = self.doc()?;
+                doc.rename_subtool(index, &new_name)?;
+                self.autosave()?;
+                let doc = self.doc()?;
+                Ok(json!(doc.subtools_info()))
+            }
+            "set_subtool_visible" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or("`index` is required")? as usize;
+                let visible = args.get("visible").and_then(Value::as_bool).unwrap_or(true);
+                let doc = self.doc()?;
+                doc.set_subtool_visible(index, visible)?;
+                self.autosave()?;
+                let doc = self.doc()?;
+                Ok(json!(doc.subtools_info()))
+            }
+            "duplicate_subtool" => {
+                let doc = self.doc()?;
+                doc.duplicate_subtool()?;
+                self.autosave()?;
+                let doc = self.doc()?;
+                Ok(json!(doc.subtools_info()))
+            }
+            "remove_subtool" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or("`index` is required")? as usize;
+                let doc = self.doc()?;
+                doc.remove_subtool(index)?;
+                self.autosave()?;
+                let doc = self.doc()?;
+                Ok(json!(doc.subtools_info()))
+            }
+            "merge_subtool" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or("`index` is required")? as usize;
+                let doc = self.doc()?;
+                let stats = doc.merge_subtool(index)?;
+                self.autosave()?;
+                let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+                let doc = self.doc()?;
+                v["subtools"] = json!(doc.subtools_info());
+                Ok(v)
+            }
+            "split_subtool" => {
+                let group = args
+                    .get("group")
+                    .and_then(Value::as_u64)
+                    .ok_or("`group` is required")? as u8;
+                let doc = self.doc()?;
+                let res = gouge_mesh::split_by_polygroup(doc, group)?;
+                self.autosave()?;
+                let mut v = json!({
+                    "group": res.group,
+                    "new_subtool": res.new_subtool,
+                    "new_triangles": res.new_triangles,
+                    "remaining_triangles": res.remaining_triangles
+                });
+                let doc = self.doc()?;
+                v["subtools"] = json!(doc.subtools_info());
+                Ok(v)
             }
             "list_brushes" => Ok(json!({
                 "brushes": BrushKind::ALL.iter().map(|b| b.name()).collect::<Vec<_>>(),
@@ -765,6 +1190,60 @@ impl Server {
 
 fn error_response(id: Value, code: i64, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
+}
+
+fn parse_points_text(text: &str) -> Result<Vec<glam::Vec3>, String> {
+    let mut pts = Vec::new();
+    for part in text.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let mut c = [0.0f32; 3];
+        let mut n = 0;
+        for piece in part.split(',') {
+            if n >= 3 {
+                return Err(format!("expected 3 coordinates in '{part}'"));
+            }
+            c[n] = piece
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| format!("invalid number '{}'", piece.trim()))?;
+            n += 1;
+        }
+        if n != 3 {
+            return Err(format!("expected 3 coordinates in '{part}'"));
+        }
+        pts.push(glam::Vec3::from_array(c));
+    }
+    if pts.is_empty() {
+        return Err("no points given".to_owned());
+    }
+    Ok(pts)
+}
+
+fn tool_points(args: &Value, key: &str, text_key: &str) -> Result<Vec<glam::Vec3>, String> {
+    if let Some(t) = args.get(text_key).and_then(Value::as_str) {
+        return parse_points_text(t);
+    }
+    if let Some(arr) = args.get(key).and_then(Value::as_array) {
+        let mut pts = Vec::new();
+        for p in arr {
+            let c = p
+                .as_array()
+                .filter(|c| c.len() == 3)
+                .ok_or_else(|| format!("each entry in `{key}` must be [x,y,z]"))?;
+            pts.push(glam::Vec3::new(
+                c[0].as_f64().unwrap_or(0.0) as f32,
+                c[1].as_f64().unwrap_or(0.0) as f32,
+                c[2].as_f64().unwrap_or(0.0) as f32,
+            ));
+        }
+        if !pts.is_empty() {
+            return Ok(pts);
+        }
+    }
+    Err(format!("pass `{key}` or `{text_key}`"))
 }
 
 fn req_str(args: &Value, key: &str) -> Result<String, String> {

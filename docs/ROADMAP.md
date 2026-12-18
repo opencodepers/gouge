@@ -73,13 +73,29 @@ Not done in v0.3.0 (moved to later releases):
 - **Fast low-level propagation.** A low-level stroke with two higher levels took about 10 s on the 2-vCPU VM; high-level sculpting is unaffected.
 - **Windowed interaction, native dialogs on a live desktop, hardware GPU timings and macOS/Windows binaries** are still unverified on the build VM (the windowed smoke test runs in CI).
 
-## v0.4.0: Topology tools
+## v0.4.0: Topology tools (done)
 
-- **ZRemesher-like retopology**: quad-dominant target mesh driven by curvature and guides, with ZSphere-like blockout planned as a separate experiment
-- Polygroups: face sets over the grid for masking by region and for splitting into subtools
-- **Subtools**: multiple volumes per document with their own resolution, visibility and material, listed in a subtool panel; merge, split and duplicate
+Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and decision records D-33 to D-39.
 
-## v0.5.0: Paint and masks
+- [x] **Retopology**: `retopo_volume` builds a curvature- and guide-weighted, quad-dominant target mesh from the active level with a target quad count; reports quad count and percentage, mean and max surface distance, open boundary edges; deterministic; no explicit edge-loop flow (partial, stated plainly: 81% quads on a sphere, 59% to 61% on the detailed stone head)
+- [x] **Polygroups**: face sets over the grid (ids 1..255 per block per level): paint, fill, list, clear; mask by polygroup with invert, grow, shrink, clear, invert mask; saved in `.gouge`; survive level switches and save/load; remesh drops groups and masks on the remeshed level (undo restores)
+- [x] **Subtools**: several volumes per document, each with its own resolution, level stack, visibility and material; select, rename, show/hide, add, duplicate, split by polygroup, merge into active, remove; undo/redo, save/load, CLI, MCP and export (active subtool by default, `--all` merges visible subtools); decimation and `--quads` work on merged exports
+- [x] `.gouge` format version 3; version 1 and 2 files still open
+- [x] Editor: Retopology section (target quads, curvature, guide tool with viewport drag, run, result stats, Export OBJ), Polygroup & mask section, Subtool panel; Meridian look unchanged; headless input test for guide drag and the new controls
+- [x] CLI and MCP parity for every new operation, with tests; 75 tests total
+- [x] Benchmarks in [PERFORMANCE.md](PERFORMANCE.md) on the named VM and llvmpipe: retopology on sphere and stone head, subtool add/switch/split/merge, polygroup and mask ops, v0.3.0 against v0.4.0
+- [x] New real showcase renders: retopology wireframe of the stone head, split-by-polygroup part, two-subtool document, retaken editor screenshot
+- [x] No polygroup colour view: the renderer has no polygroup shading, so none was rendered
+
+Not done in v0.4.0 (moved to later releases):
+
+- **Explicit edge-loop flow in retopology.** Guides and curvature only steer vertex density; the output is quad-dominant (59% to 61% quads on the stone head, 81% on a sphere).
+- **Fast split by polygroup.** It voxelizes two triangle soups and took 84.3 s at res 192 (347k triangles) on the VM.
+- **Per-subtool material in a merged render and polygroup colour overlay.** Subtool materials are stored and saved; views and renders use one material.
+- **ZSphere-like blockout.** Still a separate experiment, not in this release.
+- **Adaptive remesh density, fast low-level propagation, windowed interaction and native dialogs on a live desktop, hardware GPU timings and macOS/Windows binaries on the VM.** Still open from earlier releases.
+
+## v0.5.0: Paint and masks (next)
 
 - **Polypaint**: per-vertex colour on the extracted mesh (the mesh struct already has an optional colour slot), colour brushes, fill by polygroup
 - **Masks**: visible mask overlay in the viewport, invert, clear, grow and shrink, mask by cavity (curvature)

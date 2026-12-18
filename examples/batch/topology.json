@@ -1,0 +1,16 @@
+{
+  "steps": [
+    {"cmd": "new", "shape": "sphere", "res": 96, "name": "Topology demo", "path": "out/topology.gouge"},
+    {"cmd": "group_paint", "points": [[0.42, 0.10, 0.0], [0.40, 0.18, 0.0]], "radius": 0.2, "group": 2},
+    {"cmd": "mask_group", "group": 2},
+    {"cmd": "mask_grow", "steps": 1},
+    {"cmd": "mask_shrink", "steps": 1},
+    {"cmd": "mask_clear"},
+    {"cmd": "subtool_split", "group": 2},
+    {"cmd": "subtool_add", "shape": "sphere", "res": 64, "name": "orb", "material": "stone", "offset": [0.78, 0.24, 0.0]},
+    {"cmd": "subtool_select", "index": 0},
+    {"cmd": "retopo", "target_quads": 600, "out": "out/topology-retopo.obj"},
+    {"cmd": "export", "out": "out/topology-all.obj", "all": true},
+    {"cmd": "note", "text": "topology demo done"}
+  ]
+}

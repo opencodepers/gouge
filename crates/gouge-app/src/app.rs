@@ -179,6 +179,17 @@ pub struct EditorApp {
     /// Write quad-dominant faces in OBJ and PLY exports.
     export_quads: bool,
     last_remesh: Option<String>,
+    retopo_target: u32,
+    retopo_curvature: f32,
+    guide_mode: bool,
+    guides: Vec<Vec<[f32; 3]>>,
+    guide_drag: Option<Vec<[f32; 3]>>,
+    retopo_result: Option<gouge_mesh::RetopoResult>,
+    retopo_path: Option<PathBuf>,
+    group_id: u8,
+    group_radius: f32,
+    paint_count: u64,
+    subtool_name: String,
     smoke_deadline: Option<Instant>,
     smoke_armed: bool,
     drag: Option<StrokeDrag>,
@@ -230,6 +241,17 @@ impl EditorApp {
             export_decimate: 1.0,
             export_quads: false,
             last_remesh: None,
+            retopo_target: 2000,
+            retopo_curvature: 0.5,
+            guide_mode: false,
+            guides: Vec::new(),
+            guide_drag: None,
+            retopo_result: None,
+            retopo_path: None,
+            group_id: 1,
+            group_radius: 0.1,
+            paint_count: 0,
+            subtool_name: String::new(),
             smoke_deadline: None,
             smoke_armed: false,
             drag: None,
@@ -849,6 +871,7 @@ impl EditorApp {
             material: self.material,
             show_floor: self.show_floor,
             supersample: 1,
+            wireframe: false,
         };
         if self.renderer.is_none() {
             let created = Renderer::new();
@@ -1664,6 +1687,22 @@ impl EditorApp {
                     ui.separator();
                     ui.add_space(6.0);
 
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    self.ui_subtools(ui);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    self.ui_polygroups(ui);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    self.ui_retopo(ui);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
                     // ---- Export
                     theme::section_label(ui, "Export");
                     ui.add_space(2.0);
@@ -1754,6 +1793,772 @@ impl EditorApp {
             });
     }
 
+    // ------------------------------------------------------- subtools / polygroups / retopo
+
+    /// Switch the active subtool; the mesh and camera update from the new subtool.
+    pub fn select_subtool(&mut self, index: usize) -> bool {
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        match doc.switch_subtool(index) {
+            Ok(info) => {
+                self.material =
+                    Material::parse(&info.subtools[info.active].material).unwrap_or(self.material);
+                let msg = format!(
+                    "Active subtool {} '{}' ({:.0} v/unit).",
+                    info.active, info.subtools[info.active].name, info.subtools[info.active].res
+                );
+                self.set_status(StatusKind::Info, msg);
+                self.retopo_result = None;
+                self.request_mesh();
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    pub fn add_subtool(&mut self, shape: &str, res: f32) {
+        let built = gouge_core::build_shape(shape, res);
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        let count = doc.subtools_info().count;
+        let material = self.material.name().to_owned();
+        match built {
+            Ok(vol) => match doc.add_subtool(&format!("subtool {}", count + 1), vol, &material) {
+                Ok(info) => {
+                    let i = info.active;
+                    self.set_status(
+                        StatusKind::Good,
+                        format!(
+                            "Added subtool {} '{}' ({:.0} v/unit).",
+                            i, info.subtools[i].name, info.subtools[i].res
+                        ),
+                    );
+                    self.request_mesh();
+                }
+                Err(e) => self.set_status(StatusKind::Error, e),
+            },
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn duplicate_subtool(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.duplicate_subtool() {
+            Ok(info) => {
+                let i = info.active;
+                self.set_status(
+                    StatusKind::Good,
+                    format!("Duplicated to subtool {} '{}'.", i, info.subtools[i].name),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn rename_subtool(&mut self, name: &str) {
+        let Some(doc) = &mut self.doc else { return };
+        let i = doc.active_subtool();
+        match doc.rename_subtool(i, name) {
+            Ok(_) => self.set_status(
+                StatusKind::Good,
+                format!("Renamed subtool {i} to '{name}'."),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn set_subtool_visible(&mut self, index: usize, visible: bool) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.set_subtool_visible(index, visible) {
+            Ok(_) => self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Subtool {index} is now {}.",
+                    if visible { "visible" } else { "hidden" }
+                ),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn remove_subtool(&mut self, index: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.remove_subtool(index) {
+            Ok(info) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Removed subtool {index}; {} subtool(s) remain.", info.count),
+                );
+                self.retopo_result = None;
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Merge subtool `index` into the active subtool (boolean union on the active level).
+    pub fn merge_subtool(&mut self, index: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.merge_subtool(index) {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Merged '{}' into '{}' ({} active blocks).",
+                        st.source, st.target, st.merged_active_blocks
+                    ),
+                );
+                self.retopo_result = None;
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Split polygroup `group` off the active subtool into a new subtool.
+    pub fn split_subtool(&mut self, group: u8) {
+        let Some(doc) = &mut self.doc else { return };
+        match gouge_mesh::split_by_polygroup(doc, group) {
+            Ok(res) => {
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Split polygroup {} into '{}' ({} triangles; {} remain).",
+                        group, res.new_subtool, res.new_triangles, res.remaining_triangles
+                    ),
+                );
+                self.retopo_result = None;
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Paint polygroup `group` at a world point (sphere of `radius`).
+    pub fn paint_group_at(&mut self, world: Vec3, radius: f32, group: u8) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.paint_group(&[world], radius, group) {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Painted polygroup {}: {} cells.", st.group, st.cells),
+                );
+                self.paint_count += 1;
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Fill polygroup `group` on the whole surface from a seed near the surface.
+    pub fn fill_group_at(&mut self, seed: Vec3, group: u8) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.fill_group(seed, group) {
+            Ok(st) => self.set_status(
+                StatusKind::Info,
+                format!("Filled polygroup {}: {} cells.", st.group, st.cells),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn mask_by_group(&mut self, group: u8, invert: bool) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.mask_by_group(group, invert) {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "{}: {} protected cells, {} mask blocks.",
+                        st.action, st.protected_cells, st.mask_blocks
+                    ),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn grow_mask(&mut self, steps: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.grow_mask(steps) {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Grow mask: {} protected cells, {} mask blocks.",
+                        st.protected_cells, st.mask_blocks
+                    ),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn shrink_mask(&mut self, steps: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.shrink_mask(steps) {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Shrink mask: {} protected cells, {} mask blocks.",
+                        st.protected_cells, st.mask_blocks
+                    ),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn invert_mask(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.invert_mask() {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Invert mask: {} protected cells.", st.protected_cells),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn clear_mask(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.clear_mask() {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Clear mask: {} protected cells.", st.protected_cells),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn clear_groups(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.clear_groups() {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Cleared polygroups: {} blocks changed.", st.blocks_changed),
+                );
+                self.paint_count += 1;
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn set_retopo_target(&mut self, target_quads: u32, curvature: f32) {
+        self.retopo_target = target_quads.clamp(50, 500_000);
+        self.retopo_curvature = curvature.clamp(0.0, 1.0);
+    }
+
+    pub fn set_guide_mode(&mut self, on: bool) {
+        self.guide_mode = on;
+        self.set_status(
+            StatusKind::Info,
+            if on {
+                "Guide tool on: drag on the surface to draw a guide stroke for retopology."
+            } else {
+                "Guide tool off."
+            },
+        );
+    }
+
+    pub fn guide_count(&self) -> usize {
+        self.guides.len()
+    }
+
+    pub fn subtool_count(&self) -> usize {
+        self.doc
+            .as_ref()
+            .map(|d| d.subtool_meta().len())
+            .unwrap_or(0)
+    }
+
+    pub fn clear_guides(&mut self) {
+        self.guides.clear();
+    }
+
+    /// Run retopology on the active level and keep the result for stats and export.
+    pub fn run_retopo(&mut self) {
+        if self.extracting.is_some() {
+            self.wait_for_mesh();
+        }
+        let Some(doc) = &self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        let opts = gouge_mesh::RetopoOptions {
+            target_quads: self.retopo_target as usize,
+            guides: self.guides.clone(),
+            curvature: self.retopo_curvature,
+        };
+        match gouge_mesh::retopo_volume(&doc.volume, &opts) {
+            Ok(res) => {
+                let st = res.stats.clone();
+                self.retopo_result = Some(res);
+                self.retopo_path = None;
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Retopo: {} quads + {} triangles ({:.1}% quads), mean surface distance {:.5}, max {:.5}, {} boundary edges.",
+                        st.quads, st.triangles, st.quad_percent, st.mean_surface_distance, st.max_surface_distance, st.boundary_edges
+                    ),
+                );
+            }
+            Err(e) => {
+                self.retopo_result = None;
+                self.set_status(StatusKind::Error, e);
+            }
+        }
+    }
+
+    pub fn retopo_stats(&self) -> Option<gouge_mesh::RetopoStats> {
+        self.retopo_result.as_ref().map(|r| r.stats.clone())
+    }
+
+    /// Write the last retopology result as quad-dominant OBJ or PLY (format from extension).
+    pub fn export_retopo(&mut self, path: &str) -> bool {
+        let Some(res) = &self.retopo_result else {
+            self.set_status(StatusKind::Warn, "Run retopology first.");
+            return false;
+        };
+        let p = std::path::Path::new(path);
+        let fmt = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let result = match fmt.as_str() {
+            "obj" => gouge_mesh::write_obj_quads(p, &res.mesh, true, true),
+            "ply" => gouge_mesh::write_ply_quads(p, &res.mesh, true),
+            _ => Err("retopo export path must end in .obj or .ply".to_owned()),
+        };
+        match result {
+            Ok(bytes) => {
+                self.retopo_path = Some(p.to_path_buf());
+                self.set_status(
+                    StatusKind::Good,
+                    format!("Exported retopology mesh to {path} ({fmt}, {bytes} bytes)."),
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    fn guide_begin(&mut self, pos: Pos2, rect: Rect) {
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let hit = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.volume.raycast(origin, dir, 200.0));
+        match hit {
+            Some((_, p, _)) => {
+                let pts = vec![p.to_array()];
+                self.guides.push(pts.clone());
+                self.guide_drag = Some(pts);
+                self.set_status(StatusKind::Info, "Drawing guide stroke for retopology.");
+            }
+            None => self.set_status(StatusKind::Warn, "No surface under the cursor."),
+        }
+    }
+
+    fn guide_update(&mut self, pos: Pos2, rect: Rect) {
+        if self.guide_drag.is_none() {
+            return;
+        }
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let hit = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.volume.raycast(origin, dir, 200.0));
+        if let Some((_, p, _)) = hit {
+            if let Some(drag) = &mut self.guide_drag {
+                let last = Vec3::from_array(*drag.last().unwrap());
+                if (p - last).length() > 0.01 {
+                    drag.push(p.to_array());
+                }
+            }
+        }
+    }
+
+    fn guide_end(&mut self) {
+        let Some(pts) = self.guide_drag.take() else {
+            return;
+        };
+        if pts.len() < 2 {
+            self.guides.pop();
+            self.set_status(
+                StatusKind::Warn,
+                "Guide stroke too short; drag across the surface.",
+            );
+            return;
+        }
+        let n = pts.len();
+        let total = self.guides.len();
+        self.set_status(
+            StatusKind::Info,
+            format!(
+                "Guide stroke with {n} points added ({total} guide(s)). Run retopology to use it."
+            ),
+        );
+    }
+
+    fn ui_subtools(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Subtools");
+        ui.add_space(2.0);
+        let list = match &mut self.doc {
+            Some(d) => d.subtools_info(),
+            None => {
+                ui.label(
+                    RichText::new("No sculpt open.")
+                        .size(12.0)
+                        .color(theme::FAINT),
+                );
+                return;
+            }
+        };
+        let mut select: Option<usize> = None;
+        let mut toggle: Option<(usize, bool)> = None;
+        let mut merge: Option<usize> = None;
+        let mut remove: Option<usize> = None;
+        for st in &list.subtools {
+            ui.horizontal(|ui| {
+                let mut vis = st.visible;
+                if ui
+                    .checkbox(&mut vis, "")
+                    .on_hover_text("Show or hide this subtool")
+                    .changed()
+                {
+                    toggle = Some((st.index, vis));
+                }
+                let label = if st.active {
+                    format!("{}  {:.0} v/u  *", st.name, st.res)
+                } else {
+                    format!("{}  {:.0} v/u", st.name, st.res)
+                };
+                let btn =
+                    ui.add(egui::Button::new(RichText::new(label).size(12.0)).selected(st.active));
+                if btn.clicked() && !st.active {
+                    select = Some(st.index);
+                }
+                if !st.active {
+                    if ui
+                        .small_button("Merge")
+                        .on_hover_text("Merge this subtool into the active one (boolean union)")
+                        .clicked()
+                    {
+                        merge = Some(st.index);
+                    }
+                    if ui
+                        .small_button("x")
+                        .on_hover_text("Remove this subtool")
+                        .clicked()
+                    {
+                        remove = Some(st.index);
+                    }
+                }
+            });
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.small_button("Add sphere").clicked() {
+                self.add_subtool("sphere", 48.0);
+            }
+            if ui.small_button("Duplicate").clicked() {
+                self.duplicate_subtool();
+            }
+            if ui
+                .small_button("Split group")
+                .on_hover_text(
+                    "Split the chosen polygroup off the active subtool into a new subtool",
+                )
+                .clicked()
+            {
+                let g = self.group_id;
+                self.split_subtool(g);
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let active_name = list
+                .subtools
+                .get(list.active)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            if self.subtool_name.is_empty()
+                && !active_name.is_empty()
+                && !ui.memory(|m| m.has_focus(egui::Id::new("subtool_name")))
+            {
+                self.subtool_name = active_name;
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.subtool_name)
+                    .desired_width(170.0)
+                    .id(egui::Id::new("subtool_name")),
+            );
+            if ui.small_button("Rename").clicked() {
+                let n = self.subtool_name.trim().to_owned();
+                if !n.is_empty() {
+                    self.rename_subtool(&n);
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Viewport shows the active subtool. Merge is a boolean union on the active level; split keeps only the active level.")
+                .size(10.5)
+                .color(theme::FAINT),
+        );
+        if let Some(i) = select {
+            self.subtool_name.clear();
+            self.select_subtool(i);
+        }
+        if let Some((i, v)) = toggle {
+            self.set_subtool_visible(i, v);
+        }
+        if let Some(i) = merge {
+            self.merge_subtool(i);
+        }
+        if let Some(i) = remove {
+            self.remove_subtool(i);
+        }
+    }
+
+    fn ui_polygroups(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Polygroup & mask");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Group").size(12.0).color(theme::MUTED));
+            ui.add(
+                egui::DragValue::new(&mut self.group_id)
+                    .range(1..=255)
+                    .speed(0.1),
+            );
+            ui.label(RichText::new("Radius").size(12.0).color(theme::MUTED));
+            ui.add(
+                egui::DragValue::new(&mut self.group_radius)
+                    .range(0.02..=0.5)
+                    .speed(0.005)
+                    .fixed_decimals(2),
+            );
+        });
+        let groups = self
+            .doc
+            .as_ref()
+            .map(|d| d.groups_info())
+            .unwrap_or_default();
+        if groups.is_empty() {
+            ui.label(
+                RichText::new("No polygroups on the active level.")
+                    .size(11.0)
+                    .color(theme::FAINT),
+            );
+        } else {
+            let text = groups
+                .iter()
+                .map(|g| format!("{}:{} cells", g.group, g.cells))
+                .collect::<Vec<_>>()
+                .join("  ");
+            ui.label(RichText::new(text).size(11.0).color(theme::MUTED));
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("Paint at cursor")
+                .on_hover_text("Paint the group around the cursor (hover the viewport)")
+                .clicked()
+            {
+                if let Some(w) = self.cursor_world {
+                    let g = self.group_id;
+                    let r = self.group_radius;
+                    self.paint_group_at(w, r, g);
+                } else {
+                    self.set_status(
+                        StatusKind::Warn,
+                        "Hover the viewport over the surface first.",
+                    );
+                }
+            }
+            if ui
+                .small_button("Fill surface")
+                .on_hover_text("Fill the group on every surface cell from the cursor")
+                .clicked()
+            {
+                if let Some(w) = self.cursor_world.or_else(|| {
+                    self.mesh.as_ref().and_then(|m| {
+                        m.bounds()
+                            .map(|(lo, hi)| (Vec3::from_array(lo) + Vec3::from_array(hi)) * 0.5)
+                    })
+                }) {
+                    let g = self.group_id;
+                    self.fill_group_at(w, g);
+                } else {
+                    self.set_status(StatusKind::Warn, "No surface to fill.");
+                }
+            }
+            if ui.small_button("Clear groups").clicked() {
+                self.clear_groups();
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Mask group").clicked() {
+                let g = self.group_id;
+                self.mask_by_group(g, false);
+            }
+            if ui.small_button("Mask inverse").clicked() {
+                let g = self.group_id;
+                self.mask_by_group(g, true);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Grow").clicked() {
+                self.grow_mask(1);
+            }
+            if ui.small_button("Shrink").clicked() {
+                self.shrink_mask(1);
+            }
+            if ui.small_button("Invert mask").clicked() {
+                self.invert_mask();
+            }
+            if ui.small_button("Clear mask").clicked() {
+                self.clear_mask();
+            }
+        });
+        if let Some(doc) = &self.doc {
+            theme::kv_row(
+                ui,
+                "Mask blocks",
+                &theme::fmt_count(doc.volume.stats().mask_blocks),
+            );
+        }
+    }
+
+    fn ui_retopo(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Retopology");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Target quads").size(12.0).color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{}", self.retopo_target))
+                        .size(12.0)
+                        .color(theme::TEXT)
+                        .family(FontFamily::Monospace),
+                );
+            });
+        });
+        ui.add(
+            egui::Slider::new(&mut self.retopo_target, 100..=20000)
+                .logarithmic(true)
+                .show_value(false)
+                .trailing_fill(true),
+        );
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Curvature").size(12.0).color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{:.2}", self.retopo_curvature))
+                        .size(12.0)
+                        .color(theme::TEXT)
+                        .family(FontFamily::Monospace),
+                );
+            });
+        });
+        ui.add(
+            egui::Slider::new(&mut self.retopo_curvature, 0.0..=1.0)
+                .show_value(false)
+                .trailing_fill(true),
+        );
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.guide_mode, RichText::new("Guide tool").size(12.0))
+                .on_hover_text("Drag on the surface to add a guide polyline; guides keep vertices near them (density steer, no explicit edge loops).");
+            if ui.small_button("Clear guides").clicked() {
+                self.clear_guides();
+            }
+        });
+        ui.label(
+            RichText::new(format!("{} guide(s) drawn", self.guides.len()))
+                .size(11.0)
+                .color(theme::FAINT),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Run retopo").clicked() {
+                self.run_retopo();
+            }
+            if ui
+                .add_enabled(
+                    self.retopo_result.is_some(),
+                    egui::Button::new("Export OBJ"),
+                )
+                .clicked()
+            {
+                let base = self
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let stem = self
+                    .doc
+                    .as_ref()
+                    .map(|d| d.name.replace(' ', "_"))
+                    .unwrap_or_else(|| "retopo".to_owned());
+                let out = base.join(format!("{stem}_retopo.obj"));
+                let s = out.display().to_string();
+                self.export_retopo(&s);
+            }
+        });
+        if let Some(st) = self.retopo_stats() {
+            theme::kv_row(
+                ui,
+                "Quads",
+                &format!("{} ({:.1}%)", st.quads, st.quad_percent),
+            );
+            theme::kv_row(ui, "Triangles", &format!("{}", st.triangles));
+            theme::kv_row(ui, "Faces", &format!("{}", st.faces));
+            theme::kv_row(ui, "Vertices", &format!("{}", st.vertices));
+            theme::kv_row(
+                ui,
+                "Mean distance",
+                &format!("{:.6}", st.mean_surface_distance),
+            );
+            theme::kv_row(
+                ui,
+                "Max distance",
+                &format!("{:.6}", st.max_surface_distance),
+            );
+            theme::kv_row(ui, "Boundary edges", &format!("{}", st.boundary_edges));
+            theme::kv_row(ui, "Retopo res", &format!("{:.0} v/unit", st.retopo_res));
+        } else {
+            ui.label(
+                RichText::new("No retopology mesh yet. Quad-dominant output; edge-loop flow is partial (density is steered by curvature and guides).")
+                    .size(10.5)
+                    .color(theme::FAINT),
+            );
+        }
+    }
+
     fn viewport_panel(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG).inner_margin(Margin::same(12)))
@@ -1821,16 +2626,30 @@ impl EditorApp {
                     ctx.set_cursor_icon(CursorIcon::Grabbing);
                 } else if response.drag_started_by(PointerButton::Primary) && !shift {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        self.begin_stroke(pos, rect);
+                        if self.guide_mode {
+                            self.guide_begin(pos, rect);
+                        } else {
+                            self.begin_stroke(pos, rect);
+                        }
                     }
-                } else if response.dragged_by(PointerButton::Primary) && self.drag.is_some() {
+                } else if response.dragged_by(PointerButton::Primary)
+                    && (self.drag.is_some() || self.guide_drag.is_some())
+                {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        let world = self.drag_world(pos, rect);
-                        self.update_stroke(world);
+                        if self.guide_mode {
+                            self.guide_update(pos, rect);
+                        } else {
+                            let world = self.drag_world(pos, rect);
+                            self.update_stroke(world);
+                        }
                     }
                 }
                 if response.drag_stopped() {
-                    self.end_stroke();
+                    if self.guide_drag.is_some() {
+                        self.guide_end();
+                    } else {
+                        self.end_stroke();
+                    }
                 }
 
                 // Hover cursor ring.

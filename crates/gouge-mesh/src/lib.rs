@@ -5,14 +5,18 @@ use glam::Vec3;
 use gouge_core::volume::{li, BCoord, Volume};
 use gouge_core::BLOCK;
 
-pub use decimate::{decimate_mesh, DecimateStats};
+pub use decimate::{decimate_mesh, decimate_mesh_weighted, DecimateStats};
 pub use mesh::{Mesh, MeshError};
 pub use obj::{load_obj, parse_obj, write_obj};
 pub use ply::{write_ply, write_stl};
 pub use quads::{obj_string_quads, quad_faces, write_obj_quads, write_ply_quads};
+pub use retopo::{retopo_volume, RetopoOptions, RetopoResult, RetopoStats};
+pub use topology::{extract_doc_mesh, merge_meshes, split_by_polygroup, SplitResult};
 
 mod decimate;
 mod quads;
+mod retopo;
+mod topology;
 
 mod mesh {
     /// A triangle mesh with per-vertex normals and optional per-vertex colours.

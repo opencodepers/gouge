@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `0.3.0` |
+| Server version | `0.4.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 20 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 39 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -217,6 +217,26 @@ Returns `{"rendered", "width", "height", "triangles", "bytes", "adapter"}`. `ren
 
 No arguments. Returns `{"brushes": [...], "falloffs": [...], "shapes": [...], "materials": [...]}` using the names the engine accepts.
 
+
+### Topology tools (v0.4.0)
+
+- `retopo`: `target_quads` (50..500000, default 2000), `guides` (array of polylines, each an array of `[x,y,z]` points or an `"x,y,z;x,y,z"` string), `curvature` (0..1, default 0.5), `out` (optional `.obj` or `.ply`). Returns the same stats as the CLI `retopo`. Quad-dominant, density steered by curvature and guides, no explicit edge loops.
+- `paint_polygroup`: `points` (`[[x,y,z],...]`) or `points_text`, `radius`, `group` (1..255). Returns `group`, `cells`, `blocks_changed`.
+- `fill_polygroup`: `seed` or `seed_text`, `group`. Fills the whole surface of the active level.
+- `polygroups`: lists `{group, cells, blocks}` on the active level and `active_level`.
+- `clear_polygroups`.
+- `mask_by_polygroup`: `group`, optional `invert` (default false).
+- `grow_mask`, `shrink_mask`: `steps` (default 1). `invert_mask`, `clear_mask`.
+- `list_subtools`: `{active, count, subtools: [{index, name, res, active_level, level_count, visible, material, active_blocks, memory_bytes, active}]}`.
+- `add_subtool`: `shape`, `res`, `name`, `material`, optional `offset: [x,y,z]`; becomes active.
+- `select_subtool`, `rename_subtool`, `set_subtool_visible`, `remove_subtool`: `index`; `rename_subtool` needs `name`, `set_subtool_visible` needs `visible`.
+- `duplicate_subtool`: copies the active subtool as `<name> copy` and makes it active.
+- `merge_subtool`: `index` of the source; merges it into the active subtool (union on the active level, source resampled if needed, source removed, active higher levels dropped). Returns merge stats plus `subtools`.
+- `split_subtool`: `group`; splits the polygroup into a new subtool `<name> · group <id>`; both parts single-level, cut edge blocky. Returns `group`, `new_subtool`, `new_triangles`, `remaining_triangles`, `subtools`.
+- `export_mesh` adds `all` (default false): merge all visible subtools. Decimation and quad pairing apply to whichever mesh is exported; the result adds `all_subtools`.
+- `sculpt_info` adds `active_subtool`, `subtools`, `groups` and `volume.group_blocks`.
+All mutating tools autosave when the document has a path, are undoable where they change the document, and return their stats as JSON text content.
+
 ## Example session
 
 ```json
@@ -254,4 +274,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 20-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 39-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

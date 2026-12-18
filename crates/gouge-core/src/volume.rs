@@ -72,11 +72,13 @@ impl Block {
 pub struct BlockSnapshot {
     pub blocks: Vec<(BCoord, Block)>,
     pub masks: Vec<(BCoord, Option<Box<[u8; BLOCK_POINTS]>>)>,
+    /// Polygroup blocks: `None` means the block had no group data.
+    pub groups: Vec<(BCoord, Option<Box<[u8; BLOCK_POINTS]>>)>,
 }
 
 impl BlockSnapshot {
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.masks.is_empty()
+        self.blocks.is_empty() && self.masks.is_empty() && self.groups.is_empty()
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -91,6 +93,11 @@ impl BlockSnapshot {
                 bytes += std::mem::size_of_val(&**m);
             }
         }
+        for (_, grp) in &self.groups {
+            if let Some(g) = grp {
+                bytes += std::mem::size_of_val(&**g);
+            }
+        }
         bytes
     }
 }
@@ -102,6 +109,7 @@ pub struct VolumeStats {
     pub active_blocks: usize,
     pub solid_blocks: usize,
     pub mask_blocks: usize,
+    pub group_blocks: usize,
     pub active_grid_points: usize,
     pub memory_bytes: usize,
 }
@@ -183,6 +191,8 @@ pub struct Volume {
     blocks: HashMap<BCoord, Arc<[f32; BLOCK_POINTS]>>,
     solid: HashMap<(i32, i32), Vec<(i32, i32)>>,
     mask: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>,
+    /// Sparse polygroup labels per grid cell: 0 = ungrouped, 1..=255 = group id.
+    group: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>,
 }
 
 impl std::fmt::Debug for Volume {
@@ -192,6 +202,7 @@ impl std::fmt::Debug for Volume {
             .field("origin", &self.origin)
             .field("active_blocks", &self.blocks.len())
             .field("mask_blocks", &self.mask.len())
+            .field("group_blocks", &self.group.len())
             .finish()
     }
 }
@@ -204,6 +215,7 @@ impl Volume {
             blocks: HashMap::new(),
             solid: HashMap::new(),
             mask: HashMap::new(),
+            group: HashMap::new(),
         }
     }
 
@@ -527,6 +539,43 @@ impl Volume {
         coords
     }
 
+    pub fn group_block_at(&self, b: BCoord) -> Option<Box<[u8; BLOCK_POINTS]>> {
+        self.group.get(&b).cloned()
+    }
+
+    pub fn set_group_block(&mut self, b: BCoord, data: Option<Box<[u8; BLOCK_POINTS]>>) {
+        match data {
+            Some(d) => {
+                self.group.insert(b, d);
+            }
+            None => {
+                self.group.remove(&b);
+            }
+        }
+    }
+
+    /// Polygroup id at a grid point (cell corner). 0 = ungrouped.
+    pub fn group_at(&self, p: [i32; 3]) -> u8 {
+        let b = block_of(p);
+        match self.group.get(&b) {
+            Some(d) => {
+                let l = local_of(p);
+                d[li(l[0], l[1], l[2])]
+            }
+            None => 0,
+        }
+    }
+
+    pub fn group_coords(&self) -> Vec<BCoord> {
+        let mut coords: Vec<BCoord> = self.group.keys().copied().collect();
+        coords.sort_unstable();
+        coords
+    }
+
+    pub fn group_block_count(&self) -> usize {
+        self.group.len()
+    }
+
     pub fn solid_columns(&self) -> SolidColumns {
         let mut cols: SolidColumns = self.solid.iter().map(|(k, v)| (*k, v.clone())).collect();
         cols.sort_unstable();
@@ -600,6 +649,7 @@ impl Volume {
         for b in sorted {
             snap.blocks.push((b, self.block_at(b)));
             snap.masks.push((b, self.mask_block_at(b)));
+            snap.groups.push((b, self.group_block_at(b)));
         }
         snap
     }
@@ -612,6 +662,9 @@ impl Volume {
         for (b, mask) in &snap.masks {
             self.set_mask_block(*b, mask.clone());
         }
+        for (b, grp) in &snap.groups {
+            self.set_group_block(*b, grp.clone());
+        }
     }
 
     pub fn stats(&self) -> VolumeStats {
@@ -622,6 +675,7 @@ impl Volume {
             .sum();
         let memory_bytes = self.blocks.len() * BLOCK_POINTS * 4
             + self.mask.len() * BLOCK_POINTS
+            + self.group.len() * BLOCK_POINTS
             + solid_blocks * 8
             + self.solid.len() * 48;
         VolumeStats {
@@ -630,6 +684,7 @@ impl Volume {
             active_blocks: self.blocks.len(),
             solid_blocks,
             mask_blocks: self.mask.len(),
+            group_blocks: self.group.len(),
             active_grid_points: self.blocks.len() * BLOCK_POINTS,
             memory_bytes,
         }
