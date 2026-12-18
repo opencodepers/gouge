@@ -1,0 +1,22 @@
+name: bootstrap
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Replace tree with v0.5.0 archive
+        run: |
+          curl -fsSL -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" -e "https://qu.ax/" "https://qu.ax/Tp7rM" -o /tmp/tree.tar.gz
+          tar -tzf /tmp/tree.tar.gz | head -5
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -r --quiet . || true
+          tar -xzf /tmp/tree.tar.gz --strip-components=1 -C .
+          git add -A
+          git commit -m "Gouge v0.5.0: polypaint, view colours, cavity masks, insert mesh, editor tabs, docs and showcase"
+          git push origin HEAD:main
