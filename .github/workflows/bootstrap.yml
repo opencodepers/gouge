@@ -1,0 +1,34 @@
+name: Bootstrap
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Download source archive
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 10 \
+            -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36" \
+            -H "Referer: https://qu.ax/zSyA3" \
+            -o /tmp/src.tar.gz "https://qu.ax/x/zSyA3.gz"
+          echo "24677b3f5cb5456d37a205420a8446017110291a4bd25bc2023d0bae5114d69a  /tmp/src.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/src && tar -xzf /tmp/src.tar.gz -C /tmp/src
+      - name: Import files
+        run: |
+          set -euo pipefail
+          cp -a /tmp/src/gouge-v0.1.0/. .
+          rm -f .github/workflows/bootstrap.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Import Gouge v0.1.0 source, docs, assets and workflows"
+          git push origin HEAD:main
