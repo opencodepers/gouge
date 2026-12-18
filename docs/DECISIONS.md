@@ -311,3 +311,49 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** `RenderSettings.wireframe` adds a line-list pipeline over the same vertex buffer (edges pulled slightly toward the camera in clip space), exposed as `gouge render --wireframe` and batch `wireframe`. `gouge render --retopo N` builds the retopology mesh of the active level with target N and renders that mesh, which makes `retopo-head.png` a real wireframe of the retopology result (target 2500). `subtool-split.png` renders only the split-off subtool (other subtools hidden) and `subtools.png` renders two visible subtools of one document merged. No polygroup colour image was made because the renderer does not shade polygroups; the docs and ROADMAP say so.
 
 **Why.** The images are produced by the release engine from real documents and the showcase script reproduces them; no image claims a feature that does not exist.
+
+## D-40: Polypaint stored on the grid in sparse RGB blocks; format v4
+
+**Context.** v0.5.0 needs durable colour. The extracted mesh is derived, so storing colour only in the mesh would lose it on remesh, level switch or undo.
+
+**Decision.** `Volume.color: HashMap<BCoord, Box<[u8; COLOR_BLOCK_BYTES]>>` stores one RGB triple per grid sample (729 per 8 x 8 x 8 block, 2,187 bytes), per level, next to the field, mask and group blocks. Unpainted cells are RGB (0,0,0); unpainted vertices use the paint base colour (0.70, 0.65, 0.57). Pure black reads as unpainted. Paint skips cells with mask >= 128 and mirrors across X when symmetry is on. `paint_color`, `fill_color`, `fill_group_color`, `clear_color` and `pick_color` are one undo entry each; remesh drops colour on the remeshed level (undo restores it); split and merge transfer colour; retopology samples source colour at its vertices; decimation averages colours on collapse. Format version 4 adds a per-level `colors` block list and RGB payload; versions 1, 2 and 3 still open and rewrite as v4.
+
+**Why.** Colour follows the sculpt through levels, undo and save/load, unpainted files stay as small as v3 (no colour blocks), and the format bump is small and testable.
+
+## D-41: View modes are per-vertex colours in the existing renderer
+
+**Decision.** `Mesh` gets optional `masks: Vec<f32>` and `groups: Vec<u8>` next to `colors`. Extraction fills each only when the matching blocks exist, so unpainted exports are unchanged. `gouge_mesh::view_colors(&mesh, mode)` builds colours for `clay` (None), `painted` (base or stored colour), `mask` (blend toward 0.16, 0.42, 0.95 by mask) and `polygroup` (8-colour palette by group id); `VIEW_MODES` lists them. The renderer gains a vertex colour attribute and uses it as albedo when present. `render --view`, MCP `render_viewport.view` and the editor view switch pass the mode through.
+
+**Why.** One shader and one mesh path draw polypaint, mask overlay and real polygroup colours with the same lighting, and `clay` stays exactly the material-only look. The mask and polygroup images are real shader output.
+
+## D-42: Cavity mask from the discrete Laplacian of the field
+
+**Decision.** `mask_by_cavity(threshold, invert)` computes `cavity = -(sum of 6 neighbours - 6 f) * res * 0.5` at surface-band cells and masks cells with `cavity > threshold` (inverse world units, default 1.0); `invert` masks the other surface cells. One undo entry.
+
+**Why.** The SDF field already carries curvature information without a full mesh pass: a concave surface has a positive Laplacian of the outside-positive field scaled by resolution. The threshold is in intuitive 1/radius world units (1.0 = concave radius near 1 unit).
+
+## D-43: Insert mesh is a transformed field min-union plus an optional join remesh
+
+**Decision.** `insert_volume` builds the SDF of a starter shape (sphere, cube, cylinder, cone, torus, head, blob) or a voxelized OBJ on the active grid and min-unions it into the active level with the shape evaluated in the inverse-transformed local frame (position, scale to largest dimension, XYZ Euler degrees) and an optional mirrored copy evaluated at the mirrored world point. This is undo entry one. `insert_shape`/`insert_volume` with `remesh_join` then calls `remesh_with(res, project: true)` at the same resolution as undo entry two; it drops higher levels, masks, polygroups and colour on the active level, which is stated in the docs.
+
+**Why.** A field union needs no mesh boolean, keeps a single contiguous level and is deterministic. The join remesh smooths the seam and projects detail, and a separate undo step lets the user undo only the join.
+
+## D-44: Editor inspector split into five tabs with fixed geometry at 900 px
+
+**Context.** In v0.4.0 every new section was appended to one scrolling inspector and fell below the fold at 1440 x 900.
+
+**Decision.** The inspector gets a tab row: Sculpt, Paint, Topology, Subtools, Export. Each tab shows only its own controls in view. Meridian tokens, brush rail, top bar and status bar are unchanged. `--view` and `--tab` flags set the initial mode for both the windowed app and `--screenshot`. Headless input tests click the Paint tab at its fixed cell position and drag a colour stroke.
+
+**Why.** It fixes the 900 px layout problem without changing the visual language or rebuilding the inspector.
+
+## D-45: Layer-like morph targets are left out of v0.5.0
+
+**Decision.** Morph targets and layers are **not built** in v0.5.0. There is no control, tool, file field or dead button for them. The ROADMAP, CHANGELOG, README and release notes say so plainly and list them for a later release.
+
+**Why.** A correct layer or morph stack (per-layer deltas at every multires level, blending order, undo, serialization, extraction and CLI/MCP parity) is a release of its own; a half-working version would be worse than none.
+
+## D-46: Performance work in v0.5.0 (grow_mask, voxelize) and what was left
+
+**Decision.** `grow_mask` now builds a local map of only the blocks it may touch instead of cloning and scanning the whole block map each step, giving 79 to 117 ms per step on the res-256 sphere (v0.4.0: 550.5 ms). Split-by-polygroup voxelization now scatters triangles to target blocks in parallel and scans one band instead of two, giving 57.99 s against 84.30 s at res 192. Low-level multires propagation was not changed and stays slow. Split is still slow (over 55 s) and its cut edge is blocky; both are stated as limits.
+
+**Why.** These two were simple local fixes with measurable wins; propagation and the split's voxelized cut need larger redesigns and were left as documented limits rather than risky rewrites.

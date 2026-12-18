@@ -143,8 +143,25 @@ pub fn obj_string_quads(mesh: &Mesh, with_normals: bool, quads: bool) -> String 
         }
     );
     let _ = writeln!(s, "o gouge");
-    for p in &mesh.positions {
-        let _ = writeln!(s, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
+    let colors = mesh
+        .colors
+        .as_ref()
+        .filter(|c| c.len() == mesh.positions.len());
+    for (i, p) in mesh.positions.iter().enumerate() {
+        if let Some(c) = colors {
+            let _ = writeln!(
+                s,
+                "v {:.6} {:.6} {:.6} {:.5} {:.5} {:.5}",
+                p[0],
+                p[1],
+                p[2],
+                c[i][0].clamp(0.0, 1.0),
+                c[i][1].clamp(0.0, 1.0),
+                c[i][2].clamp(0.0, 1.0)
+            );
+        } else {
+            let _ = writeln!(s, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
+        }
     }
     let with_vn = with_normals && mesh.normals.len() == mesh.positions.len();
     if with_vn {

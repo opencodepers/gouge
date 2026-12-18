@@ -1,6 +1,114 @@
 # Performance
 
-This page records what was measured for v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v0.5.0 on the build VM (measured 2026-12-18)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X (**4 vCPUs visible**), **7,936 MiB RAM (7.9 GiB)**, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`, `gouge 0.5.0` release binary, rustc 1.100.1. The VM is shared and its CPU count varied between sessions: earlier releases in this file were measured in sessions where the VM reported **2 vCPUs and 3.9 GiB RAM** (and some v0.4.0 numbers on a 4-vCPU session), so compare ranges and the same-session v0.4.0/v0.5.0 pairs below, not single milliseconds from different sessions. Unless stated, each number is one run; ranges are three runs. Bench script: `scripts/bench-v05.sh`; core timings are in-process `Instant` values from `gouge batch` or one CLI invocation including process start, load and extraction. Saved files were written by the v0.5.0 release binary.
+
+### Polypaint on the stone head (res 256, 750,576 triangles, 9,214 blocks)
+
+Built: `gouge new --shape head --res 224` 1,308.5 ms; `remesh` 224 to 256 465.0 ms; `info` load 52.4 ms and extraction 257.2 ms, 25.7 MiB, saved file 20,473,313 bytes.
+
+| Operation | Result | Time |
+| --- | --- | --- |
+| `paint` 4 points, radius 0.13, terracotta `#c94a35` | 284,680 cells, 370 colour blocks | 28.3 ms |
+| `paint` 2 points, radius 0.10, blue `#2f6fae` | 75,189 cells, 153 colour blocks | 5.7 ms |
+| `pick-color` at a painted point | `#a8887f`, painted = true (blended with the base) | included in batch |
+| `group-paint` 3 points, radius 0.18, group 2 | 95,672 cells, 263 blocks | included in batch |
+| `paint-fill --group 2 --color #7a4a9c` | 95,672 cells, 253 colour blocks | 4.5 ms |
+| Painted head saved | 446 colour blocks, 182,971 painted cells, **28,176,613 bytes** (unpainted: 20,473,313 bytes) | load 49.2 ms, extraction 235.2 ms |
+| `paint-clear` | removed 446 colour blocks | 2.0 ms |
+| `paint-fill` whole surface `#d2b48c` | 4,717,568 cells, 9,214 colour blocks | 47.6 ms |
+
+Colour blocks are sparse: only blocks that hold painted surface cells are stored. The painted head file grew by 7.70 MB because 446 of the 9,214 blocks carry RGB bytes and the header lists them.
+
+### View modes (stone head, 1200 x 1200, supersample 2)
+
+Each line is `gouge render --view MODE` as one CLI run including load and extraction (3 runs). `vertex_color` comes from the JSON report.
+
+| View | Vertex colour | Render time (3 runs) | Extraction (3 runs) |
+| --- | --- | --- | --- |
+| `clay` | false | 448.9 / 292.2 / 282.2 ms | 268.9 / 290.3 / 236.6 ms |
+| `painted` | true | 311.7 / 380.3 / 331.8 ms | 272.7 / 221.3 / 210.1 ms |
+| `mask` | true | 290.2 / 402.8 / 334.6 ms | 258.4 / 253.7 / 293.2 ms |
+| `polygroup` | true | 303.2 / 363.8 / 439.3 ms | 251.7 / 236.7 / 323.4 ms |
+
+Vertex colour adds no measurable render cost at this size: the four ranges overlap. Every image is rendered by the same shader; the view only changes the per-vertex colours.
+
+### Mask operations (batch, sphere res 256, 7,232 blocks)
+
+One process, in-process timings. The v0.4.0 column is the same VM type and sphere from the v0.4.0 section.
+
+| Operation | Result | v0.5.0 time | v0.4.0 time |
+| --- | --- | --- | --- |
+| `group_paint` (3 points, radius 0.18, group 2) | 156,853 cells, 376 blocks | 2.3 ms | 2.4 ms |
+| `mask_group` group 2 | 156,853 protected cells, 374 blocks | 11.3 ms | 12.8 ms |
+| `mask_grow` 1 step | 162,683 cells, 378 blocks | **81.7 ms** | 550.5 ms |
+| `mask_grow` 1 step again | 168,531 cells, 389 blocks | **78.9 ms** | 550.5 ms |
+| `mask_grow` 1 step again | 174,430 cells, 406 blocks | **117.1 ms** | 550.5 ms |
+| `mask_grow` 1 step again | 180,280 cells, 431 blocks | **86.8 ms** | 550.5 ms |
+| `mask_shrink` 1 step | 148,425 cells, 406 blocks | 22.7 ms | 120.2 ms |
+| `mask_invert` | 3,554,359 cells, 7,203 blocks | 206.2 ms | 238.6 ms |
+| `mask_group` group 2 with invert | 3,545,931 cells, 7,000 blocks | 132.1 ms | not measured |
+| `mask_clear` | 0 blocks | 15.6 ms | 12.6 ms |
+| `group_fill` | 3,702,784 cells, 7,232 blocks | 14.0 ms | 15.2 ms |
+| Whole mask batch (all mask and group steps above, plus the sphere cavity check) | | 1,836.5 ms | not measured |
+
+`grow_mask` now builds a local map of the blocks it touches instead of cloning and scanning the whole block map each step, so one step is 4.7 to 7.0 times faster than v0.4.0. Shrink benefits from the same local-map idea but was not the focus.
+
+Cavity mask (`mask-cavity --threshold 1.0`, batch, three runs as CLI invocations):
+
+| Input | Protected cells | Mask blocks | Time (3 runs) |
+| --- | --- | --- | --- |
+| Sphere, res 256 (142,708 triangles) | 351,630 | 5,003 | not timed separately (inside the batch run) |
+| Stone head, res 256 (750,576 triangles) | 644,166 | 6,614 | 382.2 / 365.1 / 436.7 ms |
+
+The cavity value is `-(sum of 6 neighbours - 6 f) * res * 0.5` in inverse world units at surface cells; higher thresholds protect only sharper concave creases. With `--invert` every other surface cell is masked.
+
+### Insert mesh (sphere res 192 base: 346,956 triangles, 4,144 blocks)
+
+Each line is one CLI invocation in the batch or directly (in-process timing where stated).
+
+| Insert | Options | Result | Time |
+| --- | --- | --- | --- |
+| Cylinder starter | at (0.55,0,0), size 0.4, rotation (0,0,25), remesh join | 493,248 triangles, 6,203 blocks, join remesh res 192 (scale 0.369) | 4,706.2 ms |
+| Cylinder starter | same, `--no-remesh` | 385,732 triangles, 5,768 blocks | 469.6 ms |
+| Cone starter | at (0.6,0.2,0), size 0.35, `--mirror-x`, `--no-remesh` | 520,140 triangles, mirrored copy included | 450.8 ms |
+| Saved OBJ cube (`cube.obj`) | at (0,0.55,0), size 0.35, remesh join | 695,216 triangles, 8,094 blocks | 7,453.8 ms |
+
+The insert itself (voxelize the source on the active grid and min-union the fields) is fast at these sizes (0.45 to 0.47 s without remesh). The join remesh is the cost, and it drops masks, polygroups, colour and higher levels on the active level; the insert and the join remesh are separate undo steps.
+
+### Subtools and split (sphere res 192 + cube res 128, batch)
+
+| Operation | Result | v0.5.0 time | v0.4.0 time |
+| --- | --- | --- | --- |
+| `subtool_add` cube res 128 | 16.7 ms | 16.7 ms | 17.1 ms |
+| `subtool_select` | 0.2 to 0.3 ms | 0.2 to 0.3 ms | 0.2 to 0.4 ms |
+| `group_paint` on the sphere (3 points, group 3) | 38,567 cells | 0.5 ms | included in 2.4 ms paint |
+| `subtool_split --group 3` | 6,572 new triangles, 340,384 remaining | **57,993.0 ms** | 84,299.5 ms |
+| `subtool_merge` | resampled = true, 5,547 blocks | 461.7 ms | 515.7 ms |
+| `subtool_duplicate` | 0.6 ms | 0.6 ms | 0.7 ms |
+| Whole split batch | | 58,603.1 ms | not measured |
+
+Split is still the slowest operation in the product: 58.0 s at res 192 (347k triangles) against 84.3 s in v0.4.0, a 1.45x improvement from parallel triangle voxelization (per-triangle block scatter) and scanning one band instead of two. The cut edge is still voxelized and blocky. Do not treat it as interactive.
+
+### Remesh, quickstart and editor
+
+| Item | v0.5.0 | v0.4.0 (same VM type) |
+| --- | --- | --- |
+| Sphere 600 to 800 v/unit remesh | 3,410.9 ms, 40,350 -> 71,095 blocks, 198.7 MiB | 4,102.1 ms (v0.3.0 in a 2-vCPU session: 3,791 ms) |
+| Sphere 600 to 800 build, stroke and extraction around it | build 859.9 ms, 7-dab stroke 182.7 ms (1,049 blocks), extraction 828.6 ms | 2,462.3 ms extraction in a 2-vCPU session |
+| Quickstart batch `new blob 128` + `info` | wall 63.4 ms, build 69.0 ms, file 5,332,799 bytes, load 7.0 ms, extraction 53.3 ms, 148,324 triangles | 131.6 ms |
+| Editor screenshot 1440 x 900, painted view on the Paint tab (rounded head, 750,576 triangles in view) | 607.5 ms, 631,486-byte PNG | 1.26 s (`--demo stone`, 237,580 triangles in view) |
+
+The remesh 600 to 800 change is within run variance on a shared VM; the code did not change. The editor screenshot time changes because the document and view differ (a painted res-256 head against the demo head at 144), so the two are not a like-for-like speedup.
+
+### Not improved in v0.5.0
+
+- **Low-level multires propagation.** Not touched; a base-level stroke with two higher levels took about 10 s on 2 vCPU in the v0.3.0 session and was not re-measured this session.
+- **Split by polygroup and insert join remesh.** Both are faster than before or new, but both are still batch-speed operations (58.0 s and 4.7 to 7.5 s) at res 192; the split cut edge is blocky and the join remesh drops attributes on the active level.
+- **Retopology, adaptive remesh density, high-resolution strokes on 10M+ triangles.** Unchanged from v0.4.0 and still bounded as stated in that section.
 
 ## v0.4.0 on the build VM (measured 2026-12-18)
 
@@ -88,8 +196,8 @@ The remesh difference is within the VM's run-to-run variation and the extra mask
 | Item | Value |
 | --- | --- |
 | Host | Freebuff cloud VM |
-| CPU | 2 vCPU (x86_64), shared |
-| Memory | 3.9 GiB RAM |
+| CPU | 2 vCPU (x86_64), shared, in v0.1.0 to v0.3.0 sessions; **4 vCPU of an AMD Ryzen 7 3800X** in the v0.4.0 and v0.5.0 sessions |
+| Memory | 3.9 GiB RAM in v0.1.0 to v0.3.0 sessions; **7,936 MiB (7.9 GiB)** in the v0.4.0 and v0.5.0 sessions |
 | Disk | 7.8 GiB workspace volume |
 | OS | Linux 7.0.0-38-generic x86_64 |
 | Display | None (headless; no X11 or Wayland server) |
@@ -100,7 +208,7 @@ The remesh difference is within the VM's run-to-run variation and the extra mask
 
 Mesa lavapipe was installed from Ubuntu noble packages unpacked under the home folder (no apt in the VM) and selected through `VK_ICD_FILENAMES`. All timings are single-run wall-clock or in-process `Instant` measurements on an otherwise idle VM. The VM is shared, so repeat runs differ by up to about 25% (see the ranges below). Treat the numbers as orders of magnitude, not benchmarks.
 
-The v0.1.0 and v0.2.0 numbers come from the earlier releases built in separate worktrees on the same VM in earlier sessions. The v0.3.0 numbers were measured in a new session on the same VM type (same OS, 2 vCPU, 3.9 GiB RAM, same llvmpipe); the shared VM varies, so compare ranges, not single milliseconds.
+The v0.1.0 and v0.2.0 numbers come from the earlier releases built in separate worktrees on the same VM in earlier sessions. The v0.3.0 numbers were measured in a new session on the same VM type (same OS, 2 vCPU, 3.9 GiB RAM, same llvmpipe); the shared VM varies, so compare ranges, not single milliseconds. The VM resource report changed between sessions: earlier sessions reported 2 vCPU and 3.9 GiB RAM, while the v0.4.0 and v0.5.0 sessions reported 4 vCPU (AMD Ryzen 7 3800X) and 7.9 GiB RAM with the same OS and llvmpipe device. Thread counts that use "all cores" therefore differ between those groups, and comparisons across them are ranges only.
 
 ## Method
 
@@ -109,7 +217,7 @@ The v0.1.0 and v0.2.0 numbers come from the earlier releases built in separate w
 - **Volume memory**: sum of active block samples and mask blocks, reported as `volume.memory_bytes`. It does not include the extracted mesh or history.
 - **Timings inside JSON**: `build_ms` (shape to volume), `load_ms` (read `.gouge`), `extraction_ms` (dual contouring), `render_ms` (GPU submit plus readback and PNG encode), stroke `ms` (dabs and history capture plus redo bookkeeping; it does not include mesh extraction or file I/O), remesh `ms` (resampling and smoothing).
 - **Triangle count**: number of triangles in the extracted mesh (`triangles`), counted from the index buffer.
-- **Threads**: v0.2.0 uses one worker per available core (2 here) unless `--threads N` or `GOUGE_THREADS` says otherwise. v0.1.0 is single-threaded.
+- **Threads**: v0.2.0 and later use one worker per available core (2 in the early sessions, 4 in the v0.4.0 and v0.5.0 sessions) unless `--threads N` or `GOUGE_THREADS` says otherwise. v0.1.0 is single-threaded.
 
 ## What changed between v0.1.0 and v0.2.0
 

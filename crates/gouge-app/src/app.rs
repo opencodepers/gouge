@@ -85,6 +85,65 @@ pub enum Dialog {
     New,
 }
 
+/// Side-panel tabs: each group of controls stays reachable at 900 px height without scrolling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    Sculpt,
+    Paint,
+    Topology,
+    Subtools,
+    Export,
+}
+
+impl InspectorTab {
+    pub const ALL: [InspectorTab; 5] = [
+        InspectorTab::Sculpt,
+        InspectorTab::Paint,
+        InspectorTab::Topology,
+        InspectorTab::Subtools,
+        InspectorTab::Export,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            InspectorTab::Sculpt => "Sculpt",
+            InspectorTab::Paint => "Paint",
+            InspectorTab::Topology => "Topology",
+            InspectorTab::Subtools => "Subtools",
+            InspectorTab::Export => "Export",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            InspectorTab::Sculpt => "sculpt",
+            InspectorTab::Paint => "paint",
+            InspectorTab::Topology => "topology",
+            InspectorTab::Subtools => "subtools",
+            InspectorTab::Export => "export",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|t| t.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Small palette offered next to the colour picker.
+pub const PAINT_PALETTE: [[f32; 3]; 8] = [
+    [0.86, 0.36, 0.26],
+    [0.90, 0.70, 0.22],
+    [0.93, 0.88, 0.78],
+    [0.36, 0.72, 0.40],
+    [0.20, 0.74, 0.74],
+    [0.24, 0.56, 0.84],
+    [0.64, 0.42, 0.80],
+    [0.16, 0.14, 0.13],
+];
+
 struct StrokeDrag {
     session: StrokeSession,
     points: Vec<Vec3>,
@@ -190,6 +249,19 @@ pub struct EditorApp {
     group_radius: f32,
     paint_count: u64,
     subtool_name: String,
+    inspector_tab: InspectorTab,
+    view_mode: String,
+    colour_mode: bool,
+    paint_color: [f32; 3],
+    colour_drag: Option<Vec<Vec3>>,
+    cavity_threshold: f32,
+    insert_shape_idx: usize,
+    insert_path: String,
+    insert_use_size: bool,
+    insert_size: f32,
+    insert_rot: [f32; 3],
+    insert_mirror: bool,
+    insert_remesh: bool,
     smoke_deadline: Option<Instant>,
     smoke_armed: bool,
     drag: Option<StrokeDrag>,
@@ -252,6 +324,19 @@ impl EditorApp {
             group_radius: 0.1,
             paint_count: 0,
             subtool_name: String::new(),
+            inspector_tab: InspectorTab::Sculpt,
+            view_mode: "clay".to_owned(),
+            colour_mode: false,
+            paint_color: PAINT_PALETTE[0],
+            colour_drag: None,
+            cavity_threshold: 1.0,
+            insert_shape_idx: 0,
+            insert_path: String::new(),
+            insert_use_size: false,
+            insert_size: 0.3,
+            insert_rot: [0.0, 0.0, 0.0],
+            insert_mirror: false,
+            insert_remesh: true,
             smoke_deadline: None,
             smoke_armed: false,
             drag: None,
@@ -881,7 +966,15 @@ impl EditorApp {
             self.renderer = Some(created);
         }
         let mesh = self.mesh.as_ref();
-        let key = self.mesh_key;
+        let mode_tag: u64 = match self.view_mode.as_str() {
+            "painted" => 1,
+            "mask" => 2,
+            "polygroup" => 3,
+            _ => 0,
+        };
+        let key = self.mesh_key.wrapping_mul(8).wrapping_add(mode_tag);
+        let colours: Option<Vec<[f32; 3]>> =
+            mesh.and_then(|m| gouge_mesh::view_colors(m, &self.view_mode).ok().flatten());
         let rgba = {
             let renderer = match self.renderer.as_mut() {
                 Some(Ok(r)) => r,
@@ -892,6 +985,7 @@ impl EditorApp {
                 key,
                 positions: &m.positions,
                 normals: &m.normals,
+                colors: colours.as_deref(),
                 indices: &m.indices,
             });
             renderer.render_rgba(scene, &settings)?
@@ -1297,8 +1391,11 @@ impl EditorApp {
                     .inner_margin(Margin::symmetric(16, 14)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    // ---- Brush
+                self.ui_tabs(ui);
+                ui.add_space(10.0);
+                egui::ScrollArea::vertical().show(ui, |ui| match self.inspector_tab {
+                    InspectorTab::Sculpt => {
+// ---- Brush
                     theme::section_label(ui, "Brush");
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -1683,27 +1780,30 @@ impl EditorApp {
                         self.show_floor = floor;
                         self.viewport_dirty = true;
                     }
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    self.ui_subtools(ui);
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    self.ui_polygroups(ui);
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    self.ui_retopo(ui);
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    // ---- Export
+                    }
+                    InspectorTab::Paint => {
+                        self.ui_paint(ui);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        self.ui_insert(ui);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        self.ui_mask(ui);
+                    }
+                    InspectorTab::Topology => {
+                        self.ui_retopo(ui);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        self.ui_polygroups(ui);
+                    }
+                    InspectorTab::Subtools => {
+                        self.ui_subtools(ui);
+                    }
+                    InspectorTab::Export => {
+// ---- Export
                     theme::section_label(ui, "Export");
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -1789,8 +1889,51 @@ impl EditorApp {
                                 .color(theme::FAINT),
                         );
                     }
+                    }
                 });
             });
+    }
+
+    /// Tab row at the top of the inspector. Cells have equal width so the controls stay
+    /// reachable at 900 px height and headless tests can click them at known positions.
+    fn ui_tabs(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+        let cell_w = width / InspectorTab::ALL.len() as f32;
+        for (i, tab) in InspectorTab::ALL.iter().enumerate() {
+            let cell = Rect::from_min_size(
+                Pos2::new(rect.left() + cell_w * i as f32, rect.top()),
+                Vec2::new(cell_w, rect.height()),
+            );
+            let resp = ui.interact(cell, ui.id().with(("tab", tab.name())), Sense::click());
+            let selected = self.inspector_tab == *tab;
+            let fill = if selected {
+                theme::SURFACE_3
+            } else if resp.hovered() {
+                theme::SURFACE_2
+            } else {
+                theme::SURFACE
+            };
+            ui.painter().rect_filled(cell, CornerRadius::same(6), fill);
+            if selected {
+                ui.painter().rect_stroke(
+                    cell,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0_f32, theme::LINE_STRONG),
+                    StrokeKind::Inside,
+                );
+            }
+            ui.painter().text(
+                cell.center(),
+                Align2::CENTER_CENTER,
+                tab.label(),
+                FontId::new(11.0, FontFamily::Proportional),
+                if selected { theme::TEXT } else { theme::MUTED },
+            );
+            if resp.clicked() {
+                self.inspector_tab = *tab;
+            }
+        }
     }
 
     // ------------------------------------------------------- subtools / polygroups / retopo
@@ -2227,6 +2370,607 @@ impl EditorApp {
         );
     }
 
+    // ------------------------------------------------------ paint, masks, insert mesh
+
+    /// Switch the inspector tab by name ("sculpt", "paint", "topology", "subtools", "export").
+    pub fn set_inspector_tab(&mut self, tab: &str) -> bool {
+        match InspectorTab::parse(tab) {
+            Some(t) => {
+                self.inspector_tab = t;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Name of the visible inspector tab.
+    pub fn inspector_tab(&self) -> &'static str {
+        self.inspector_tab.name()
+    }
+
+    /// Switch the viewport view mode: clay, painted, mask or polygroup.
+    pub fn set_view_mode(&mut self, mode: &str) -> bool {
+        let m = mode.to_ascii_lowercase();
+        if !gouge_mesh::VIEW_MODES.contains(&m.as_str()) {
+            self.set_status(
+                StatusKind::Warn,
+                format!("Unknown view mode '{mode}' (clay, painted, mask or polygroup)."),
+            );
+            return false;
+        }
+        self.view_mode = m;
+        self.viewport_dirty = true;
+        true
+    }
+
+    pub fn view_mode(&self) -> &str {
+        &self.view_mode
+    }
+
+    /// Turn the colour brush on or off. With it on, a left drag paints the current colour on
+    /// the surface instead of sculpting.
+    pub fn set_colour_mode(&mut self, on: bool) {
+        self.colour_mode = on;
+        self.colour_drag = None;
+        self.set_status(
+            StatusKind::Info,
+            if on {
+                "Colour brush on: drag on the surface to paint. Masked cells are skipped."
+            } else {
+                "Colour brush off."
+            },
+        );
+    }
+
+    pub fn set_paint_color(&mut self, color: [f32; 3]) {
+        self.paint_color = [
+            color[0].clamp(0.0, 1.0),
+            color[1].clamp(0.0, 1.0),
+            color[2].clamp(0.0, 1.0),
+        ];
+    }
+
+    /// Number of cells with stored polypaint on the active level.
+    pub fn painted_cells(&self) -> usize {
+        self.doc
+            .as_ref()
+            .map(|d| d.color_info().painted_cells)
+            .unwrap_or(0)
+    }
+
+    /// True when the installed mesh carries per-vertex polypaint colours.
+    pub fn has_painted_mesh(&self) -> bool {
+        self.mesh.as_ref().and_then(|m| m.colors.as_ref()).is_some()
+    }
+
+    fn hex(rgb: [f32; 3]) -> String {
+        format!(
+            "#{:02x}{:02x}{:02x}",
+            (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8
+        )
+    }
+
+    pub fn fill_colour(&mut self) {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        match doc.fill_color(self.paint_color) {
+            Ok(st) => {
+                let msg = format!(
+                    "Filled colour {} on {} cells ({} colour blocks).",
+                    Self::hex(st.color),
+                    st.cells,
+                    st.blocks_changed
+                );
+                self.set_status(StatusKind::Good, msg);
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn fill_group_colour(&mut self, group: u8) {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        match doc.fill_group_color(group, self.paint_color) {
+            Ok(st) => {
+                let msg = format!(
+                    "Filled colour {} on polygroup {}: {} cells.",
+                    Self::hex(st.color),
+                    group,
+                    st.cells
+                );
+                self.set_status(StatusKind::Good, msg);
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    pub fn clear_colour(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.clear_color() {
+            Ok(st) => {
+                let msg = format!(
+                    "Cleared polypaint: {} colour blocks removed.",
+                    st.blocks_changed
+                );
+                self.set_status(StatusKind::Info, msg);
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Pick the colour under the viewport cursor (surface point) into the paint colour.
+    pub fn pick_colour_at_cursor(&mut self) {
+        let Some(world) = self.cursor_world else {
+            self.set_status(
+                StatusKind::Warn,
+                "Hover the viewport over the surface first.",
+            );
+            return;
+        };
+        let Some(doc) = &self.doc else { return };
+        match doc.pick_color(world) {
+            Ok((rgb, painted)) => {
+                self.paint_color = rgb;
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Picked colour {} ({}).",
+                        Self::hex(rgb),
+                        if painted { "painted" } else { "clay base" }
+                    ),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Warn, e),
+        }
+    }
+
+    /// Protect cells whose concave curvature is above `threshold` (inverse world units).
+    pub fn mask_by_cavity(&mut self, threshold: f32) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.mask_by_cavity(threshold, false) {
+            Ok(st) => {
+                let msg = format!(
+                    "Mask by cavity (threshold {:.2}): {} protected cells, {} mask blocks.",
+                    threshold, st.protected_cells, st.mask_blocks
+                );
+                self.set_status(StatusKind::Info, msg);
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Insert a starter shape into the active level. See `SculptDoc::insert_volume`.
+    pub fn insert_shape_at(
+        &mut self,
+        shape: &str,
+        center: Vec3,
+        size: Option<f32>,
+        rotation_deg: [f32; 3],
+        mirror_x: bool,
+        remesh_join: bool,
+    ) {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        match doc.insert_shape(shape, center, size, rotation_deg, mirror_x, remesh_join) {
+            Ok(st) => {
+                let msg = format!(
+                    "Inserted '{}' at ({:.2}, {:.2}, {:.2}), scale {:.2}{}{}.",
+                    st.source,
+                    center.x,
+                    center.y,
+                    center.z,
+                    st.scale,
+                    if st.mirrored { ", mirrored X" } else { "" },
+                    if st.remesh.is_some() {
+                        ", join remeshed"
+                    } else {
+                        ""
+                    }
+                );
+                self.set_status(StatusKind::Good, msg);
+                self.retopo_result = None;
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Voxelize a saved OBJ mesh and insert it into the active level.
+    pub fn insert_obj_at(
+        &mut self,
+        path: &str,
+        center: Vec3,
+        size: Option<f32>,
+        rotation_deg: [f32; 3],
+        mirror_x: bool,
+        remesh_join: bool,
+    ) {
+        let res = match &self.doc {
+            Some(d) => d.volume.res,
+            None => {
+                self.set_status(StatusKind::Warn, "Create a sculpt first.");
+                return;
+            }
+        };
+        let mesh = match gouge_mesh::load_obj(std::path::Path::new(path)) {
+            Ok(m) => m,
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                return;
+            }
+        };
+        let src = match voxelize_mesh(&mesh.positions, &mesh.indices, res.max(32.0)) {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                return;
+            }
+        };
+        let name = std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "mesh".to_owned());
+        let Some(doc) = &mut self.doc else { return };
+        match doc.insert_volume(
+            &src,
+            &name,
+            center,
+            size,
+            rotation_deg,
+            mirror_x,
+            remesh_join,
+        ) {
+            Ok(st) => {
+                let msg = format!(
+                    "Inserted '{}' at ({:.2}, {:.2}, {:.2}), scale {:.2}{}{}.",
+                    st.source,
+                    center.x,
+                    center.y,
+                    center.z,
+                    st.scale,
+                    if st.mirrored { ", mirrored X" } else { "" },
+                    if st.remesh.is_some() {
+                        ", join remeshed"
+                    } else {
+                        ""
+                    }
+                );
+                self.set_status(StatusKind::Good, msg);
+                self.retopo_result = None;
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    fn colour_ray(&self, pos: Pos2, rect: Rect) -> Option<Vec3> {
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        self.doc
+            .as_ref()
+            .and_then(|d| d.volume.raycast(origin, dir, 200.0))
+            .map(|(_, hit, _)| hit)
+    }
+
+    fn colour_begin(&mut self, pos: Pos2, rect: Rect) {
+        match self.colour_ray(pos, rect) {
+            Some(hit) => {
+                self.colour_drag = Some(vec![hit]);
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Painting colour {}: drag across the surface.",
+                        Self::hex(self.paint_color)
+                    ),
+                );
+            }
+            None => self.set_status(StatusKind::Warn, "No surface under the cursor."),
+        }
+    }
+
+    fn colour_update(&mut self, pos: Pos2, rect: Rect) {
+        if self.colour_drag.is_none() {
+            return;
+        }
+        if let Some(hit) = self.colour_ray(pos, rect) {
+            if let Some(pts) = &mut self.colour_drag {
+                let last = *pts.last().unwrap();
+                if (hit - last).length() > self.radius * self.spacing.max(0.1) * 0.5 {
+                    pts.push(hit);
+                }
+            }
+        }
+    }
+
+    fn colour_end(&mut self) {
+        let Some(pts) = self.colour_drag.take() else {
+            return;
+        };
+        if pts.is_empty() {
+            return;
+        }
+        let Some(doc) = &mut self.doc else { return };
+        let color = self.paint_color;
+        let strength = self.strength;
+        let radius = self.radius;
+        match doc.paint_color(&pts, radius, color, strength) {
+            Ok(st) => {
+                let msg = format!(
+                    "Painted colour {}: {} cells ({} blocks).",
+                    Self::hex(st.color),
+                    st.cells,
+                    st.blocks_changed
+                );
+                self.set_status(StatusKind::Info, msg);
+                if self.view_mode != "painted" {
+                    self.view_mode = "painted".to_owned();
+                }
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    fn ui_paint(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Paint");
+        ui.add_space(2.0);
+        ui.label(RichText::new("View").size(12.0).color(theme::MUTED));
+        ui.horizontal(|ui| {
+            for (mode, label) in [
+                ("clay", "Clay"),
+                ("painted", "Painted"),
+                ("mask", "Mask"),
+                ("polygroup", "Groups"),
+            ] {
+                if segment_button(ui, label, self.view_mode == mode).clicked() {
+                    self.set_view_mode(mode);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Colour").size(12.0).color(theme::MUTED));
+        ui.horizontal(|ui| {
+            for swatch in PAINT_PALETTE {
+                let selected = self.paint_color == swatch;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(4),
+                    Color32::from_rgb(
+                        (swatch[0] * 255.0).round() as u8,
+                        (swatch[1] * 255.0).round() as u8,
+                        (swatch[2] * 255.0).round() as u8,
+                    ),
+                );
+                if selected || resp.hovered() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(4),
+                        Stroke::new(
+                            if selected { 2.0_f32 } else { 1.0_f32 },
+                            if selected {
+                                theme::TEXT
+                            } else {
+                                theme::LINE_STRONG
+                            },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                }
+                if resp.clicked() {
+                    self.paint_color = swatch;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.color_edit_button_rgb(&mut self.paint_color);
+            ui.label(
+                RichText::new(Self::hex(self.paint_color))
+                    .size(12.0)
+                    .color(theme::TEXT)
+                    .family(FontFamily::Monospace),
+            );
+            if ui
+                .small_button("Pick")
+                .on_hover_text("Pick the colour under the viewport cursor")
+                .clicked()
+            {
+                self.pick_colour_at_cursor();
+            }
+        });
+        ui.checkbox(
+            &mut self.colour_mode,
+            RichText::new("Colour brush (left drag)").size(12.0),
+        )
+        .on_hover_text(
+            "Drag on the surface to paint the current colour. Masked cells are skipped.",
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.small_button("Fill").clicked() {
+                self.fill_colour();
+            }
+            if ui
+                .small_button("Fill group")
+                .on_hover_text("Fill the selected polygroup with the current colour")
+                .clicked()
+            {
+                let g = self.group_id;
+                self.fill_group_colour(g);
+            }
+            if ui.small_button("Clear paint").clicked() {
+                self.clear_colour();
+            }
+        });
+        if let Some(doc) = &self.doc {
+            let info = doc.color_info();
+            theme::kv_row(
+                ui,
+                "Painted cells",
+                &format!("{} ({} blocks)", info.painted_cells, info.color_blocks),
+            );
+        }
+        ui.label(
+            RichText::new("Colour is stored per grid cell and saved in the .gouge file. OBJ and PLY export carry it; STL has no colour.")
+                .size(10.5)
+                .color(theme::FAINT),
+        );
+    }
+
+    fn ui_insert(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Insert mesh");
+        ui.add_space(2.0);
+        let idx = self.insert_shape_idx.min(SHAPE_NAMES.len() - 1);
+        egui::ComboBox::from_id_salt("insert_shape")
+            .selected_text(capitalize(SHAPE_NAMES[idx]))
+            .width(150.0)
+            .show_ui(ui, |ui| {
+                for (i, shape) in SHAPE_NAMES.iter().enumerate() {
+                    ui.selectable_value(&mut self.insert_shape_idx, i, capitalize(shape));
+                }
+            });
+        ui.label(
+            RichText::new("Inserts at the viewport cursor, or at (0.7, 0, 0) when the cursor is off the surface.")
+                .size(10.5)
+                .color(theme::FAINT),
+        );
+        ui.checkbox(
+            &mut self.insert_use_size,
+            RichText::new("Set size (largest side)").size(12.0),
+        );
+        if self.insert_use_size {
+            ui.add(
+                egui::DragValue::new(&mut self.insert_size)
+                    .range(0.05..=2.0)
+                    .speed(0.005)
+                    .fixed_decimals(2)
+                    .prefix("size "),
+            );
+        }
+        let mut rot = self.insert_rot;
+        ui.horizontal(|ui| {
+            for i in 0..3 {
+                let label = ["X", "Y", "Z"][i];
+                ui.label(
+                    RichText::new(format!("{label} deg"))
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut rot[i])
+                        .range(-180.0..=180.0)
+                        .speed(0.5)
+                        .fixed_decimals(0),
+                );
+            }
+        });
+        self.insert_rot = rot;
+        ui.checkbox(
+            &mut self.insert_mirror,
+            RichText::new("Mirror X").size(12.0),
+        );
+        ui.checkbox(
+            &mut self.insert_remesh,
+            RichText::new("Remesh join").size(12.0),
+        )
+        .on_hover_text("Resample the union at the same resolution with detail projection. Adds a second undo step and drops masks, polygroups and paint on the active level.");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.insert_path)
+                .desired_width(180.0)
+                .hint_text("optional .obj path"),
+        );
+        let has_doc = self.doc.is_some();
+        if ui
+            .add_enabled(has_doc, egui::Button::new("Insert"))
+            .clicked()
+        {
+            let center = self.cursor_world.unwrap_or(Vec3::new(0.7, 0.0, 0.0));
+            let size = if self.insert_use_size {
+                Some(self.insert_size)
+            } else {
+                None
+            };
+            let rot = self.insert_rot;
+            let mirror = self.insert_mirror;
+            let remesh = self.insert_remesh;
+            let path = self.insert_path.trim().to_owned();
+            if !path.is_empty() {
+                self.insert_obj_at(&path, center, size, rot, mirror, remesh);
+            } else {
+                let shape = SHAPE_NAMES[self.insert_shape_idx.min(SHAPE_NAMES.len() - 1)];
+                self.insert_shape_at(shape, center, size, rot, mirror, remesh);
+            }
+        }
+    }
+
+    fn ui_mask(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Mask");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Cavity threshold")
+                    .size(12.0)
+                    .color(theme::MUTED),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.cavity_threshold)
+                    .range(0.05..=20.0)
+                    .speed(0.05)
+                    .fixed_decimals(2),
+            );
+        });
+        ui.label(
+            RichText::new("Higher values protect only sharper concave creases. The Mask brush in the left rail paints a mask by hand; masked areas resist sculpt and colour brushes.")
+                .size(10.5)
+                .color(theme::FAINT),
+        );
+        ui.horizontal(|ui| {
+            if ui.small_button("Mask cavity").clicked() {
+                let t = self.cavity_threshold;
+                self.mask_by_cavity(t);
+            }
+            if ui.small_button("Grow").clicked() {
+                self.grow_mask(1);
+            }
+            if ui.small_button("Shrink").clicked() {
+                self.shrink_mask(1);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Invert").clicked() {
+                self.invert_mask();
+            }
+            if ui.small_button("Clear").clicked() {
+                self.clear_mask();
+            }
+        });
+        if let Some(doc) = &self.doc {
+            let stats = doc.volume.stats();
+            theme::kv_row(
+                ui,
+                "Mask blocks",
+                &format!(
+                    "{}  ·  colour blocks {}",
+                    stats.mask_blocks, stats.color_blocks
+                ),
+            );
+        }
+    }
+
     fn ui_subtools(&mut self, ui: &mut Ui) {
         theme::section_label(ui, "Subtools");
         ui.add_space(2.0);
@@ -2628,16 +3372,22 @@ impl EditorApp {
                     if let Some(pos) = response.interact_pointer_pos() {
                         if self.guide_mode {
                             self.guide_begin(pos, rect);
+                        } else if self.colour_mode {
+                            self.colour_begin(pos, rect);
                         } else {
                             self.begin_stroke(pos, rect);
                         }
                     }
                 } else if response.dragged_by(PointerButton::Primary)
-                    && (self.drag.is_some() || self.guide_drag.is_some())
+                    && (self.drag.is_some()
+                        || self.guide_drag.is_some()
+                        || self.colour_drag.is_some())
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
                         if self.guide_mode {
                             self.guide_update(pos, rect);
+                        } else if self.colour_mode {
+                            self.colour_update(pos, rect);
                         } else {
                             let world = self.drag_world(pos, rect);
                             self.update_stroke(world);
@@ -2647,6 +3397,8 @@ impl EditorApp {
                 if response.drag_stopped() {
                     if self.guide_drag.is_some() {
                         self.guide_end();
+                    } else if self.colour_drag.is_some() {
+                        self.colour_end();
                     } else {
                         self.end_stroke();
                     }
@@ -2898,7 +3650,7 @@ impl EditorApp {
                             .size(12.0)
                             .color(theme::MUTED),
                     );
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for (i, shape) in SHAPE_NAMES.iter().enumerate() {
                             if segment_button(ui, &capitalize(shape), self.new_shape == i).clicked()
                             {

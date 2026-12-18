@@ -489,3 +489,195 @@ fn v04_editor_topology_controls_work_headlessly_at_900_px() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v05_editor_paint_mask_insert_and_tabs_at_900_px() {
+    use glam::Vec3;
+    let ctx = new_ctx();
+    let mut app = EditorApp::new();
+    app.create_document("sphere", 24.0);
+    app.wait_for_mesh();
+    frame(&mut app, &ctx, vec![]);
+
+    // The inspector opens on Sculpt. A real pointer click on the Paint tab switches to it.
+    assert_eq!(app.inspector_tab(), "sculpt");
+    let tab = Pos2::new(1236.0, 80.0);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(tab)]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::PointerButton {
+            pos: tab,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::PointerButton {
+            pos: tab,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        app.inspector_tab(),
+        "paint",
+        "clicking the Paint tab must show it: {}",
+        app.status_text()
+    );
+    frame(&mut app, &ctx, vec![]);
+
+    // Colour brush: a real pointer drag over the viewport paints polypaint on the surface.
+    app.set_colour_mode(true);
+    app.set_paint_color([0.86, 0.36, 0.26]);
+    let p0 = Pos2::new(720.0, 450.0);
+    let p1 = Pos2::new(735.0, 452.0);
+    let p2 = Pos2::new(750.0, 458.0);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p0)]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::PointerMoved(p0),
+            Event::PointerButton {
+                pos: p0,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p1)]);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p2)]);
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            Event::PointerMoved(p2),
+            Event::PointerButton {
+                pos: p2,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        app.painted_cells() > 0,
+        "colour drag must paint cells: {}",
+        app.status_text()
+    );
+    assert!(
+        app.status_text().contains("Painted colour"),
+        "status: {}",
+        app.status_text()
+    );
+    assert_eq!(app.view_mode(), "painted");
+    app.set_colour_mode(false);
+    app.wait_for_mesh();
+    assert!(
+        app.has_painted_mesh(),
+        "the extracted mesh must carry vertex colours"
+    );
+
+    // Pick colour at cursor, fill, fill by polygroup, clear.
+    frame(&mut app, &ctx, vec![Event::PointerMoved(p1)]);
+    app.pick_colour_at_cursor();
+    assert!(
+        app.status_text().contains("Picked colour"),
+        "status: {}",
+        app.status_text()
+    );
+    app.set_paint_color([0.2, 0.6, 0.8]);
+    app.fill_colour();
+    assert!(
+        app.status_text().contains("Filled colour"),
+        "status: {}",
+        app.status_text()
+    );
+    app.wait_for_mesh();
+    let probe = build_shape("sphere", 24.0).unwrap();
+    let hit = probe
+        .raycast(Vec3::new(5.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), 50.0)
+        .unwrap()
+        .1;
+    app.paint_group_at(hit, 0.2, 3);
+    app.set_paint_color([0.9, 0.7, 0.2]);
+    app.fill_group_colour(3);
+    assert!(
+        app.status_text().contains("polygroup 3"),
+        "status: {}",
+        app.status_text()
+    );
+    app.wait_for_mesh();
+
+    // Mask by cavity, grow, shrink, invert and clear.
+    app.mask_by_cavity(1.0);
+    assert!(
+        app.status_text().contains("Mask by cavity"),
+        "status: {}",
+        app.status_text()
+    );
+    app.grow_mask(1);
+    app.shrink_mask(1);
+    app.invert_mask();
+    app.clear_mask();
+    assert!(
+        app.status_text().contains("Clear mask"),
+        "status: {}",
+        app.status_text()
+    );
+    app.wait_for_mesh();
+
+    // View mode switch draws all four modes and rejects an unknown name.
+    for mode in ["clay", "painted", "mask", "polygroup"] {
+        assert!(app.set_view_mode(mode));
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.view_mode(), mode);
+    }
+    assert!(!app.set_view_mode("bogus"));
+
+    // Insert a rotated cylinder that overlaps the sphere, with remesh join.
+    app.insert_shape_at(
+        "cylinder",
+        Vec3::new(0.55, 0.0, 0.0),
+        Some(0.4),
+        [0.0, 0.0, 30.0],
+        false,
+        true,
+    );
+    assert!(
+        app.status_text().contains("Inserted"),
+        "status: {}",
+        app.status_text()
+    );
+    app.wait_for_mesh();
+    frame(&mut app, &ctx, vec![]);
+    assert!(app.triangle_count() > 100);
+
+    // Undo the remesh and the insert with real Ctrl+Z key events.
+    let depth_before = app.undo_depth();
+    assert!(depth_before >= 2);
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, true)], Modifiers::COMMAND);
+    frame_mod(&mut app, &ctx, vec![key(Key::Z, false)], Modifiers::NONE);
+    app.wait_for_mesh();
+    assert!(app.undo_depth() < depth_before);
+
+    // Clear paint empties polypaint again.
+    app.clear_colour();
+    app.wait_for_mesh();
+    assert_eq!(app.painted_cells(), 0);
+
+    // Every inspector tab draws at 1440 x 900 without panicking.
+    for tab in ["sculpt", "paint", "topology", "subtools", "export"] {
+        assert!(app.set_inspector_tab(tab));
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+    }
+    assert!(!app.set_inspector_tab("nope"));
+}

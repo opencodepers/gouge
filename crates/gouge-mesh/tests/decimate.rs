@@ -140,6 +140,8 @@ fn decimate_open_mesh_keeps_its_boundary() {
         positions: full.positions.clone(),
         normals: Vec::new(),
         colors: None,
+        masks: None,
+        groups: None,
         indices,
     };
     let (boundary_before, boundary_verts, max_boundary_edge) = boundary_info(&open);

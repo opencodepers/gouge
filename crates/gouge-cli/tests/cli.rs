@@ -493,7 +493,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 39);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 46);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);
@@ -1026,5 +1026,242 @@ fn v04_topology_commands_cover_retopo_polygroups_masks_and_subtools() {
     ] {
         assert!(help.contains(cmd), "--help must list {cmd}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v05_paint_mask_insert_and_view_commands() {
+    let dir = tmp_dir("v05");
+    let doc = dir.join("paint.gouge");
+    let d = doc.to_str().unwrap();
+
+    // Polypaint: brush paint, pick, info, fill by polygroup, fill all, clear.
+    run_ok(&["new", d, "--shape", "sphere", "--res", "32", "--force"]);
+    let start = info(&doc);
+    assert_eq!(start["paint"]["painted"], false);
+    assert_eq!(start["volume"]["color_blocks"], 0);
+
+    let painted = run_json(&[
+        "paint", d, "--points", "0.5,0,0", "--radius", "0.2", "--color", "#e6331a", "--json",
+    ]);
+    assert!(painted["cells"].as_u64().unwrap() > 0);
+    assert_eq!(painted["hex"], "#e6331a");
+    let pick = run_json(&["pick-color", d, "--point", "0.5,0,0", "--json"]);
+    assert_eq!(pick["painted"], true);
+    assert_eq!(pick["hex"], "#e6331a");
+    let mid = info(&doc);
+    assert_eq!(mid["paint"]["painted"], true);
+    assert!(mid["paint"]["painted_cells"].as_u64().unwrap() > 0);
+    assert!(mid["volume"]["color_blocks"].as_u64().unwrap() > 0);
+
+    run_ok(&[
+        "group-paint",
+        d,
+        "--points",
+        "0.5,0,0",
+        "--radius",
+        "0.2",
+        "--group",
+        "2",
+    ]);
+    let by_group = run_json(&[
+        "paint-fill",
+        d,
+        "--color",
+        "#29c24a",
+        "--group",
+        "2",
+        "--json",
+    ]);
+    assert!(by_group["cells"].as_u64().unwrap() > 0);
+    let pick2 = run_json(&["pick-color", d, "--point", "0.5,0,0", "--json"]);
+    assert!(pick2["painted"].as_bool().unwrap());
+    let hex = pick2["hex"].as_str().unwrap();
+    assert!(hex.starts_with("#2"), "group fill colour {hex}");
+
+    let filled = run_json(&["paint-fill", d, "--color", "0.2,0.3,0.9", "--json"]);
+    assert!(filled["cells"].as_u64().unwrap() > 1000);
+    // The unpainted side (-X) now carries colour too.
+    let back = run_json(&["pick-color", d, "--point=-0.5,0,0", "--json"]);
+    assert_eq!(back["painted"], true);
+    let cleared = run_json(&["paint-clear", d, "--json"]);
+    assert!(cleared["blocks_changed"].as_u64().unwrap() > 0);
+    assert_eq!(cleared["paint"]["painted"], false);
+
+    // Export carries colour where the format supports it.
+    run_json(&["paint-fill", d, "--color", "#e6331a", "--json"]);
+    let obj = dir.join("c.obj");
+    let o = run_json(&["export", d, obj.to_str().unwrap(), "--json"]);
+    assert_eq!(o["color"], "vertex");
+    let obj_text = std::fs::read_to_string(&obj).unwrap();
+    let coloured = obj_text
+        .lines()
+        .filter(|l| l.starts_with("v ") && l.split_whitespace().count() == 7)
+        .count();
+    assert_eq!(coloured, o["vertices"].as_u64().unwrap() as usize);
+    let ply = dir.join("c.ply");
+    let pl = run_json(&["export", d, ply.to_str().unwrap(), "--json"]);
+    assert_eq!(pl["color"], "vertex");
+    let ply_bytes = std::fs::read(&ply).unwrap();
+    let header = String::from_utf8_lossy(&ply_bytes[..400.min(ply_bytes.len())]).into_owned();
+    assert!(
+        header.contains("property uchar red"),
+        "PLY header: {header}"
+    );
+    let stl = dir.join("c.stl");
+    let st = run_json(&["export", d, stl.to_str().unwrap(), "--json"]);
+    assert_eq!(st["color"], "unsupported");
+    assert!(stl.exists());
+
+    // Mask by cavity on a torus: concave inner ring is masked; invert and clear work.
+    let torus = dir.join("torus.gouge");
+    let t = torus.to_str().unwrap();
+    run_ok(&["new", t, "--shape", "torus", "--res", "32", "--force"]);
+    let cav = run_json(&["mask-cavity", t, "--threshold", "1.0", "--json"]);
+    assert!(cav["protected_cells"].as_u64().unwrap() > 0);
+    assert!(cav["mask_blocks"].as_u64().unwrap() > 0);
+    // The cavity mask protects paint near the inner ring.
+    let inv = run_json(&["mask-cavity", t, "--threshold", "1.0", "--invert", "--json"]);
+    assert!(inv["protected_cells"].as_u64().unwrap() > 0);
+    let cleared_mask = run_json(&["mask-clear", t, "--json"]);
+    assert_eq!(cleared_mask["protected_cells"], 0);
+
+    // Insert mesh: starter shape with join remesh, mirror X, and a saved OBJ file.
+    let join = dir.join("join.gouge");
+    let j = join.to_str().unwrap();
+    run_ok(&["new", j, "--shape", "sphere", "--res", "32", "--force"]);
+    let before = info(&join);
+    let ins = run_json(&[
+        "insert-mesh",
+        j,
+        "--shape",
+        "cylinder",
+        "--at",
+        "0.62,0,0",
+        "--size",
+        "0.3",
+        "--rotation",
+        "0,0,30",
+        "--json",
+    ]);
+    assert_eq!(ins["source"], "cylinder");
+    assert_eq!(ins["mirrored"], false);
+    assert!(
+        ins["remesh"].is_object(),
+        "join remesh runs by default: {ins}"
+    );
+    assert!(ins["triangles"].as_u64().unwrap() > before["triangles"].as_u64().unwrap());
+    let undo = run_ok(&[
+        "insert-mesh",
+        j,
+        "--shape",
+        "cone",
+        "--at=-0.7,0.2,0",
+        "--mirror-x",
+        "--no-remesh",
+        "--size",
+        "0.25",
+        "--json",
+    ]);
+    let u: Value = serde_json::from_str(&undo).unwrap();
+    assert_eq!(u["mirrored"], true);
+    assert!(u["remesh"].is_null());
+
+    let src_obj = dir.join("src.obj");
+    let src_doc = dir.join("src.gouge");
+    run_ok(&[
+        "new",
+        src_doc.to_str().unwrap(),
+        "--shape",
+        "cube",
+        "--res",
+        "24",
+        "--force",
+    ]);
+    run_ok(&[
+        "export",
+        src_doc.to_str().unwrap(),
+        src_obj.to_str().unwrap(),
+    ]);
+    let obj_ins = run_json(&[
+        "insert-mesh",
+        j,
+        "--file",
+        src_obj.to_str().unwrap(),
+        "--at",
+        "0,0.55,0",
+        "--size",
+        "0.3",
+        "--no-remesh",
+        "--json",
+    ]);
+    assert_eq!(obj_ins["source"], "src.obj");
+    assert!(obj_ins["triangles"].as_u64().unwrap() > before["triangles"].as_u64().unwrap());
+
+    // Render views: clay has no vertex colours; painted, mask and polygroup do.
+    run_json(&["paint-fill", t, "--color", "#e6331a", "--json"]);
+    run_json(&["mask-cavity", t, "--threshold", "1.0", "--json"]);
+    run_ok(&["group-fill", t, "--seed", "0.5,0,0", "--group", "3"]);
+    let png = dir.join("view.png");
+    for (view, vertex) in [
+        ("clay", false),
+        ("painted", true),
+        ("mask", true),
+        ("polygroup", true),
+    ] {
+        let r = run_json(&[
+            "render",
+            t,
+            "--out",
+            png.to_str().unwrap(),
+            "--width",
+            "48",
+            "--height",
+            "48",
+            "--supersample",
+            "1",
+            "--view",
+            view,
+            "--json",
+        ]);
+        assert_eq!(r["view"], view);
+        assert_eq!(r["vertex_color"], vertex, "view {view}: {r}");
+        assert!(png.exists());
+    }
+    let bad = run(&[
+        "render",
+        t,
+        "--out",
+        png.to_str().unwrap(),
+        "--width",
+        "16",
+        "--height",
+        "16",
+        "--view",
+        "nope",
+    ]);
+    assert!(!bad.status.success());
+
+    // Batch: paint, paint_fill, mask_cavity, insert_mesh, pick_color in one process.
+    let batch = dir.join("batch.json");
+    let batch_doc = dir.join("batch.gouge");
+    let script = json!({
+        "steps": [
+            {"cmd": "new", "path": batch_doc, "shape": "sphere", "res": 24},
+            {"cmd": "paint", "points": [[0.5, 0.0, 0.0]], "radius": 0.2, "color": "#e6331a"},
+            {"cmd": "paint_fill", "color": "#29c24a", "group": 1},
+            {"cmd": "mask_cavity", "threshold": 1.0},
+            {"cmd": "insert_mesh", "shape": "cylinder", "at": [0.62, 0.0, 0.0], "size": 0.3, "remesh_join": false},
+            {"cmd": "pick_color", "point": [0.5, 0.0, 0.0]}
+        ]
+    });
+    std::fs::write(&batch, serde_json::to_string_pretty(&script).unwrap()).unwrap();
+    let out = run_ok(&["batch", batch.to_str().unwrap()]);
+    assert!(out.contains("paint colour #e6331a"), "{out}");
+    assert!(out.contains("mask by cavity"), "{out}");
+    assert!(out.contains("insert mesh 'cylinder'"), "{out}");
+    assert!(out.contains("pick colour"), "{out}");
+    assert!(info(&batch_doc)["paint"]["painted"].as_bool().unwrap());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

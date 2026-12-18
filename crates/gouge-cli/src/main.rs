@@ -84,6 +84,18 @@ enum Commands {
     MaskInvert(JsonPathArgs),
     /// Remove every mask block
     MaskClear(JsonPathArgs),
+    /// Paint polypaint colour on the surface along points
+    Paint(PaintArgs),
+    /// Fill the whole surface or one polygroup with a colour
+    PaintFill(PaintFillArgs),
+    /// Remove every polypaint colour block on the active level
+    PaintClear(JsonPathArgs),
+    /// Read the polypaint colour at a point on the surface
+    PickColor(PickColorArgs),
+    /// Mask surface cells with concave curvature above a threshold
+    MaskCavity(MaskCavityArgs),
+    /// Insert a starter shape or OBJ mesh into the active level
+    InsertMesh(InsertMeshArgs),
     /// Build a curvature-driven quad-dominant retopology mesh from the active level
     Retopo(RetopoArgs),
     /// Voxelize an OBJ mesh into a new .gouge document
@@ -245,7 +257,7 @@ struct SubtoolAddArgs {
     #[arg(long, default_value = "clay")]
     material: String,
     /// Move the new subtool in world units: "x,y,z"
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     offset: Option<String>,
     #[arg(long)]
     json: bool,
@@ -285,7 +297,7 @@ struct GroupArgs {
 #[derive(Args, Debug)]
 struct GroupPaintArgs {
     path: PathBuf,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     points: String,
     #[arg(long, default_value_t = 0.1)]
     radius: f32,
@@ -298,7 +310,7 @@ struct GroupPaintArgs {
 #[derive(Args, Debug)]
 struct GroupFillArgs {
     path: PathBuf,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     seed: String,
     #[arg(long, value_name = "G")]
     group: u8,
@@ -327,6 +339,89 @@ struct StepsArgs {
 }
 
 #[derive(Args, Debug)]
+struct PaintArgs {
+    path: PathBuf,
+    /// Stroke points as "x,y,z;x,y,z" in world space
+    #[arg(long, allow_hyphen_values = true)]
+    points: String,
+    /// Brush radius in world units
+    #[arg(long, default_value_t = 0.1)]
+    radius: f32,
+    /// Colour as "#rrggbb" or "r,g,b" (0..1, or 0..255 when any value is above 1)
+    #[arg(long)]
+    color: String,
+    /// Blend strength, 0 to 1
+    #[arg(long, default_value_t = 1.0)]
+    strength: f32,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct PaintFillArgs {
+    path: PathBuf,
+    /// Colour as "#rrggbb" or "r,g,b" (0..1, or 0..255 when any value is above 1)
+    #[arg(long)]
+    color: String,
+    /// Fill only cells of this polygroup (1..255) instead of the whole surface
+    #[arg(long)]
+    group: Option<u8>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct PickColorArgs {
+    path: PathBuf,
+    /// World point near the surface as "x,y,z"
+    #[arg(long, allow_hyphen_values = true)]
+    point: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct MaskCavityArgs {
+    path: PathBuf,
+    /// Concave curvature threshold in inverse world units (1.0 = concave radius of 1 unit)
+    #[arg(long, default_value_t = 1.0)]
+    threshold: f32,
+    /// Mask every other surface cell instead of the concave ones
+    #[arg(long)]
+    invert: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct InsertMeshArgs {
+    path: PathBuf,
+    /// Starter shape: sphere, cube, cylinder, cone, torus, head or blob
+    #[arg(long, conflicts_with = "file")]
+    shape: Option<String>,
+    /// Saved OBJ mesh to voxelize and insert
+    #[arg(long, value_name = "OBJ", conflicts_with = "shape")]
+    file: Option<PathBuf>,
+    /// World position of the inserted shape "x,y,z"
+    #[arg(long, default_value = "0,0,0", allow_hyphen_values = true)]
+    at: String,
+    /// Scale the largest source dimension to this many world units (default: keep size)
+    #[arg(long)]
+    size: Option<f32>,
+    /// Rotation in degrees "rx,ry,rz" around X, Y and Z
+    #[arg(long, default_value = "0,0,0", allow_hyphen_values = true)]
+    rotation: String,
+    /// Also insert a copy mirrored across X = 0
+    #[arg(long)]
+    mirror_x: bool,
+    /// Skip the join remesh (render the boolean union as is)
+    #[arg(long)]
+    no_remesh: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct RetopoArgs {
     path: PathBuf,
     /// Target quad count (50 to 500000); the result is usually 80% to 100% of this
@@ -334,7 +429,7 @@ struct RetopoArgs {
     target_quads: usize,
     /// Guide polyline "x,y,z;x,y,z" (repeatable). Guides keep vertices near them, they do not
     /// create edge loops
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     guides: Vec<String>,
     /// Curvature weighting, 0 (uniform) to 1 (strong)
     #[arg(long, default_value_t = 0.5)]
@@ -424,6 +519,9 @@ struct RenderArgs {
     /// Render a retopology mesh of the active level with this target quad count instead of the voxel mesh
     #[arg(long, value_name = "QUADS")]
     retopo: Option<usize>,
+    /// View mode: clay (material only), painted (polypaint), mask (mask overlay) or polygroup (polygroup colours)
+    #[arg(long, default_value = "clay")]
+    view: String,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -472,6 +570,81 @@ fn parse_points(text: &str) -> Result<Vec<Vec3>, String> {
     Ok(out)
 }
 
+/// Parse "#rrggbb" or "r,g,b" (0..1, or 0..255 when any component is above 1).
+fn parse_color(text: &str) -> Result<[f32; 3], String> {
+    let t = text.trim();
+    let hex = t.strip_prefix('#').unwrap_or(t);
+    if !t.contains(',') {
+        if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "bad colour '{text}' (expected #rrggbb or r,g,b in 0..1)"
+            ));
+        }
+        let mut out = [0.0f32; 3];
+        for i in 0..3 {
+            out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+                .map_err(|_| format!("bad colour '{text}'"))? as f32
+                / 255.0;
+        }
+        return Ok(out);
+    }
+    let parts: Vec<&str> = t.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!("bad colour '{text}' (expected r,g,b)"));
+    }
+    let mut vals = [0.0f32; 3];
+    for i in 0..3 {
+        vals[i] = parts[i]
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("bad colour component '{}'", parts[i]))?;
+        if !vals[i].is_finite() || vals[i] < 0.0 {
+            return Err(format!("bad colour component '{}'", parts[i]));
+        }
+    }
+    let scale = if vals.iter().any(|&v| v > 1.0) {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+    Ok([
+        (vals[0] * scale).clamp(0.0, 1.0),
+        (vals[1] * scale).clamp(0.0, 1.0),
+        (vals[2] * scale).clamp(0.0, 1.0),
+    ])
+}
+
+fn color_hex(c: [f32; 3]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8
+    )
+}
+
+fn parse_vec3(text: &str, what: &str) -> Result<Vec3, String> {
+    let pts = parse_points(text).map_err(|e| format!("bad {what}: {e}"))?;
+    if pts.len() != 1 {
+        return Err(format!("{what} needs exactly one x,y,z point"));
+    }
+    Ok(pts[0])
+}
+
+fn parse_json_points_value(value: &Value) -> Result<Vec3, String> {
+    let arr = value
+        .as_array()
+        .filter(|c| c.len() == 3)
+        .ok_or_else(|| "expected [x, y, z]".to_owned())?;
+    let mut v = [0.0f32; 3];
+    for i in 0..3 {
+        v[i] = arr[i]
+            .as_f64()
+            .ok_or_else(|| "coordinates must be numbers".to_owned())? as f32;
+    }
+    Ok(Vec3::from_array(v))
+}
+
 fn parse_json_points(value: &Value) -> Result<Vec<Vec3>, String> {
     let arr = value
         .as_array()
@@ -501,6 +674,7 @@ fn mesh_info_json(doc: &mut SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms:
     let stats = doc.volume.stats();
     let subtools = doc.subtools_info();
     let groups = doc.groups_info();
+    let paint = doc.color_info();
     let bounds = mesh
         .bounds()
         .map(|(lo, hi)| json!({"min": lo, "max": hi}))
@@ -520,6 +694,7 @@ fn mesh_info_json(doc: &mut SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms:
         "active_subtool": doc.active_subtool(),
         "subtools": subtools,
         "groups": groups,
+        "paint": paint,
         "undo_depth": doc.undo_depth(),
         "redo_depth": doc.redo_depth(),
         "threads": gouge_core::threads::count(),
@@ -528,6 +703,7 @@ fn mesh_info_json(doc: &mut SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms:
             "solid_blocks": stats.solid_blocks,
             "mask_blocks": stats.mask_blocks,
             "group_blocks": stats.group_blocks,
+            "color_blocks": stats.color_blocks,
             "memory_bytes": stats.memory_bytes
         },
         "history_bytes": doc.history_bytes(),
@@ -584,6 +760,12 @@ fn print_info_text(info: &Value) {
                 .collect();
             println!("polygroups: {}", parts.join(", "));
         }
+    }
+    if info["paint"]["painted"].as_bool().unwrap_or(false) {
+        println!(
+            "polypaint: {} painted cells, {} colour blocks",
+            info["paint"]["painted_cells"], info["paint"]["color_blocks"]
+        );
     }
     println!(
         "blocks: {} active, {} solid, {} mask",
@@ -1080,6 +1262,13 @@ fn cmd_export(args: ExportArgs) -> Result<(), String> {
         "quads": outcome.quads,
         "decimate": args.decimate,
         "all_subtools": args.all,
+        "color": if format == "stl" {
+            if mesh.colors.is_some() { "unsupported" } else { "none" }
+        } else if mesh.colors.is_some() {
+            "vertex"
+        } else {
+            "none"
+        },
         "extraction_ms": extraction_ms,
         "write_ms": write_ms
     });
@@ -1109,6 +1298,15 @@ fn cmd_export(args: ExportArgs) -> Result<(), String> {
                 "quad-dominant faces written: {} (the other faces stay triangles)",
                 outcome.quads
             );
+        }
+        match out["color"].as_str().unwrap_or("none") {
+            "vertex" => {
+                println!("polypaint: written as vertex colour (PLY uchar RGB; OBJ v x y z r g b)")
+            }
+            "unsupported" => {
+                println!("polypaint: STL has no colour field, so colours are not written")
+            }
+            _ => {}
         }
         println!(
             "extraction_ms: {:.1}, write_ms: {:.1}",
@@ -1392,6 +1590,162 @@ fn cmd_mask_clear(args: JsonPathArgs) -> Result<(), String> {
     })
 }
 
+fn cmd_paint(args: PaintArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let pts = parse_points(&args.points)?;
+    let color = parse_color(&args.color)?;
+    let t = Instant::now();
+    let stats = doc.paint_color(&pts, args.radius, color, args.strength)?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    save_after(&doc, &args.path)?;
+    let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    v["ms"] = json!(ms);
+    v["hex"] = json!(color_hex(stats.color));
+    json_out(&v, args.json, || {
+        println!(
+            "paint: {} cells in {} blocks changed, colour {} in {:.1} ms",
+            stats.cells,
+            stats.blocks_changed,
+            v["hex"].as_str().unwrap_or(""),
+            ms
+        );
+    })
+}
+
+fn cmd_paint_fill(args: PaintFillArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let color = parse_color(&args.color)?;
+    let t = Instant::now();
+    let stats = match args.group {
+        Some(g) => doc.fill_group_color(g, color)?,
+        None => doc.fill_color(color)?,
+    };
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    save_after(&doc, &args.path)?;
+    let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    v["ms"] = json!(ms);
+    v["hex"] = json!(color_hex(stats.color));
+    json_out(&v, args.json, || {
+        println!(
+            "{}: {} cells in {} blocks changed, colour {}, {:.1} ms",
+            stats.action,
+            stats.cells,
+            stats.blocks_changed,
+            v["hex"].as_str().unwrap_or(""),
+            ms
+        );
+    })
+}
+
+fn cmd_paint_clear(args: JsonPathArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let t = Instant::now();
+    let stats = doc.clear_color()?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    save_after(&doc, &args.path)?;
+    let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    v["ms"] = json!(ms);
+    v["paint"] = serde_json::to_value(doc.color_info()).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "clear colour: {} blocks changed, {:.1} ms; {} painted cells remain",
+            stats.blocks_changed,
+            ms,
+            doc.color_info().painted_cells
+        );
+    })
+}
+
+fn cmd_pick_color(args: PickColorArgs) -> Result<(), String> {
+    let doc = load_doc(&args.path)?;
+    let p = parse_vec3(&args.point, "point")?;
+    let (rgb, painted) = doc.pick_color(p)?;
+    let v = json!({
+        "rgb": rgb,
+        "hex": color_hex(rgb),
+        "painted": painted
+    });
+    json_out(&v, args.json, || {
+        println!(
+            "colour at point: {} ({}{})",
+            v["hex"].as_str().unwrap_or(""),
+            if painted {
+                "painted"
+            } else {
+                "unpainted clay base"
+            },
+            if painted {
+                ""
+            } else {
+                "; rgb 0.70, 0.65, 0.57"
+            }
+        );
+    })
+}
+
+fn cmd_mask_cavity(args: MaskCavityArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let t = Instant::now();
+    let stats = doc.mask_by_cavity(args.threshold, args.invert)?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    save_after(&doc, &args.path)?;
+    let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    v["ms"] = json!(ms);
+    v["threshold"] = json!(args.threshold);
+    json_out(&v, args.json, || {
+        println!(
+            "mask by cavity (threshold {}): {} protected cells, {} mask blocks, {:.1} ms",
+            args.threshold, stats.protected_cells, stats.mask_blocks, ms
+        );
+    })
+}
+
+fn cmd_insert_mesh(args: InsertMeshArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let at = parse_vec3(&args.at, "at")?;
+    let rot = parse_vec3(&args.rotation, "rotation")?;
+    let rotation_deg = [rot.x, rot.y, rot.z];
+    let remesh = !args.no_remesh;
+    let t = Instant::now();
+    let stats = match (&args.shape, &args.file) {
+        (Some(shape), None) => {
+            doc.insert_shape(shape, at, args.size, rotation_deg, args.mirror_x, remesh)?
+        }
+        (None, Some(file)) => {
+            let mesh = gouge_mesh::load_obj(file)?;
+            let res = doc.volume.res;
+            let vol = voxelize_mesh(&mesh.positions, &mesh.indices, res)?;
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "obj".to_owned());
+            doc.insert_volume(
+                &vol,
+                &name,
+                at,
+                args.size,
+                rotation_deg,
+                args.mirror_x,
+                remesh,
+            )?
+        }
+        _ => return Err("pass exactly one of --shape or --file".to_owned()),
+    };
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    save_after(&doc, &args.path)?;
+    let tris = gouge_mesh::extract_mesh(&doc.volume).triangle_count();
+    let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    v["ms"] = json!(ms);
+    v["triangles"] = json!(tris);
+    v["active_blocks"] = json!(doc.volume.stats().active_blocks);
+    json_out(&v, args.json, || {
+        println!(
+            "inserted '{}' at [{:.3}, {:.3}, {:.3}], scale {:.3}, mirror_x {}, remesh join {}; {} triangles, {} active blocks, {:.1} ms",
+            stats.source, at.x, at.y, at.z, stats.scale, stats.mirrored, remesh, tris, v["active_blocks"], ms
+        );
+    })
+}
+
 fn parse_guides(list: &[String]) -> Result<Vec<Vec<[f32; 3]>>, String> {
     let mut out = Vec::new();
     for text in list {
@@ -1534,12 +1888,19 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
         camera.distance = distance;
     }
     settings.camera = camera;
+    let view = args.view.to_ascii_lowercase();
+    let colors = if args.retopo.is_some() && view == "clay" {
+        None
+    } else {
+        gouge_mesh::view_colors(&mesh, &view)?
+    };
     let t = Instant::now();
     let mut renderer = Renderer::new()?;
     let scene = SceneMesh {
         key: 1,
         positions: &mesh.positions,
         normals: &mesh.normals,
+        colors: colors.as_deref(),
         indices: &mesh.indices,
     };
     let rgba = renderer.render_rgba(Some(scene), &settings)?;
@@ -1555,6 +1916,8 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
             "supersample": settings.supersample,
             "wireframe": settings.wireframe,
             "material": material.name(),
+            "view": view,
+            "vertex_color": colors.is_some(),
             "triangles": mesh.triangle_count(),
             "vertices": mesh.vertex_count(),
             "bytes": bytes,
@@ -1578,13 +1941,14 @@ fn cmd_render(args: RenderArgs) -> Result<(), String> {
         );
     } else {
         println!(
-            "Rendered {} triangles to {} ({} x {}, {}x supersample, {})",
+            "Rendered {} triangles to {} ({} x {}, {}x supersample, {}, view {})",
             out["triangles"],
             out["output"].as_str().unwrap_or(""),
             out["width"],
             out["height"],
             out["supersample"],
-            out["material"].as_str().unwrap_or("")
+            out["material"].as_str().unwrap_or(""),
+            out["view"].as_str().unwrap_or("clay")
         );
         println!("adapter: {}", out["adapter"].as_str().unwrap_or(""));
         println!(
@@ -2094,6 +2458,153 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     d.history_bytes()
                 );
             }
+            "paint" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let pts = parse_json_points(
+                    step.get("points")
+                        .ok_or_else(|| step_no("\"points\" is required".to_owned()))?,
+                )
+                .map_err(step_no)?;
+                let color = parse_color(
+                    step.get("color")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| step_no("\"color\" is required".to_owned()))?,
+                )
+                .map_err(step_no)?;
+                let radius = step.get("radius").and_then(Value::as_f64).unwrap_or(0.1) as f32;
+                let strength = step.get("strength").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let t = Instant::now();
+                let st = d
+                    .paint_color(&pts, radius, color, strength)
+                    .map_err(step_no)?;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] paint colour {} cells={} blocks={} ms={:.1}",
+                    color_hex(st.color),
+                    st.cells,
+                    st.blocks_changed,
+                    ms
+                );
+            }
+            "paint_fill" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let color = parse_color(
+                    step.get("color")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| step_no("\"color\" is required".to_owned()))?,
+                )
+                .map_err(step_no)?;
+                let t = Instant::now();
+                let st = match step.get("group").and_then(Value::as_u64) {
+                    Some(g) => d.fill_group_color(g as u8, color),
+                    None => d.fill_color(color),
+                }
+                .map_err(step_no)?;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] {} cells={} blocks={} ms={:.1}",
+                    st.action, st.cells, st.blocks_changed, ms
+                );
+            }
+            "paint_clear" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let st = d.clear_color().map_err(step_no)?;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!("[{index}] clear colour blocks={}", st.blocks_changed);
+            }
+            "pick_color" => {
+                let d = doc
+                    .as_ref()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let pt = step
+                    .get("point")
+                    .ok_or_else(|| step_no("\"point\" is required".to_owned()))?;
+                let p = parse_json_points_value(pt).map_err(step_no)?;
+                let (rgb, painted) = d.pick_color(p).map_err(step_no)?;
+                println!(
+                    "[{index}] pick colour {} {}",
+                    color_hex(rgb),
+                    if painted { "painted" } else { "unpainted" }
+                );
+            }
+            "mask_cavity" | "mask_cavity_inv" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let threshold = step.get("threshold").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let invert = cmd == "mask_cavity_inv"
+                    || step.get("invert").and_then(Value::as_bool).unwrap_or(false);
+                let st = d.mask_by_cavity(threshold, invert).map_err(step_no)?;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] mask by cavity protected={} mask_blocks={}",
+                    st.protected_cells, st.mask_blocks
+                );
+            }
+            "insert_mesh" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let centre = match step.get("at").or_else(|| step.get("position")) {
+                    Some(v) => parse_json_points_value(v).map_err(step_no)?,
+                    None => Vec3::ZERO,
+                };
+                let rotation_deg = match step.get("rotation_deg").or_else(|| step.get("rotation")) {
+                    Some(v) => {
+                        let r = parse_json_points_value(v).map_err(step_no)?;
+                        [r.x, r.y, r.z]
+                    }
+                    None => [0.0, 0.0, 0.0],
+                };
+                let size = step.get("size").and_then(Value::as_f64).map(|v| v as f32);
+                let mirror = step
+                    .get("mirror_x")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let remesh = step
+                    .get("remesh_join")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let st = if let Some(shape) = step.get("shape").and_then(Value::as_str) {
+                    d.insert_shape(shape, centre, size, rotation_deg, mirror, remesh)
+                        .map_err(step_no)?
+                } else if let Some(file) = step.get("file").and_then(Value::as_str) {
+                    let mesh = gouge_mesh::load_obj(&resolve(file)).map_err(step_no)?;
+                    let res = d.volume.res;
+                    let vol =
+                        voxelize_mesh(&mesh.positions, &mesh.indices, res).map_err(step_no)?;
+                    d.insert_volume(&vol, file, centre, size, rotation_deg, mirror, remesh)
+                        .map_err(step_no)?
+                } else {
+                    return Err(step_no("\"shape\" or \"file\" is required".to_owned()));
+                };
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] insert mesh '{}' mirrored={} remeshed={} merged_blocks={}",
+                    st.source,
+                    st.mirrored,
+                    st.remesh.is_some(),
+                    st.merged_active_blocks
+                );
+            }
             "symmetry" => {
                 let d = doc
                     .as_mut()
@@ -2255,6 +2766,11 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     retopo: None,
+                    view: step
+                        .get("view")
+                        .and_then(Value::as_str)
+                        .unwrap_or("clay")
+                        .to_owned(),
                     no_floor: !step
                         .get("show_floor")
                         .and_then(Value::as_bool)
@@ -2353,6 +2869,12 @@ fn main() {
         Commands::MaskShrink(a) => cmd_mask_shrink(a),
         Commands::MaskInvert(a) => cmd_mask_invert(a),
         Commands::MaskClear(a) => cmd_mask_clear(a),
+        Commands::Paint(a) => cmd_paint(a),
+        Commands::PaintFill(a) => cmd_paint_fill(a),
+        Commands::PaintClear(a) => cmd_paint_clear(a),
+        Commands::PickColor(a) => cmd_pick_color(a),
+        Commands::MaskCavity(a) => cmd_mask_cavity(a),
+        Commands::InsertMesh(a) => cmd_insert_mesh(a),
         Commands::Retopo(a) => cmd_retopo(a),
         Commands::Import(a) => cmd_import(a),
         Commands::Export(a) => cmd_export(a),

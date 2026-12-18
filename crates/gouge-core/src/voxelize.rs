@@ -2,6 +2,7 @@
 //! volume. Unsigned distance comes from exact point-triangle tests over the band; inside and
 //! outside come from an even/odd ray parity test along +X through a 2D (Y, Z) grid of triangles.
 
+use crate::threads;
 use crate::volume::{classify, li, Block, Volume, BAND, BLOCK, BLOCK_POINTS};
 use glam::Vec3;
 use std::collections::HashMap;
@@ -108,7 +109,8 @@ pub fn voxelize_mesh(positions: &[[f32; 3]], indices: &[u32], res: f32) -> Resul
             hi: t.hi * res,
         });
     }
-    let band = BAND + 1.0;
+    // BAND is enough: values farther than BAND clamp to the same constant.
+    let band = BAND;
     let lo_g = lo * res - band;
     let hi_g = hi * res + band;
     let bmin = [
@@ -123,28 +125,36 @@ pub fn voxelize_mesh(positions: &[[f32; 3]], indices: &[u32], res: f32) -> Resul
     ];
 
     // Pass 1: rasterize triangles into a map of band grid points -> squared unsigned distance.
-    let mut band_map: HashMap<[i32; 3], f32> = HashMap::new();
-    for t in &gtris {
-        let x0 = (t.lo.x - band).floor() as i32;
-        let y0 = (t.lo.y - band).floor() as i32;
-        let z0 = (t.lo.z - band).floor() as i32;
-        let x1 = (t.hi.x + band).ceil() as i32;
-        let y1 = (t.hi.y + band).ceil() as i32;
-        let z1 = (t.hi.z + band).ceil() as i32;
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                for z in z0..=z1 {
-                    let p = Vec3::new(x as f32, y as f32, z as f32);
-                    let d2 = point_triangle_dist2(p, t.a, t.b, t.c);
-                    if d2 <= band * band {
-                        let key = [x, y, z];
-                        let e = band_map.entry(key).or_insert(f32::INFINITY);
-                        if d2 < *e {
-                            *e = d2;
+    // Work is split across threads per triangle; partial maps are merged in triangle order with
+    // a min, so the result is identical for any thread count.
+    let partials: Vec<([i32; 3], f32)> = threads::map_chunks(&gtris, |chunk| {
+        let mut out: Vec<([i32; 3], f32)> = Vec::with_capacity(chunk.len() * 24);
+        for t in chunk {
+            let x0 = (t.lo.x - band).floor() as i32;
+            let y0 = (t.lo.y - band).floor() as i32;
+            let z0 = (t.lo.z - band).floor() as i32;
+            let x1 = (t.hi.x + band).ceil() as i32;
+            let y1 = (t.hi.y + band).ceil() as i32;
+            let z1 = (t.hi.z + band).ceil() as i32;
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    for z in z0..=z1 {
+                        let p = Vec3::new(x as f32, y as f32, z as f32);
+                        let d2 = point_triangle_dist2(p, t.a, t.b, t.c);
+                        if d2 <= band * band {
+                            out.push(([x, y, z], d2));
                         }
                     }
                 }
             }
+        }
+        out
+    });
+    let mut band_map: HashMap<[i32; 3], f32> = HashMap::new();
+    for (key, d2) in partials {
+        let e = band_map.entry(key).or_insert(f32::INFINITY);
+        if d2 < *e {
+            *e = d2;
         }
     }
 

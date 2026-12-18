@@ -10,12 +10,12 @@ Rust and wgpu. Native on Linux, macOS and Windows, with a headless CLI and a bui
 <p align="center">
   <a href="https://github.com/opencodepers/gouge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/opencodepers/gouge/ci.yml?branch=main&style=flat-square&label=ci&labelColor=141415&color=F4F4F5" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F4F4F5?style=flat-square&labelColor=141415" alt="MIT license"></a>
-  <a href="https://github.com/opencodepers/gouge/releases/tag/v0.4.0"><img src="https://img.shields.io/badge/version-v0.4.0-F4F4F5?style=flat-square&labelColor=141415" alt="Version v0.4.0"></a>
+  <a href="https://github.com/opencodepers/gouge/releases/tag/v0.5.0"><img src="https://img.shields.io/badge/version-v0.5.0-F4F4F5?style=flat-square&labelColor=141415" alt="Version v0.5.0"></a>
   <img src="https://img.shields.io/badge/rust-1.100.1%20tested-F4F4F5?style=flat-square&labelColor=141415" alt="Tested with Rust 1.100.1">
   <img src="https://img.shields.io/badge/platforms-linux%20%7C%20macOS%20%7C%20windows-F4F4F5?style=flat-square&labelColor=141415" alt="Platforms: Linux, macOS, Windows">
 </p>
 
-> **v0.4.0 is the topology tools release.** A document can now hold several sculpted parts as **subtools**, each with its own resolution, level stack, visibility and material. The surface carries **polygroups** (face sets over the grid) for painting, masking by region and splitting parts into subtools, and the protection mask can be masked by group, grown, shrunk, inverted and cleared. **Retopology** turns the active level into a curvature- and guide-driven, quad-dominant target mesh with a target quad count. It is **partial, as planned**: there is no explicit edge-loop flow, guides and curvature only steer vertex density, and the measured quad share is **81% on a sphere but 59% to 61% on the detailed stone head**. The `.gouge` format is version 3 and version 1 and 2 files still open. Split by polygroup is slow (84.3 s at res 192) and retopology takes 1.8 to 7.4 s per call on the VM. Adaptive remesh density is still **not** built. The windowed desktop app, hardware GPU performance and macOS/Windows binaries could not be run on the build VM and are marked unverified below.
+> **v0.5.0 is the paint and masks release.** Surfaces now carry **polypaint** (per-cell colour stored in the document, painted with colour brushes, filled by surface or by polygroup, picked, cleared) and the viewport renders colour: switch between **clay**, **painted**, **mask** and **polygroup** views. The protection mask is drawn as a blue overlay and can be grown, shrunk, inverted, cleared, masked by polygroup or **masked by cavity curvature**. **Insert mesh** drops a starter shape or a saved OBJ into the active level with position, size, rotation and X mirror, and remeshes the join. OBJ and PLY export carry vertex colour; STL has no colour. The `.gouge` format is version 4 and version 1, 2 and 3 files still open. **Layer-like morph targets are not built** in this release; they stay planned. Split by polygroup was made faster but is still slow and blocky (58.0 s at res 192), insert with remesh is slow on dense levels (4.7 to 7.5 s), and low-level multires propagation was not fixed. The windowed desktop app, hardware GPU performance and macOS/Windows binaries could not be run on the build VM and are marked unverified below.
 
 ## What it is
 
@@ -25,12 +25,12 @@ The same engine powers four front ends:
 
 | Crate | Binary | What it does |
 | --- | --- | --- |
-| `gouge-core` | library | Sparse voxel/SDF volume, multires level stack, subtools, polygroups, masks, brushes, strokes, symmetry, undo/redo, remesh polish, `.gouge` format v3, starter shapes |
-| `gouge-mesh` | library | Dual-contouring extraction, normals, QEM decimation (plain and weighted), quad-dominant pairing, curvature/guide retopology, split by polygroup, merged subtool extraction, OBJ/PLY/STL export, OBJ import, voxelization |
-| `gouge-render` | library | wgpu viewport renderer: orbit camera, clay/stone/terracotta/graphite materials, studio floor, optional wireframe overlay, PNG output on software Vulkan |
-| `gouge-app` | `gouge-editor` | Desktop editor (eframe/egui 0.31 + wgpu 24): viewport, brush inspector, multires, remesh polish, retopology, polygroup/mask, subtool panel, export controls, material preview, file dialogs, headless `--screenshot` |
-| `gouge-cli` | `gouge` | Headless commands: `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `groups`, `group-*`, `mask-*`, `subtools`, `subtool-*`, `import`, `export`, `render`, `batch`, `mcp` |
-| `gouge-mcp` | library | Built-in Model Context Protocol server over stdio (39 tools) |
+| `gouge-core` | library | Sparse voxel/SDF volume, multires level stack, subtools, polygroups, masks, polypaint, cavity masks, insert mesh, brushes, strokes, symmetry, undo/redo, remesh polish, `.gouge` format v4, starter shapes |
+| `gouge-mesh` | library | Dual-contouring extraction with colour/mask/group attributes, normals, view colour modes, QEM decimation (plain and weighted), quad-dominant pairing, curvature/guide retopology, split by polygroup, merged subtool extraction, OBJ/PLY/STL export with vertex colour, OBJ import, voxelization |
+| `gouge-render` | library | wgpu viewport renderer: orbit camera, clay/stone/terracotta/graphite materials with optional vertex colour, studio floor, optional wireframe overlay, PNG output on software Vulkan |
+| `gouge-app` | `gouge-editor` | Desktop editor (eframe/egui 0.31 + wgpu 24): viewport, inspector tabs (Sculpt, Paint, Topology, Subtools, Export), view switch, colour brushes and palette, masks, insert mesh, multires, remesh polish, retopology, subtools, file dialogs, headless `--screenshot` |
+| `gouge-cli` | `gouge` | Headless commands: `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `groups`, `group-*`, `mask-*`, `paint`, `paint-fill`, `paint-clear`, `pick-color`, `insert-mesh`, `subtools`, `subtool-*`, `import`, `export`, `render`, `batch`, `mcp` |
+| `gouge-mcp` | library | Built-in Model Context Protocol server over stdio (46 tools) |
 
 ## Showcase
 
@@ -69,15 +69,31 @@ All images below are real output from this repository. The 3D renders come from 
 
 *Subtools: left, the part split off a sphere by polygroup (`gouge subtool-split --group 2`, all other subtools hidden, terracotta): the cut edge is voxelized and blocky, as documented. Right, one document with two subtools at 96 voxels per unit, one moved with `subtool-add --offset`; the merged render shades both with one material, which is a stated limit.*
 
+![Polypainted stone head in colour](assets/showcase/polypaint-head.png)
+
+*Polypaint: the stone head with `gouge paint` colour strokes (terracotta cheeks, gold brow, violet lips, blue around the eyes) rendered with `--view painted` (clay material, 1200 x 1200, supersample 2). Colours are stored per grid cell in the document and exported as vertex colour in OBJ and PLY.*
+
+![Masked sculpt with the blue mask overlay](assets/showcase/mask-overlay.png)
+
+*A protection mask made by painting polygroup 2 on the brow, `gouge mask-group --group 2` and `gouge mask-grow --steps 1`, rendered with `--view mask`. The blue overlay is the real mask; masked cells are skipped by sculpt, colour and fill brushes.*
+
+![Polygroup colour view of the stone head](assets/showcase/polygroups.png)
+
+*Real polygroup view (`--view polygroup`): four groups painted with `gouge group-paint` on the head at 256 voxels per unit, each shaded with a distinct colour through the vertex colour pipeline.*
+
+![Insert mesh: sphere with a rotated cylinder joined by remesh](assets/showcase/insert-mesh.png)
+
+*Insert mesh: sphere at 192 voxels per unit, then `gouge insert-mesh --shape cylinder --at "0.52,0.10,0" --size 0.42 --rotation "0,0,25"`. The default remesh join produced one 505,548-triangle level (stone material, 1200 x 1200, supersample 2).*
+
 ![The Gouge editor](assets/showcase/editor.png)
 
-*The editor after `gouge-editor --demo stone` (1440 x 900, headless screenshot). Top bar: file actions, undo and redo. Left rail: brushes. Inspector (vertical scroll area): radius, strength, spacing, falloff, X mirror, Multires, Remesh, then the new v0.4.0 Subtools, Polygroup & mask and Retopology sections, then Material, Export and Document. At 900 px the new sections sit below the fold and need scrolling; the Meridian look is unchanged. Status bar: resolution, triangles, volume memory and undo history memory. Viewport: 237,580 triangles at 144 voxels per unit on the built-in `head` shape.*
+*The editor retaken in painted view: `gouge-editor --screenshot assets/showcase/editor.png --open paint-head.gouge --view painted --tab paint --width 1440 --height 900`. The **Paint** tab is active in the inspector tab row (Sculpt, Paint, Topology, Subtools, Export), with the view switch (Clay, Painted, Mask, Groups), colour palette, hex field and Pick, the colour brush toggle, Fill, Fill group, Clear paint, painted cell and block counts, Insert mesh (shape, size, X/Y/Z rotation, Mirror X, Remesh join, optional OBJ path, Insert) and the start of the Mask section. Tabs keep the 900 px layout usable; the Meridian look is unchanged. Status bar: resolution, triangles, volume memory and undo history memory. Viewport: painted stone head at 256 voxels per unit, 750,576 triangles.*
 
 ![13.7 million triangles rendered on llvmpipe](assets/showcase/ten-million.png)
 
 *A sphere at 1200 voxels per unit with one draw stroke: 13,701,380 triangles, rendered at 1024 x 1024 on llvmpipe. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the measured numbers.*
 
-## Features in v0.4.0
+## Features in v0.5.0
 
 ### Sculpt engine (`gouge-core`)
 
@@ -92,16 +108,21 @@ All images below are real output from this repository. The 3D renders come from 
 - **Multires levels**: a stack of complete sparse levels. `levels[0]` is the base; each `subdivide` doubles the resolution (up to 6 levels and 8192 voxels per unit). Sculpting at a high level stores detail only there; `set-level` switches the active level at any time without an undo step; `delete-higher` drops the levels above the active one. A change on a lower level propagates its low-frequency delta into every higher level, so detail sculpted higher up survives stepping down and back up. Undo/redo records the level; undoing a lower-level stroke restores the propagated blocks on all higher levels, and undoing a remesh restores the levels it removed. `set_level` is not an undo step.
 - **Remesh polish**: trilinear resampling to a new resolution (voxels per unit or millimetres, 100 mm per unit) with 0 to 4 smoothing passes, plus `snap_grid` (origin on a whole new voxel), `project` (up to 4 Newton steps onto the old zero level set) and `fill_holes` with a block limit (default 64) for sealed cavities. Remesh acts on the active level, removes higher levels and is undoable. **Adaptive density is not implemented**: one resolution per level is assumed by the block grid and extraction.
 - Parallel field edits, remesh resampling, smoothing and dual-contouring extraction on all CPU cores (capped at 16 threads), with deterministic output for any thread count (`--threads N`, `GOUGE_THREADS`).
-- `.gouge` files, format version 2: magic, version, JSON header with `active_level` and one entry per level (`res`, `origin`, solid columns, sorted block and mask coordinates), then each level's sample and mask blocks. Version 1 files (v0.1.0, v0.2.0) open as one-level documents. Deterministic byte output.
+- `.gouge` files, format version 4: magic, version, JSON header with the subtool list and per level `res`, `origin`, solid columns and sorted block, mask, group and colour coordinates, then each level's sample, mask, group and RGB colour blocks. Versions 1, 2 and 3 files open and rewrite as v4. Deterministic byte output.
 - **Polygroups and masks** (v0.4.0): face sets over the grid with ids 1..255 (0 = ungrouped), stored per block per level. `paint_group` (sphere paint on band cells), `fill_group` (whole surface of the active level; does not stop at painted borders), `clear_groups`, `groups_info`. Mask operations: `mask_by_group` with invert, `grow_mask`, `shrink_mask` (6-neighbour layers), `invert_mask`, `clear_mask`. All undoable. Masks and polygroups survive level switches and save/load; a new subdivided level starts empty; remesh drops them on the remeshed level and undo restores them.
 - **Subtools** (v0.4.0): several volumes per document, each with its own name, level stack, active level, visibility and material. `add_subtool`, `switch_subtool`, `rename_subtool`, `set_subtool_visible`, `set_subtool_material`, `duplicate_subtool`, `remove_subtool`, `merge_subtool` (boolean union on the active level; source resampled when needed; higher levels of the active subtool dropped), `apply_split`. Undoable and saved. Limit: merge and split keep only the active level of the parts involved.
-- Starter shapes: `sphere`, `cube`, `head`, `blob`.
+- **Polypaint** (v0.5.0): colour is stored per grid cell in sparse RGB blocks (`Volume.color`, 729 RGB samples per 8 x 8 x 8 cell block, 2,187 bytes), per level. `paint_color(points, radius, color, strength)` blends surface cells along the snapped points (mask weakens the blend; X symmetry mirrors); `fill_color` fills the whole surface; `fill_group_color` fills one polygroup; `clear_color`; `color_info`; `pick_color` reads the blended colour at a point. Painted cells are saved in `.gouge`; unpainted areas keep the plain base colour. Remesh drops colour on the remeshed level (undo restores); split/merge and retopology sample or transfer colour; decimation averages colours on collapse. **Limit:** colour is per grid cell, so colour resolution follows the voxel grid; pure black reads as unpainted.
+- **Masks** (v0.5.0): `mask_by_cavity(threshold, invert)` masks surface cells whose discrete-Laplacian cavity curvature is above the threshold (inverse world units, default 1.0); `grow_mask` now uses a local block map and is 5 to 7 times faster (79 to 117 ms per step on the res-256 sphere). Masked cells are skipped by sculpt, colour and fill brushes.
+- **Insert mesh** (v0.5.0): `insert_volume` builds a starter shape (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or a voxelized OBJ on the active grid and min-unions it into the active level: world position, size of the largest dimension, XYZ Euler rotation in degrees, optional X mirror. `remesh_join` then resamples the level at the same resolution with detail projection (`--no-remesh` / `remesh_join: false` skips it). Each step is undoable. **Limit:** the join remesh drops masks, polygroups, colour and higher levels on the active level, and costs 4.7 to 7.5 s on dense levels.
+- Starter shapes: `sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`.
 
 ### Mesh (`gouge-mesh`)
 
 - Parallel dual-contouring extraction on the sparse grid: one vertex per sign-changing cell (QEF, regularised and clamped to the cell), one quad per sign-changing grid edge, split into two triangles.
 - Normals from the interpolated field gradient. Triangles are wound outward.
-- Export: OBJ (with optional vertex normals), binary PLY, binary STL.
+- Attribute extraction (v0.5.0): the extracted `Mesh` carries optional `colors` (per-vertex RGB, only when colour blocks exist), `masks` (per-vertex mask, only when mask blocks exist) and `groups` (per-vertex polygroup id, only when group blocks exist). `view_colors(&mesh, mode)` builds the render colours for `clay`, `painted`, `mask` (blend toward blue 0.16, 0.42, 0.95) and `polygroup` (8-colour palette); `VIEW_MODES` lists them.
+- Export: OBJ with optional vertex colours (`v x y z r g b` when the mesh has colour) and optional vertex normals, binary PLY with vertex colours (the existing PLY layout already carried them), binary STL with no colour. Decimation averages colours on collapse and keeps the maximum mask. **Limit:** STL has no colour; retopology samples source colour at its output vertices only.
+- **Split by polygroup** was made faster in v0.5.0 (the voxelizer now splits triangles across worker threads and scans one band instead of two): 58.0 s against 84.3 s at res 192. It is still slow and the cut edge is still blocky.
 - **Decimation**: deterministic quadric error metric edge collapse with boundary and seam constraints (weight-100 planes; boundary edges collapse only along the boundary; non-manifold edges frozen). Target ratio 0.01 to 1; tested for closure, volume drift under 1% and a vertex error bound of 2.5 mean original edge lengths.
 - **Quad-dominant output** (OBJ and PLY): pairs triangles that share an edge into a quad when the four corners are convex and nearly planar with the shared edge as the shorter diagonal. **Partial**: measured 89% of faces became quads on the undecimated stone head and 73% after 0.25 decimation; the remaining faces stay triangles. STL stays triangles and rejects `--quads` with an error.
 - Import: OBJ (triangles, quads, negative indices) to a voxelized `.gouge` document.
@@ -116,7 +137,7 @@ All images below are real output from this repository. The 3D renders come from 
 - Orbit, pan and zoom camera with ray casting for picking.
 - Four materials: clay, stone, terracotta, graphite. Soft studio key and fill light, rim light, contact shadow, faint floor grid.
 - Supersampled PNG output (1 to 3) with an optional floor, optional `--wireframe` edge overlay, and `render --retopo N` to render a retopology mesh.
-- One material per frame: merged subtools are shaded with a single material, and there is no polygroup colour overlay.
+- One material per frame with optional vertex colour: `render --view clay|painted|mask|polygroup` and `SceneMesh.colors`. The shader uses the vertex colour as albedo when colours are supplied, so polypaint, the blue mask overlay and real polygroup colours are shaded by the same lighting; `clay` renders the material only. Merged subtools are still shaded with a single material. No colour in STL.
 - Runs on a software Vulkan device (Mesa lavapipe/llvmpipe), so it works in CI and on servers.
 
 ### Editor (`gouge-editor`)
@@ -129,23 +150,27 @@ All images below are real output from this repository. The 3D renders come from 
 - Remesh control with a voxels-per-unit or millimetre toggle, resolution slider, seam smoothing slider, Snap to voxel grid, Project detail and Fill small holes checkboxes, and a last-remesh summary.
 - Export section: Decimate slider (5% to 100%, off at 100%) and a Quad-dominant toggle for OBJ and PLY; the Export and PLY buttons apply these settings and the status line reports the decimation and quad counts.
 - **Retopology section** (v0.4.0): target quad slider (100 to 20,000), curvature slider, Guide tool toggle with Clear guides and a guide count; dragging on the viewport in guide mode records a guide polyline snapped to the surface. Run retopo shows quads, quad %, triangles, faces, vertices, mean and max surface distance, boundary edges and retopo resolution; Export OBJ writes the result next to the document. There is no retopology preview in the viewport.
-- **Polygroup & mask section** (v0.4.0): group id (1..255), paint radius, Paint at cursor, Fill surface, Clear groups, Mask group, Mask inverse, Grow, Shrink, Invert mask, Clear mask and mask block count. There is no polygroup colour overlay.
-- **Subtool panel** (v0.4.0): list with visibility checkbox, select, Merge into active and Remove per row, Add sphere, Duplicate, Split group and Rename. The viewport shows the active subtool; the new sections are below the fold at 900 px in the existing scroll area.
+- **Inspector tabs** (v0.5.0): the inspector is split into **Sculpt**, **Paint**, **Topology**, **Subtools** and **Export** tabs, so the below-fold problem at 900 px is fixed: each tab shows its own controls. `--tab NAME` sets the initial tab.
+- **View switch** (v0.5.0): Clay, Painted, Mask and Groups buttons set the viewport view mode; `--view MODE` sets it at start, and dragging a colour brush switches to Painted automatically.
+- **Paint tab** (v0.5.0): view switch, 8-swatch palette, hex field and Pick (eyedropper on click), Colour brush toggle (left drag paints in the viewport), Fill, Fill group and Clear paint, painted cell and colour block counts. In the left rail the Mask and Unmask brushes stay; when the colour brush is on, a left drag paints colour instead of sculpting.
+- **Insert mesh panel** (in Paint, v0.5.0): shape selector (sphere, cube, cylinder, cone, torus, head, blob), optional size, X/Y/Z rotation in degrees, Mirror X, Remesh join toggle, optional OBJ path and Insert.
+- **Mask controls** (in Paint, v0.5.0): Cavity threshold and Mask cavity; the existing polygroup, Grow, Shrink, Invert and Clear controls are under **Topology** with the retopology and subtool tools.
+- **Subtool panel** (in Subtools): list with visibility checkbox, select, Merge into active and Remove per row, Add sphere, Duplicate, Split group and Rename. The viewport shows the active subtool.
 - Material swatches with a live viewport preview and a floor toggle.
 - Undo/redo buttons and shortcuts with the undo history memory readout; file actions (new, open, save `.gouge`, import OBJ, export OBJ/PLY) with native file dialogs; drag-and-drop of `.gouge` and `.obj` files onto the window; document stats and status bar.
-- Headless `--screenshot` mode for CI and for the showcase images in this README, and `--smoke-test` for the windowed CI check.
+- Headless `--screenshot` mode for CI and for the showcase images in this README, `--smoke-test` for the windowed CI check, and `--view MODE` / `--tab NAME` startup flags for both screenshot and windowed modes.
 
 ### CLI (`gouge`)
 
-- `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `groups`, `group-paint`, `group-fill`, `group-clear`, `mask-group`, `mask-grow`, `mask-shrink`, `mask-invert`, `mask-clear`, `subtools`, `subtool-add`, `subtool-select`, `subtool-rename`, `subtool-visible`, `subtool-duplicate`, `subtool-remove`, `subtool-merge`, `subtool-split`, `import`, `export`, `render`, `batch`, `mcp`, plus `--version` and `--threads N`.
-- `remesh` takes `--res`, `--voxel-size-mm`, `--smooth`, `--snap-grid`, `--project`, `--fill-holes` and `--hole-limit`; `export` takes `--decimate <ratio>`, `--quads` and `--all` (merge visible subtools); `render` takes `--wireframe` and `--retopo N`; `subtool-add` takes `--offset`; `brush`, `remesh` and export reports include history, decimation and quad counts; batch steps `subdivide`, `set_level` and `delete_higher`; `info` shows `active_level` and `level_count`.
+- `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `groups`, `group-paint`, `group-fill`, `group-clear`, `mask-group`, `mask-grow`, `mask-shrink`, `mask-invert`, `mask-clear`, `mask-cavity`, `paint`, `paint-fill`, `paint-clear`, `pick-color`, `insert-mesh`, `subtools`, `subtool-add`, `subtool-select`, `subtool-rename`, `subtool-visible`, `subtool-duplicate`, `subtool-remove`, `subtool-merge`, `subtool-split`, `import`, `export`, `render`, `batch`, `mcp`, plus `--version` and `--threads N`.
+- `remesh` takes `--res`, `--voxel-size-mm`, `--smooth`, `--snap-grid`, `--project`, `--fill-holes` and `--hole-limit`; `export` takes `--decimate <ratio>`, `--quads` and `--all` (merge visible subtools); `render` takes `--wireframe`, `--retopo N` and `--view clay|painted|mask|polygroup`; `paint` takes `--points`, `--color`, `--radius`, `--strength`; `paint-fill` takes `--color` and optional `--group`; `mask-cavity` takes `--threshold` and `--invert`; `insert-mesh` takes `--shape` or `--file`, `--at`, `--size`, `--rotation`, `--mirror-x`, `--no-remesh`; `subtool-add` takes `--offset`; coordinates that can be negative accept hyphen values; batch steps cover all new operations; `info` shows `active_level`, `level_count` and paint info.
 - Every command that reports data has a `--json` flag.
 - Batch scripts run a pipeline of steps in one process. See [docs/CLI.md](docs/CLI.md).
 
 ### MCP server (`gouge mcp`)
 
 - JSON-RPC 2.0 over stdio, protocol version `2025-03-26` (with fallback to older versions requested by the client).
-- 39 tools: `create_document`, `open_document`, `save_document`, `apply_stroke`, `apply_stroke_spec`, `remesh`, `subdivide`, `levels`, `set_level`, `delete_higher_levels`, `set_symmetry`, `undo`, `redo`, `sculpt_info` (now with `subtools`, `active_subtool`, `groups`), `history`, `set_history_budget`, `import_obj`, `export_mesh` (now with `all`), `render_viewport`, `list_brushes`, and the v0.4.0 tools `retopo`, `paint_polygroup`, `fill_polygroup`, `polygroups`, `clear_polygroups`, `mask_by_polygroup`, `grow_mask`, `shrink_mask`, `invert_mask`, `clear_mask`, `list_subtools`, `add_subtool`, `select_subtool`, `rename_subtool`, `set_subtool_visible`, `duplicate_subtool`, `remove_subtool`, `merge_subtool`, `split_subtool`. Server version `0.4.0`.
+- 46 tools: the 39 v0.4.0 tools plus the seven v0.5.0 tools `paint_color`, `fill_color`, `fill_group_color`, `clear_color`, `pick_color`, `mask_by_cavity` and `insert_mesh`. `render_viewport` takes `view` (`clay`, `painted`, `mask`, `polygroup`) and reports `vertex_color`; `export_mesh` reports `color`; `sculpt_info` adds paint info. Server version `0.5.0`.
 - Tool list, schemas and client config in [docs/MCP.md](docs/MCP.md).
 
 ## Quick start
@@ -156,8 +181,8 @@ You need a stable Rust toolchain (tested with 1.100.1) and the usual Cargo build
 
 ```bash
 cargo build --release --locked -p gouge-cli -p gouge-app
-./target/release/gouge --version        # gouge 0.4.0
-./target/release/gouge-editor --version # gouge-editor 0.4.0
+./target/release/gouge --version        # gouge 0.5.0
+./target/release/gouge-editor --version # gouge-editor 0.5.0
 ```
 
 ### Desktop app
@@ -166,6 +191,7 @@ cargo build --release --locked -p gouge-cli -p gouge-app
 gouge-editor                      # empty editor: pick New or Open
 gouge-editor --demo stone         # head base with the showcase strokes
 gouge-editor --open sculpt.gouge
+gouge-editor --open painted.gouge --view painted --tab paint   # open in painted view on the Paint tab
 ```
 
 The windowed app was compiled and linked on the build VM but could not be opened there (no display server, no window manager). CI runs a windowed smoke test under Xvfb: it starts `gouge-editor --demo stone --smoke-test` and checks that the "Gouge" window maps and the app exits cleanly. Live windowed interaction, native dialogs and drag-and-drop on a real desktop are unverified on the build VM; try them on your desktop.
@@ -210,6 +236,18 @@ gouge subtool-add head.gouge --shape sphere --res 64 --name orb --material stone
 gouge export head.gouge scene.obj --all
 gouge render head.gouge --out head-wire.png --wireframe
 
+# Polypaint, masks by cavity and insert mesh
+gouge paint head.gouge --points "0.17,0.055,0.43;0.12,0.10,0.44" --radius 0.13 --color "#c94a35"
+gouge paint-fill head.gouge --group 2 --color "#d9a441"
+gouge pick-color head.gouge --point "0.17,0.055,0.43"
+gouge export head.gouge painted.ply            # PLY and OBJ carry vertex colour
+gouge render head.gouge --out painted.png --view painted --material clay
+gouge mask-cavity head.gouge --threshold 1.0
+gouge render head.gouge --out mask.png --view mask
+gouge new insert.gouge --shape sphere --res 192
+gouge insert-mesh insert.gouge --shape cylinder --at "0.52,0.10,0" --size 0.42 --rotation "0,0,25"
+gouge render insert.gouge --out insert.png
+
 # Numbers for any document
 gouge info head.gouge --json
 ```
@@ -233,41 +271,42 @@ A session: call `create_document` with `{"shape": "sphere", "res": 96}`, then `a
 
 ## Downloads
 
-Release **v0.4.0** on the [releases page](https://github.com/opencodepers/gouge/releases/tag/v0.4.0) has 9 assets:
+Release **v0.5.0** on the [releases page](https://github.com/opencodepers/gouge/releases/tag/v0.5.0) has 9 assets:
 
 | Asset | Contents |
 | --- | --- |
-| `gouge-v0.4.0-linux-x86_64.tar.gz` + `.sha256` | `gouge` and `gouge-editor` for Linux x86_64, README, LICENSE, examples |
-| `gouge-v0.4.0-macos-arm64.tar.gz` + `.sha256` | `gouge` and `gouge-editor` for macOS arm64, README, LICENSE, examples |
-| `gouge-v0.4.0-windows-x86_64.zip` + `.sha256` | `gouge.exe` and `gouge-editor.exe` for Windows x86_64, README, LICENSE, examples |
-| `gouge-v0.4.0-source.tar.gz` + `.sha256` | Source tree at tag `v0.4.0` |
-| `gouge-v0.4.0-SHA256SUMS.txt` | Combined SHA-256 for every archive |
+| `gouge-v0.5.0-linux-x86_64.tar.gz` + `.sha256` | `gouge` and `gouge-editor` for Linux x86_64, README, LICENSE, examples |
+| `gouge-v0.5.0-macos-arm64.tar.gz` + `.sha256` | `gouge` and `gouge-editor` for macOS arm64, README, LICENSE, examples |
+| `gouge-v0.5.0-windows-x86_64.zip` + `.sha256` | `gouge.exe` and `gouge-editor.exe` for Windows x86_64, README, LICENSE, examples |
+| `gouge-v0.5.0-source.tar.gz` + `.sha256` | Source tree at tag `v0.5.0` |
+| `gouge-v0.5.0-SHA256SUMS.txt` | Combined SHA-256 for every archive |
 
-The Linux archive was built and checked on the build VM. The macOS arm64 and Windows x86_64 archives are built by the release workflow on GitHub runners (`.github/workflows/release.yml`); they were not run on the build VM. Verify downloads with `sha256sum -c gouge-v0.4.0-linux-x86_64.tar.gz.sha256` or compare against `gouge-v0.4.0-SHA256SUMS.txt`.
+The Linux archive was built and checked on the build VM. The macOS arm64 and Windows x86_64 archives are built by the release workflow on GitHub runners (`.github/workflows/release.yml`); they were not run on the build VM. Verify downloads with `sha256sum -c gouge-v0.5.0-linux-x86_64.tar.gz.sha256` or compare against `gouge-v0.5.0-SHA256SUMS.txt`.
 
 ## Verified and unverified
 
-Verified on the build VM (Freebuff cloud VM, Linux 7.0.0-38-generic x86_64, no display, Rust 1.100.1; this session the VM reported 4 vCPUs of an AMD Ryzen 7 3800X and 7.9 GiB RAM, earlier sessions 2 vCPU and 3.9 GiB; Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`):
+Verified on the build VM (Freebuff cloud VM, Linux 7.0.0-38-generic x86_64, no display, Rust 1.100.1; this session the VM reported **4 vCPUs of an AMD Ryzen 7 3800X and 7.9 GiB RAM**, earlier sessions 2 vCPU and 3.9 GiB; Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`; release binary `gouge 0.5.0`):
 
-- `cargo test --workspace`: 75 tests pass (32 core: 16 engine, 2 golden against v0.1.0 hashes, 7 v0.2 features, 5 v0.3 features, 2 v0.4 polygroups/subtools; 17 mesh: 7 mesh, 1 golden, 2 decimation, 3 quads, 4 retopology/split; 6 headless editor input tests; 11 CLI integration; 9 MCP protocol).
-- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
-- **Retopology** (llvmpipe VM, release binary): sphere res 256 target 1000 -> 894 quads + 212 triangles (80.8% quads), 1002 vertices, mean surface distance 2.3e-5, max 4.6e-5, 0 boundary edges, 5.9 to 7.4 s; sphere target 4000 -> 3580 quads + 840 triangles (81.0%), 1.8 to 2.5 s; stone head res 256 target 2000 -> 1487 quads + 1026 triangles (59.2%), mean 2.5e-5, max 4.6e-5, 0 boundary edges, 3.7 to 4.5 s; target 4000 -> 3030 quads + 1940 triangles (61.0%), 2.4 to 2.8 s; two guide strokes accepted and deterministic.
-- **Polygroups and masks** (sphere res 256, 7,232 blocks, batch): paint 156,853 cells in 2.4 ms; mask by group 12.8 ms; grow 1 step 550.5 ms, 4 steps 2,738.7 ms; shrink 1 step 120.2 ms; invert 238.6 ms; clear 12.6 ms; fill 3,702,784 cells in 15.2 ms.
-- **Subtools** (batch): add cube res 128 to sphere res 192 in 17.1 ms; select 0.2 to 0.4 ms; split by polygroup 6,572 triangles in **84.3 s** at 347k triangles; merge differently resolved subtool in 515.7 ms; duplicate 0.7 ms; save/load of a 2-subtool head (28,458,433 bytes) in 36.7 ms load + 24.8 ms info extraction.
-- **Format v3**: single-subtool and multi-subtool round trips, polygroup and mask persistence, old version 1 layout opens and rewrites as v3, version 4 rejected, history not saved; tested.
-- **Other**: quickstart batch (new blob 128 + info) 131.6 ms; remesh 600 to 800 v/unit 4,102 ms (v0.3.0: 3,791 ms); editor screenshot 1.26 s (v0.3.0: 1.55 s); headless render with `--wireframe` 682.5 ms for the 750k-triangle head at 1200 x 1200.
-- **Showcase**: `retopo-head.png`, `subtool-split.png`, `subtools.png` and a retaken `editor.png` were generated from release binaries and checked by eye. No polygroup colour view was made because the renderer does not shade polygroups.
-- Determinism: retopology gives identical counts and positions across runs and in tests; merged export order is subtool index order.
+- `cargo test --workspace --locked`: **82 tests pass** (34 core: 16 engine, 2 golden against v0.1.0 hashes, 7 v0.2, 5 v0.3, 2 v0.4, 2 v0.5 polypaint/masks/insert; 19 mesh: 7 mesh, 1 golden, 2 decimation, 3 quads, 4 topology/split, 2 v0.5 colour/attribute carry; 7 headless editor input; 12 CLI integration; 10 MCP protocol). `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` pass.
+- **Polypaint** (release binary, bench log): stone head res 256 with 9,214 blocks and 750,576 triangles; 4-point terracotta stroke radius 0.13 painted 284,680 cells in 370 blocks (28.3 ms), a 2-point blue stroke radius 0.10 painted 75,189 cells in 153 blocks (5.7 ms); `pick-color` returned `#a8887f` on a painted cell; paint info: 446 colour blocks, 182,971 painted cells; file 28,176,613 bytes (unpainted 20,473,313 bytes), load 49.2 ms, extraction 235.2 ms; fill whole head 4,717,568 cells in 9,214 blocks (47.6 ms); fill by polygroup 95,672 cells (4.5 ms); clear colour 446 blocks (2.0 ms).
+- **Views** (1200 x 1200, supersample 2, stone head): clay 282 to 449 ms, painted 312 to 380 ms, mask 290 to 403 ms, polygroup 303 to 439 ms; extraction 210 to 323 ms; vertex colour active only for painted, mask and polygroup. `polypaint-head.png`, `mask-overlay.png`, `polygroups.png` and `insert-mesh.png` were generated from release binaries and checked by eye.
+- **Masks** (sphere res 256, 7,232 blocks, batch): group paint 2.3 ms; mask by group 11.3 ms; grow 1 step **78.9 to 117.1 ms** (v0.4.0: 550.5 ms); shrink 1 step 22.7 ms; invert 206.2 ms; clear 15.6 ms; fill 3,702,784 cells 14.0 ms. Cavity mask at threshold 1.0: sphere 351,630 protected cells; stone head 644,166 protected cells in 6,614 blocks, 365.1 to 436.7 ms.
+- **Insert mesh** (sphere res 192, 346,956 triangles, 4,144 blocks): cylinder at (0.55,0,0) size 0.4, rotation 0,0,25 with remesh join 4,706.2 ms -> 493,248 triangles, 6,203 blocks; same without remesh 469.6 ms -> 385,732 triangles, 5,768 blocks; cone at (0.6,0.2,0) size 0.35 with X mirror and no remesh 450.8 ms -> 520,140 triangles; OBJ cube insert with remesh 7,453.8 ms -> 695,216 triangles, 8,094 blocks.
+- **Split by polygroup** (sphere res 192 + cube res 128 subtool, batch): 6,572 new and 340,384 remaining triangles in **57,993.0 ms** (v0.4.0: 84,299.5 ms; the cut edge is still blocky); merge 461.7 ms; add subtool 16.7 ms; duplicate 0.6 ms.
+- **Other**: remesh 600 to 800 v/unit 3,410.9 ms (71,095 blocks; v0.4.0 measured 4,102.1 ms on the same VM type); quickstart (new blob 128 + info) 63.4 ms, file 5,332,799 bytes; editor screenshot 1440 x 900 in painted view on the Paint tab 607.5 ms (v0.4.0 demo screenshot 1.26 s). Extrapolations are not used.
+- **Format v4**: round trips of colour blocks, masks, groups and subtools; v1, v2 and v3 files open and rewrite as v4; unsupported versions rejected; history not saved. Tested in core, CLI and MCP.
+- **Showcase**: `polypaint-head.png`, `mask-overlay.png`, `polygroups.png`, `insert-mesh.png` and a retaken `editor.png` in painted view on the Paint tab were generated from release binaries and checked by eye.
 
 Not verified on the build VM:
 
-- **Windowed desktop interaction and native dialogs.** `gouge-editor` builds, its UI renders through the headless path, the headless input tests drive the real UI code (including drawing a guide by pointer drag), and CI runs a windowed smoke test under Xvfb (`windowed-smoke` job). No live window was opened on the build VM (no display server), and native dialog opening is not automated on any machine.
-- **Drag-and-drop from a real file manager.** Covered by a headless egui drop-event test; the desktop gesture itself was not tried on the build VM.
+- **Windowed desktop interaction and native dialogs.** `gouge-editor` builds, its UI renders through the headless path, the 7 headless input tests drive the real UI code (including painting by a colour-brush drag and the tabs at 900 px), and CI runs a windowed smoke test under Xvfb. No live window was opened on the build VM, and native dialog opening is not automated.
+- **Drag-and-drop from a real file manager.** Covered by a headless egui drop-event test; the desktop gesture was not tried on the build VM.
 - **Hardware GPU performance.** All render timings come from llvmpipe on the CPU. No GPU was present.
 - **macOS arm64 and Windows x86_64 binaries.** Built by the release workflow only; the CI test matrix covers macOS and Windows but has not run the binaries on those systems here.
-- **Editor look below the fold at 900 px.** The new Subtools, Polygroup & mask and Retopology sections are in the existing scroll area below Brush, Multires and Remesh; they were not clicked in a live window, only through headless input tests and public control methods.
-- **Not built or only partial in v0.4.0:** explicit edge-loop flow in retopology (quad-dominant, 59% to 61% on the stone head, 81% on a sphere; guides and curvature only steer density); fast split by polygroup (84.3 s at res 192; blocky cut edge); per-subtool material in merged renders and polygroup colour overlay; ZSphere-like blockout (separate experiment).
-- **Still open from earlier releases:** adaptive remesh density (one voxel size per level), fast low-level multires propagation (a base-level stroke with two higher levels took about 10 s on 2 vCPU), and interactive speed at 10M+ triangles (background extraction, stroke about 4 to 5 s on 2 vCPU). Details and limits are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- **Editor look below the fold at 900 px in a live window.** Tabs were checked in the headless screenshot and input tests; clicking in a live window was not tried.
+- **Layer-like morph targets were NOT built in v0.5.0.** They stay in the roadmap; there is no hidden control for them.
+- **Not fixed or only partial in v0.5.0:** split by polygroup is still slow (57.99 s at res 192) with a blocky cut edge; the insert join remesh drops masks, polygroups, colour and higher levels on the active level and takes 4.7 to 7.5 s on dense levels; low-level multires propagation is still slow (about 10 s for a base-level stroke with two higher levels on 2 vCPU, not re-measured); retopology stays quad-dominant (59% to 61% quads on the stone head, no edge loops); adaptive remesh density is not built; merged renders shade all subtools with one material; decimation and retopology carry colour approximately (colour averages on collapse, retopology samples source colour); STL has no colour; colour resolution follows the voxel grid and pure black reads as unpainted.
+- **Still open from earlier releases:** interactive speed at 10M+ triangles (background extraction, stroke about 4 to 5 s on 2 vCPU); ZSphere-like blockout (separate experiment).
 
 ## Documentation
 
@@ -275,7 +314,7 @@ Not verified on the build VM:
 - [docs/CLI.md](docs/CLI.md): every command, flag, JSON shape, stroke spec and batch step.
 - [docs/MCP.md](docs/MCP.md): MCP tools, schemas, errors, client config.
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the 10M+ triangle proof, named machine, method, limits.
-- [docs/ROADMAP.md](docs/ROADMAP.md): v0.1.0 to v0.4.0 (done) and planned releases (v0.5.0 Paint and masks is next).
+- [docs/ROADMAP.md](docs/ROADMAP.md): v0.1.0 to v0.5.0 (done) and planned releases (v0.6.0 AI to base sculpt is next).
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) and [docs/DECISIONS.md](docs/DECISIONS.md): release notes and numbered design decisions.
 - [docs/BRAND.md](docs/BRAND.md): Meridian tokens, the Gouge mark, voice and asset rules.
 - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): build, test, style, release steps.

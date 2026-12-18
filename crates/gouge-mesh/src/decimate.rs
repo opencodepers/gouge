@@ -162,6 +162,10 @@ struct Decimator {
     alive: Vec<bool>,
     boundary: Vec<bool>,
     quadric: Vec<Quadric>,
+    /// Optional per-vertex attributes carried across collapses (averaged on merge).
+    colors: Option<Vec<[f32; 3]>>,
+    masks: Option<Vec<f32>>,
+    groups: Option<Vec<u8>>,
     tris: Vec<[u32; 3]>,
     face_alive: Vec<bool>,
     faces_of: Vec<Vec<u32>>,
@@ -352,6 +356,17 @@ impl Decimator {
         self.quadric[a as usize].add(&qb);
         self.weight[a as usize] = self.weight[a as usize].min(self.weight[b as usize]);
         self.pos[a as usize] = new_pos;
+        if let Some(c) = &mut self.colors {
+            let (ca, cb) = (c[a as usize], c[b as usize]);
+            c[a as usize] = [
+                0.5 * (ca[0] + cb[0]),
+                0.5 * (ca[1] + cb[1]),
+                0.5 * (ca[2] + cb[2]),
+            ];
+        }
+        if let Some(m) = &mut self.masks {
+            m[a as usize] = m[a as usize].max(m[b as usize]);
+        }
         self.boundary[a as usize] = self.boundary[a as usize] || self.boundary[b as usize];
         self.alive[b as usize] = false;
         self.live_faces -= removed.min(self.live_faces);
@@ -515,12 +530,18 @@ pub fn decimate_mesh_weighted(
             }
         })
         .collect();
+    let colors = mesh.colors.as_ref().filter(|c| c.len() == nverts).cloned();
+    let masks = mesh.masks.as_ref().filter(|m| m.len() == nverts).cloned();
+    let groups = mesh.groups.as_ref().filter(|g| g.len() == nverts).cloned();
     let mut dec = Decimator {
         pos,
         weight: vweight,
         alive: vec![true; nverts],
         boundary,
         quadric,
+        colors,
+        masks,
+        groups,
         tris,
         face_alive: vec![true; nfaces],
         faces_of,
@@ -563,6 +584,9 @@ pub fn decimate_mesh_weighted(
     // Compact live faces and used vertices, keeping original order for determinism.
     let mut remap = vec![u32::MAX; nverts];
     let mut new_positions: Vec<[f32; 3]> = Vec::new();
+    let mut new_colors: Option<Vec<[f32; 3]>> = dec.colors.as_ref().map(|_| Vec::new());
+    let mut new_masks: Option<Vec<f32>> = dec.masks.as_ref().map(|_| Vec::new());
+    let mut new_groups: Option<Vec<u8>> = dec.groups.as_ref().map(|_| Vec::new());
     let mut new_indices: Vec<u32> = Vec::with_capacity(dec.live_faces * 3);
     for (i, t) in dec.tris.iter().enumerate() {
         if !dec.face_alive[i] {
@@ -576,6 +600,15 @@ pub fn decimate_mesh_weighted(
                 remap[v as usize] = new_positions.len() as u32;
                 let p = dec.pos[v as usize];
                 new_positions.push([p.x, p.y, p.z]);
+                if let (Some(dst), Some(src)) = (&mut new_colors, &dec.colors) {
+                    dst.push(src[v as usize]);
+                }
+                if let (Some(dst), Some(src)) = (&mut new_masks, &dec.masks) {
+                    dst.push(src[v as usize]);
+                }
+                if let (Some(dst), Some(src)) = (&mut new_groups, &dec.groups) {
+                    dst.push(src[v as usize]);
+                }
             }
             new_indices.push(remap[v as usize]);
         }
@@ -585,7 +618,9 @@ pub fn decimate_mesh_weighted(
     let out = Mesh {
         positions: new_positions,
         normals,
-        colors: None,
+        colors: new_colors,
+        masks: new_masks,
+        groups: new_groups,
         indices: new_indices,
     };
     (

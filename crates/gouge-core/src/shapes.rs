@@ -5,7 +5,9 @@ use crate::volume::{classify, li, BAND, BLOCK, BLOCK_POINTS};
 use glam::Vec3;
 
 /// Names of the built-in starter shapes.
-pub const SHAPE_NAMES: [&str; 4] = ["sphere", "cube", "head", "blob"];
+pub const SHAPE_NAMES: [&str; 7] = [
+    "sphere", "cube", "cylinder", "cone", "torus", "head", "blob",
+];
 
 #[inline]
 fn smin(a: f32, b: f32, k: f32) -> f32 {
@@ -36,6 +38,30 @@ fn cube_sdf(p: Vec3) -> f32 {
     let d = q.max_element() - 0.42;
     // Small rounding so dual contouring has clean normals along the edges.
     d - 0.02
+}
+
+fn cylinder_sdf(p: Vec3) -> f32 {
+    // Rounded cylinder: radius 0.36, half height 0.46, edge rounding 0.05.
+    let r = 0.36;
+    let h = 0.46;
+    let q = Vec3::new((p.x * p.x + p.z * p.z).sqrt() - r, p.y.abs() - h, 0.0);
+    q.x.max(q.y).min(0.0) + Vec3::new(q.x.max(0.0), q.y.max(0.0), 0.0).length() - 0.05
+}
+
+fn cone_sdf(p: Vec3) -> f32 {
+    // Truncated cone: base radius 0.44 at y = -0.5, tip radius 0.06 at y = 0.5, rounded.
+    let h = 1.0f32;
+    let t = ((p.y + 0.5) / h).clamp(0.0, 1.0);
+    let rr = 0.44 + (0.06 - 0.44) * t - 0.04;
+    let radial = (p.x * p.x + p.z * p.z).sqrt() - rr;
+    let dy = p.y.abs() - 0.5;
+    radial.max(dy).min(0.0) + Vec3::new(radial.max(0.0), dy.max(0.0), 0.0).length() - 0.04
+}
+
+fn torus_sdf(p: Vec3) -> f32 {
+    // Torus around the Y axis: major radius 0.34, tube radius 0.16.
+    let q = Vec3::new((p.x * p.x + p.z * p.z).sqrt() - 0.34, p.y, 0.0);
+    q.length() - 0.16
 }
 
 fn blob_sdf(p: Vec3) -> f32 {
@@ -118,6 +144,9 @@ pub fn shape_sdf(name: &str, p: Vec3) -> Option<f32> {
     match name {
         "sphere" => Some(sphere_sdf(p)),
         "cube" => Some(cube_sdf(p)),
+        "cylinder" => Some(cylinder_sdf(p)),
+        "cone" => Some(cone_sdf(p)),
+        "torus" => Some(torus_sdf(p)),
         "head" => Some(head_sdf(p)),
         "blob" => Some(blob_sdf(p)),
         _ => None,
@@ -128,6 +157,9 @@ fn shape_bounds(name: &str) -> (Vec3, Vec3) {
     match name {
         "sphere" => (Vec3::splat(-0.55), Vec3::splat(0.55)),
         "cube" => (Vec3::splat(-0.46), Vec3::splat(0.46)),
+        "cylinder" => (Vec3::new(-0.45, -0.55, -0.45), Vec3::new(0.45, 0.55, 0.45)),
+        "cone" => (Vec3::new(-0.5, -0.55, -0.5), Vec3::new(0.5, 0.55, 0.5)),
+        "torus" => (Vec3::new(-0.54, -0.2, -0.54), Vec3::new(0.54, 0.2, 0.54)),
         "head" => (Vec3::new(-0.55, -1.06, -0.56), Vec3::new(0.55, 0.68, 0.62)),
         _ => (Vec3::splat(-0.62), Vec3::splat(0.62)),
     }

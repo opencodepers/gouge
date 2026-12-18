@@ -15,6 +15,12 @@ Commands:
   levels  Show the multires level stack and the active level
   set-level  Switch the active multires level (0 = base)
   delete-higher  Delete every multires level above the active one
+  paint   Paint polypaint colour along points
+  paint-fill  Fill the whole surface or one polygroup with a colour
+  paint-clear  Remove every polypaint colour block on the active level
+  pick-color  Read the polypaint colour at a point on the surface
+  mask-cavity  Mask surface cells with concave curvature above a threshold
+  insert-mesh  Insert a starter shape or OBJ mesh into the active level
   import  Voxelize an OBJ mesh into a new .gouge document
   export  Export the extracted mesh as OBJ, PLY or STL
   render  Render the sculpt to a PNG with the wgpu viewport renderer
@@ -29,7 +35,7 @@ Global options:
 
 Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. Errors go to stderr as `error: <message>`.
 
-`gouge --version` prints `gouge 0.4.0`.
+`gouge --version` prints `gouge 0.5.0`.
 
 ## World space and the `.gouge` format
 
@@ -265,9 +271,9 @@ gouge export [OPTIONS] <PATH> <OUTPUT>
 
 Extracts the mesh and writes it:
 
-- **OBJ**: `v`, `vn`, and `f` lines with `v//vn` indices, one triangle per face. With `--no-normals`, faces are `f v v v`. With `--quads` paired triangles are written as 4-index faces.
-- **PLY**: binary little-endian with `x y z` and `nx ny nz` vertex properties and `vertex_indices` faces (3 or 4 indices with `--quads`).
-- **STL**: binary, 84-byte header plus 50 bytes per triangle. `--quads` is rejected for STL with an error; `--decimate` works.
+- **OBJ**: `v` with optional `r g b` vertex colour appended (`v x y z r g b`) when the document has colour, `vn`, and `f` lines with `v//vn` indices, one triangle per face. With `--no-normals`, faces are `f v v v`. With `--quads` paired triangles are written as 4-index faces.
+- **PLY**: binary little-endian with `x y z`, `nx ny nz` and `red green blue` vertex properties when the document has colour, and `vertex_indices` faces (3 or 4 indices with `--quads`).
+- **STL**: binary, 84-byte header plus 50 bytes per triangle. **STL has no colour** (and no masks/groups): only geometry is written. `--quads` is rejected for STL with an error; `--decimate` works (colours are averaged on collapse).
 
 `--decimate` runs a deterministic quadric error metric (QEM) edge collapse before writing. Boundary and seam vertices are constrained with perpendicular planes of weight 100, interior edges touching a boundary are never collapsed, and boundary edges collapse only along themselves. The target is a triangle ratio: 0.5 aims for half the triangles; the ratio is clamped to 0.01..=1 and 1 means no decimation. Volume and shape drift stay small (measured in [PERFORMANCE.md](PERFORMANCE.md)).
 
@@ -289,12 +295,15 @@ gouge render [OPTIONS] --out <OUT> <PATH>
   --material <MATERIAL>        clay, stone, terracotta or graphite [default: clay]
   --supersample <SUPERSAMPLE>  Supersampling factor, 1 to 3 [default: 2]
   --no-floor                   Hide the studio floor grid
+  --view <VIEW>                clay, painted, mask or polygroup [default: clay]
   --json                       Print JSON instead of text
 ```
 
 Extracts the mesh and renders it with the shared wgpu viewport renderer: dark studio backdrop, soft key and fill light, contact shadow under the model, faint floor grid. Without `--yaw`, `--pitch` or `--distance`, the camera frames the mesh bounds. Negative values must be written as `--yaw=-0.6`.
 
-JSON output: `{"output", "width", "height", "supersample", "material", "triangles", "vertices", "bytes", "adapter", "extraction_ms", "render_ms", "peak_memory_bytes"}`. `adapter` names the Vulkan adapter that ran the render, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
+`--view clay` shades only the material; `painted` shows polypaint over the paint base colour; `mask` blends the protection mask toward blue; `polygroup` paints polygroup ids with an 8-colour palette. Views other than `clay` use the vertex colour path.
+
+JSON output: `{"output", "width", "height", "supersample", "material", "view", "vertex_color", "triangles", "vertices", "bytes", "adapter", "extraction_ms", "render_ms", "peak_memory_bytes"}`. `adapter` names the Vulkan adapter that ran the render, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
 
 ## `gouge batch`
 
@@ -346,7 +355,13 @@ Runs steps in order inside one process, so undo history spans steps. Relative pa
 | `import` | `path`, `res`, `out` (optional) | Voxelizes an OBJ into a new current document |
 | `export` | `out`, `format` (optional), `decimate` (ratio), `quads` (boolean) | Extracts the mesh and writes OBJ, PLY or STL. The format follows the extension or `$format` |
 | `info` | `print` (default true) | Extracts the mesh and prints the summary line |
-| `render` | `out`, `width`, `height`, `supersample`, `material`, `yaw`, `pitch`, `distance`, `show_floor` | Renders a PNG |
+| `render` | `out`, `width`, `height`, `supersample`, `material`, `yaw`, `pitch`, `distance`, `show_floor`, `view` (`clay`, `painted`, `mask`, `polygroup`) | Renders a PNG |
+| `paint` | `points`, `radius`, `color`, `strength` | Paints polypaint colour along the points. Undoable |
+| `paint_fill` | `color`, optional `group` | Fills the whole surface or that polygroup with colour. Undoable |
+| `paint_clear` | none | Removes every colour block on the active level. Undoable |
+| `pick_color` | `point` | Prints the colour hex and painted/unpainted |
+| `mask_cavity` / `mask_cavity_inv` | `threshold` (default 1.0), optional `invert` | Masks concave surface cells (or the other cells with `invert` / `_inv`). Undoable |
+| `insert_mesh` | `shape` or `file`, `at` or `position`, `size`, `rotation` or `rotation_deg`, `mirror_x`, `remesh_join` (default true) | Inserts a shape or OBJ into the active level; the join remesh is a second undo step |
 | `note`, `echo` | `text` | Prints the text |
 
 Every step prints one line `[n] ...` so a batch log reads like a transcript. Batch scripts do not have `--json`.
@@ -384,6 +399,34 @@ Each mutating command saves the document. Mask JSON: `action`, `protected_cells`
 - `info` adds `active_subtool`, `subtools` (same shape as `subtools --json`), `groups`, and `volume.group_blocks`.
 - Batch steps: `retopo` (`target_quads`, `curvature`, `out`), `group_paint` (`points`, `radius`, `group`), `group_fill` (`seed`, `group`), `group_clear`, `mask_group` (`group`, `invert`), `mask_grow` / `mask_shrink` (`steps`), `mask_invert`, `mask_clear`, `subtool_add` (`shape`, `res`, `name`, `material`, `offset`), `subtool_select` (`index`), `subtool_rename` (`index`, `name`), `subtool_visible` (`index`, `visible`), `subtool_duplicate`, `subtool_remove` (`index`), `subtool_merge` (`index`), `subtool_split` (`group`), and `export` accepts `all`; `render` accepts `wireframe`.
 
+## Paint and colour commands (v0.5.0)
+
+### `gouge paint <PATH> --points "x,y,z;x,y,z" --color COLOR [--radius R] [--strength S] [--json]`
+
+Paints polypaint colour on the surface of the active level. Each point snaps to the surface; cells within `--radius` (default 0.1) blend toward `--color` by falloff and `--strength` (0 to 1, default 1). Masked cells are skipped or weakened (mask >= 128 is skipped). With X symmetry on, each point is mirrored across X = 0. `--color` is `#rrggbb` or `r,g,b` (0..1, or 0..255 when any value is above 1). Negative coordinates work without `=`. JSON fields: `action`, `cells`, `blocks_changed`, `color` (0..1 RGB array), `hex`, `ms`. Undoable.
+
+### `gouge paint-fill <PATH> --color COLOR [--group ID] [--json]`
+
+Fills every surface cell of the active level with the colour, or only cells of polygroup `--group` (1..255). JSON fields: `action`, `cells`, `blocks_changed`, `color` (0..1 RGB array), `hex`, `ms`. Undoable.
+
+### `gouge paint-clear <PATH> [--json]`
+
+Removes every polypaint colour block on the active level. JSON: the clear stats (`action`, `cells`, `blocks_changed`, `color`), `ms`, and `paint` (`color_blocks`, `painted_cells`, `painted`). Undoable.
+
+### `gouge pick-color <PATH> --point "x,y,z" [--json]`
+
+Snaps the point to the surface and reads the blended colour there. JSON: `rgb` (0..1), `hex`, `painted` (false when the cell has no stored colour). Does not change the document.
+
+### `gouge mask-cavity <PATH> [--threshold T] [--invert] [--json]`
+
+Masks surface cells whose concave curvature exceeds `--threshold` in inverse world units (default 1.0; 1.0 is roughly a concave radius of 1 world unit). `--invert` masks every other surface cell. JSON: `action`, `protected_cells`, `mask_blocks`, `threshold`, `ms`. Undoable. Masked cells are protected from sculpt, colour and fill brushes.
+
+## Insert mesh (v0.5.0)
+
+### `gouge insert-mesh <PATH> (--shape SHAPE | --file OBJ) [--at "x,y,z"] [--size S] [--rotation "rx,ry,rz"] [--mirror-x] [--no-remesh] [--json]`
+
+Inserts a starter shape (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or a saved OBJ mesh into the active level at world position `--at` (default 0,0,0). `--size` scales the largest source dimension to that many world units (omit to keep the source size); `--rotation` is XYZ Euler in degrees; `--mirror-x` also inserts a copy mirrored across X = 0. The source is voxelized on the active grid and min-unioned into the level (undo step one). By default the level is then remeshed at the same resolution with detail projection (`--no-remesh` skips it; it is undo step two and drops masks, polygroups, colour and higher levels on the active level, which undo restores). JSON: `source`, `mirrored`, `scale`, `target_res`, `merged_active_blocks`, `remesh` (the join remesh stats object, or `null` with `--no-remesh`), `ms`, `triangles`, `active_blocks`. Undoable.
+
 ## `gouge mcp`
 
 Runs the Model Context Protocol server on stdin and stdout. See [MCP.md](MCP.md).
@@ -391,13 +434,15 @@ Runs the Model Context Protocol server on stdin and stdout. See [MCP.md](MCP.md)
 ## `gouge-editor` (desktop app binary)
 
 ```
-gouge-editor [--open FILE.gouge] [--demo stone] [--smoke-test]
-gouge-editor --screenshot OUT.png [--width 1440] [--height 900] [--open FILE.gouge] [--demo stone]
+gouge-editor [--open FILE.gouge] [--demo stone] [--view MODE] [--tab NAME] [--smoke-test]
+gouge-editor --screenshot OUT.png [--width 1440] [--height 900] [--open FILE.gouge] [--demo stone] [--view MODE] [--tab NAME]
 gouge-editor --screenshot card.png --social-card --width 1280 --height 640
 gouge-editor --version
 ```
 
 - `--open FILE` opens a `.gouge` document at start.
+- `--view MODE` sets the viewport view: `clay`, `painted`, `mask` or `polygroup` (default `clay`).
+- `--tab NAME` sets the initial inspector tab: `sculpt`, `paint`, `topology`, `subtools` or `export` (default `sculpt`).
 - `--demo stone` loads the built-in demo: `head` at 144 voxels per unit plus the strokes in `examples/strokes/stone.json`, stone material, showcase camera.
 - `--screenshot PNG` renders the real editor UI offscreen (egui-wgpu) and exits. It needs a Vulkan device (llvmpipe works). The first two UI passes warm up layout and textures; the third is captured. Useful sizes: 1440 x 900 for the editor, 1280 x 640 for the social card.
 - `--social-card` draws the Meridian brand card (mark, wordmark, tagline, version chip) instead of the editor.

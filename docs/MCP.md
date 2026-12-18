@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `0.4.0` |
+| Server version | `0.5.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 39 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 46 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -196,7 +196,7 @@ Extract the surface and write OBJ, PLY or STL.
 | `decimate` | number | none | QEM decimation target triangle ratio, 0.01 to 1 (0.5 aims for half the triangles) |
 | `quads` | boolean | false | Write quad-dominant faces (OBJ and PLY only; STL returns an error). Measured 89% of faces became quads on the stone head undecimated and 73% after 0.25 decimation; the rest stay triangles |
 
-Returns `{"exported", "format", "bytes", "triangles", "vertices", "triangles_before", "quads", "decimate"}`. `triangles` and `vertices` describe the mesh written (after decimation); `triangles_before` is the extracted count; `quads` is the number of 4-sided faces written (0 when `quads` is off or STL).
+Returns `{"exported", "format", "bytes", "triangles", "vertices", "triangles_before", "quads", "decimate", "color"}`. `color` is true when the mesh had polypaint and vertex colours were written (OBJ `v x y z r g b`, PLY vertex colours; STL has no colour and reports false). `triangles` and `vertices` describe the mesh written (after decimation); `triangles_before` is the extracted count; `quads` is the number of 4-sided faces written (0 when `quads` is off or STL).
 
 ### `render_viewport`
 
@@ -210,8 +210,9 @@ Extract the surface and render a PNG with the wgpu viewport renderer.
 | `material` | string | `clay` | `clay`, `stone`, `terracotta`, `graphite` |
 | `supersample` | integer | 2 | 1 to 3 |
 | `show_floor` | boolean | true | Studio floor grid |
+| `view` | string | `clay` | `clay` (material only), `painted` (polypaint), `mask` (blue mask overlay) or `polygroup` (polygroup colours) |
 
-Returns `{"rendered", "width", "height", "triangles", "bytes", "adapter"}`. `rendered` is the output path. `adapter` names the Vulkan adapter, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
+Returns `{"rendered", "width", "height", "triangles", "bytes", "adapter", "view", "vertex_color"}`. `rendered` is the output path. `adapter` names the Vulkan adapter, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`. `vertex_color` is true when a colour view path was used.
 
 ### `list_brushes`
 
@@ -236,6 +237,18 @@ No arguments. Returns `{"brushes": [...], "falloffs": [...], "shapes": [...], "m
 - `export_mesh` adds `all` (default false): merge all visible subtools. Decimation and quad pairing apply to whichever mesh is exported; the result adds `all_subtools`.
 - `sculpt_info` adds `active_subtool`, `subtools`, `groups` and `volume.group_blocks`.
 All mutating tools autosave when the document has a path, are undoable where they change the document, and return their stats as JSON text content.
+
+### Paint, mask and insert tools (v0.5.0)
+
+- `paint_color`: `points` (`[[x,y,z],...]`) or `points_text` (`"x,y,z;x,y,z"`), `radius` (default 0.1), `color` (`[r,g,b]` in 0..1 or hex `#rrggbb`), `strength` (0..1, default 1). Each point snaps to the surface; masked cells are protected and X symmetry mirrors. Returns `action`, `cells`, `blocks_changed`, `color` (0..1 RGB array), `hex`. Undoable.
+- `fill_color`: `color`. Fills every surface cell of the active level. Returns `action`, `cells`, `blocks_changed`, `color`. Undoable.
+- `fill_group_color`: `group` (1..255), `color`. Fills cells of that polygroup. Returns `action`, `cells`, `blocks_changed`, `color`. Undoable.
+- `clear_color`: no arguments. Removes every colour block on the active level. Returns the clear stats plus `paint` (`color_blocks`, `painted_cells`, `painted`). Undoable.
+- `pick_color`: `point: [x,y,z]`. Snaps to the surface and returns `rgb` (0..1), `hex` and `painted`.
+- `mask_by_cavity`: `threshold` (number >= 0, default 1.0, inverse world units), `invert` (boolean, default false). Masks concave surface cells above the threshold, or every other surface cell with `invert`. Returns `action`, `protected_cells`, `mask_blocks`. Undoable.
+- `insert_mesh`: `shape` (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or `path` (saved OBJ), `position: [x,y,z]` (default 0,0,0), `size` (largest dimension in world units; omit to keep size), `rotation_deg: [rx,ry,rz]`, `mirror_x` (default false), `remesh_join` (default true; false skips the second undo step). Returns `source`, `mirrored`, `scale`, `target_res`, `merged_active_blocks`, `remesh` (stats object or null) and `triangles`. Undoable.
+- `render_viewport` adds `view` and returns `view` and `vertex_color`.
+- `export_mesh` adds `color`; `sculpt_info` adds paint info (`painted`, `painted_cells`, `color_blocks`, `cells`, `color`).
 
 ## Example session
 
@@ -274,4 +287,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 39-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 46-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

@@ -15,6 +15,8 @@ pub struct ScreenshotOptions {
     pub open: Option<PathBuf>,
     pub demo: Option<String>,
     pub social_card: bool,
+    pub view: Option<String>,
+    pub tab: Option<String>,
 }
 
 pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
@@ -55,6 +57,12 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         }
         if let Some(demo) = &opts.demo {
             app.load_demo(demo)?;
+        }
+        if let Some(v) = &opts.view {
+            app.set_view_mode(v);
+        }
+        if let Some(t) = &opts.tab {
+            app.set_inspector_tab(t);
         }
         // Extraction runs on a worker thread; screenshots wait for the fresh mesh.
         app.wait_for_mesh();

@@ -213,6 +213,9 @@ pub struct SceneMesh<'a> {
     pub key: u64,
     pub positions: &'a [[f32; 3]],
     pub normals: &'a [[f32; 3]],
+    /// Optional per-vertex albedo (0..1 RGB) used for polypaint, mask and polygroup views.
+    /// When present the shader shades with these colours instead of the single material colour.
+    pub colors: Option<&'a [[f32; 3]]>,
     pub indices: &'a [u32],
 }
 
@@ -235,6 +238,7 @@ struct Globals {
 struct GpuVertex {
     pos: [f32; 3],
     normal: [f32; 3],
+    color: [f32; 3],
 }
 
 #[repr(C)]
@@ -347,25 +351,28 @@ struct MeshOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) view_n: vec3<f32>,
     @location(1) world: vec3<f32>,
+    @location(2) color: vec3<f32>,
 };
 
 @vertex
-fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshOut {
+fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>) -> MeshOut {
     var out: MeshOut;
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);
     out.view_n = (g.view * vec4<f32>(normal, 0.0)).xyz;
     out.world = pos;
+    out.color = color;
     return out;
 }
 
 @vertex
-fn vs_wire(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshOut {
+fn vs_wire(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>) -> MeshOut {
     var out: MeshOut;
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);
     // Pull the line a hair toward the camera so it wins the depth test against the surface.
     out.clip.z = out.clip.z - 0.0006 * out.clip.w;
     out.view_n = (g.view * vec4<f32>(normal, 0.0)).xyz;
     out.world = pos;
+    out.color = color;
     return out;
 }
 
@@ -395,10 +402,14 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     let spec2 = pow(max(dot(n, fill_h), 0.0), 18.0);
     let fres = pow(1.0 - clamp(n.z, 0.0, 1.0), 3.5);
     let bounce = max(dot(n, normalize(vec3<f32>(0.1, -1.0, 0.25))), 0.0);
-    var col = g.clay.rgb * (amb * 0.86
+    var alb = g.clay.rgb;
+    if (g.params.w > 0.5) {
+        alb = in.color;
+    }
+    var col = alb * (amb * 0.86
         + vec3<f32>(1.06, 1.01, 0.94) * key_soft * 0.92
         + vec3<f32>(0.70, 0.78, 1.00) * fill * 0.16);
-    col = col + g.clay.rgb * g.clay_deep.rgb * bounce * 0.85;
+    col = col + alb * g.clay_deep.rgb * bounce * 0.85;
     col = col + vec3<f32>(1.0, 0.97, 0.92) * spec * 0.26;
     col = col + vec3<f32>(1.0, 0.96, 0.90) * spec2 * 0.05;
     col = col + vec3<f32>(0.55, 0.66, 0.92) * fres * 0.20;
@@ -586,7 +597,7 @@ impl Renderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -620,7 +631,7 @@ impl Renderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -704,10 +715,12 @@ impl Renderer {
         if !stale {
             return;
         }
+        let colors = mesh.colors.filter(|c| c.len() == n);
         let vertices: Vec<GpuVertex> = (0..n)
             .map(|i| GpuVertex {
                 pos: mesh.positions[i],
                 normal: mesh.normals[i],
+                color: colors.map(|c| c[i]).unwrap_or([1.0, 1.0, 1.0]),
             })
             .collect();
         let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -794,7 +807,16 @@ impl Renderer {
             target: [camera.target.x, camera.target.y, camera.target.z, 1.0],
             clay: [clay[0], clay[1], clay[2], 1.0],
             clay_deep: [clay_deep[0], clay_deep[1], clay_deep[2], 1.0],
-            params: [floor_y, 1.0, shadow_radius, 0.0],
+            params: [
+                floor_y,
+                1.0,
+                shadow_radius,
+                if mesh.as_ref().is_some_and(|m| m.colors.is_some()) {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
             screen: [rw as f32, rh as f32, 1.0 / rw as f32, 1.0 / rh as f32],
         };
         self.queue
@@ -1014,6 +1036,7 @@ pub fn render_mesh_png(
         key: 1,
         positions: &mesh.positions,
         normals: &mesh.normals,
+        colors: None,
         indices: &mesh.indices,
     };
     let rgba = renderer.render_rgba(Some(scene), settings)?;

@@ -66,6 +66,13 @@ pub fn tool_names() -> Vec<&'static str> {
         "remove_subtool",
         "merge_subtool",
         "split_subtool",
+        "paint_color",
+        "fill_color",
+        "fill_group_color",
+        "clear_color",
+        "pick_color",
+        "mask_by_cavity",
+        "insert_mesh",
     ]
 }
 
@@ -245,7 +252,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "render_viewport",
-            "description": "Extract the surface and render it with the wgpu viewport renderer into a PNG.",
+            "description": "Extract the surface and render it with the wgpu viewport renderer into a PNG. `view` selects clay, painted, mask or polygroup shading.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -257,7 +264,8 @@ pub fn tool_definitions() -> Value {
                     "distance": {"type": "number"},
                     "material": {"type": "string", "enum": ["clay", "stone", "terracotta", "graphite"], "default": "clay"},
                     "supersample": {"type": "integer", "default": 2},
-                    "show_floor": {"type": "boolean", "default": true}
+                    "show_floor": {"type": "boolean", "default": true},
+                    "view": {"type": "string", "enum": ["clay", "painted", "mask", "polygroup"], "default": "clay", "description": "View mode: clay (material only), painted (polypaint), mask (blue mask overlay) or polygroup (polygroup colours)."}
                 },
                 "required": ["path"]
             }
@@ -402,6 +410,82 @@ pub fn tool_definitions() -> Value {
             "name": "split_subtool",
             "description": "Split a polygroup off the active subtool into a new subtool. Both parts are voxelized at the active level's resolution, so higher levels, masks and polygroups of the source are cleared. Undoable.",
             "inputSchema": {"type": "object", "properties": {"group": {"type": "integer", "minimum": 1, "maximum": 255}}, "required": ["group"]}
+        },
+        {
+            "name": "paint_color",
+            "description": "Paint polypaint colour on the surface of the active level along world points (each point snaps to the surface). Surface cells within radius blend toward the colour by falloff and strength; the protection mask weakens the blend. With X symmetry on, each point is mirrored across X = 0. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                    "points_text": {"type": "string", "description": "Alternative to points: \"x,y,z;x,y,z\"."},
+                    "radius": {"type": "number", "default": 0.1},
+                    "color": {"description": "Colour as [r,g,b] in 0..1 or a hex string like \"#e6331a\"."},
+                    "strength": {"type": "number", "minimum": 0, "maximum": 1, "default": 1.0}
+                }
+            }
+        },
+        {
+            "name": "fill_color",
+            "description": "Fill every surface cell of the active level with a colour. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"color": {"description": "Colour as [r,g,b] in 0..1 or a hex string like \"#e6331a\"."}},
+                "required": ["color"]
+            }
+        },
+        {
+            "name": "fill_group_color",
+            "description": "Fill surface cells of polygroup `group` (1..255) on the active level with a colour. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group": {"type": "integer", "minimum": 1, "maximum": 255},
+                    "color": {"description": "Colour as [r,g,b] in 0..1 or a hex string like \"#e6331a\"."}
+                },
+                "required": ["group", "color"]
+            }
+        },
+        {
+            "name": "clear_color",
+            "description": "Remove every polypaint colour block on the active level. Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "pick_color",
+            "description": "Read the polypaint colour at a world point. The point snaps to the surface; returns rgb (0..1), hex and whether the cell was painted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"point": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}},
+                "required": ["point"]
+            }
+        },
+        {
+            "name": "mask_by_cavity",
+            "description": "Build the protection mask from concave curvature: surface cells with cavity curvature above `threshold` (inverse world units, default 1.0) become masked. With `invert`, every other surface cell is masked. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threshold": {"type": "number", "minimum": 0, "default": 1.0},
+                    "invert": {"type": "boolean", "default": false}
+                }
+            }
+        },
+        {
+            "name": "insert_mesh",
+            "description": "Insert a starter shape (`shape`) or a saved OBJ mesh (`path`) into the active level at `position`, optionally scaled so the largest dimension is `size` world units and rotated by `rotation_deg` (XYZ degrees). `mirror_x` also inserts a copy mirrored across X = 0. By default the merged level is remeshed at the same resolution with detail projection (`remesh_join` false skips that second undo step). Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "shape": {"type": "string", "enum": SHAPE_NAMES},
+                    "path": {"type": "string", "description": "Saved OBJ file to voxelize and insert (use instead of shape)."},
+                    "position": {"type": "array", "items": {"type": "number"}, "default": [0, 0, 0]},
+                    "size": {"type": "number", "description": "Largest source dimension in world units; omit to keep the source size."},
+                    "rotation_deg": {"type": "array", "items": {"type": "number"}, "default": [0, 0, 0]},
+                    "mirror_x": {"type": "boolean", "default": false},
+                    "remesh_join": {"type": "boolean", "default": true}
+                }
+            }
         }
     ]);
     if let (Some(a), Some(b)) = (tools.as_array_mut(), more.as_array()) {
@@ -454,6 +538,7 @@ impl Server {
         let stats = doc.volume.stats();
         let subtools = doc.subtools_info();
         let groups = doc.groups_info();
+        let paint = doc.color_info();
         let bounds = mesh
             .bounds()
             .map(|(lo, hi)| json!({"min": lo, "max": hi}))
@@ -474,6 +559,7 @@ impl Server {
             "active_subtool": doc.active_subtool(),
             "subtools": subtools,
             "groups": groups,
+            "paint": paint,
             "undo_depth": doc.undo_depth(),
             "redo_depth": doc.redo_depth(),
             "threads": gouge_core::threads::count(),
@@ -482,6 +568,7 @@ impl Server {
                 "solid_blocks": stats.solid_blocks,
                 "mask_blocks": stats.mask_blocks,
                 "group_blocks": stats.group_blocks,
+                "color_blocks": stats.color_blocks,
                 "memory_bytes": stats.memory_bytes
             },
             "history_bytes": doc.history_bytes(),
@@ -736,6 +823,17 @@ impl Server {
                 let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let doc = self.doc()?;
                 let mesh = gouge_mesh::extract_doc_mesh(doc, all);
+                let color = if format == "stl" {
+                    if mesh.colors.is_some() {
+                        "unsupported"
+                    } else {
+                        "none"
+                    }
+                } else if mesh.colors.is_some() {
+                    "vertex"
+                } else {
+                    "none"
+                };
                 let out = export_with_options(Path::new(&path), &mesh, &format, &opts)?;
                 Ok(json!({
                     "exported": path,
@@ -746,13 +844,20 @@ impl Server {
                     "triangles_before": out.triangles_before,
                     "quads": out.quads,
                     "decimate": opts.decimate,
-                    "all_subtools": all
+                    "all_subtools": all,
+                    "color": color
                 }))
             }
             "render_viewport" => {
                 let path = req_str(args, "path")?;
                 let doc = self.doc()?;
                 let mesh = gouge_mesh::extract_doc_mesh(doc, true);
+                let view = args
+                    .get("view")
+                    .and_then(Value::as_str)
+                    .unwrap_or("clay")
+                    .to_ascii_lowercase();
+                let colors = gouge_mesh::view_colors(&mesh, &view)?;
                 let mut settings = RenderSettings {
                     width: args.get("width").and_then(Value::as_u64).unwrap_or(1024) as u32,
                     height: args.get("height").and_then(Value::as_u64).unwrap_or(1024) as u32,
@@ -796,6 +901,7 @@ impl Server {
                     key: 1,
                     positions: &mesh.positions,
                     normals: &mesh.normals,
+                    colors: colors.as_deref(),
                     indices: &mesh.indices,
                 };
                 let rgba = renderer.render_rgba(Some(scene), &settings)?;
@@ -811,7 +917,9 @@ impl Server {
                     "height": settings.height,
                     "triangles": mesh.triangle_count(),
                     "bytes": bytes,
-                    "adapter": renderer.adapter_description()
+                    "adapter": renderer.adapter_description(),
+                    "view": view,
+                    "vertex_color": colors.is_some()
                 }))
             }
             "retopo" => {
@@ -1072,6 +1180,131 @@ impl Server {
                 v["subtools"] = json!(doc.subtools_info());
                 Ok(v)
             }
+            "paint_color" => {
+                let points = if let Some(arr) = args.get("points") {
+                    parse_points_value(arr)?
+                } else if let Some(text) = args.get("points_text").and_then(Value::as_str) {
+                    parse_points_text(text)?
+                } else {
+                    return Err("Pass `points` ([[x,y,z],...]) or `points_text`.".to_owned());
+                };
+                let color = parse_color_arg(args.get("color"))?;
+                let radius = args.get("radius").and_then(Value::as_f64).unwrap_or(0.1) as f32;
+                let strength = args.get("strength").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let doc = self.doc()?;
+                let stats = doc.paint_color(&points, radius, color, strength)?;
+                self.autosave()?;
+                let mut v = serde_json::to_value(stats).map_err(|e| e.to_string())?;
+                v["hex"] = json!(color_hex(
+                    v["color"]
+                        .as_array()
+                        .map(|a| {
+                            [
+                                a[0].as_f64().unwrap_or(0.0) as f32,
+                                a[1].as_f64().unwrap_or(0.0) as f32,
+                                a[2].as_f64().unwrap_or(0.0) as f32,
+                            ]
+                        })
+                        .unwrap_or([0.0; 3])
+                ));
+                Ok(v)
+            }
+            "fill_color" => {
+                let color = parse_color_arg(args.get("color"))?;
+                let doc = self.doc()?;
+                let stats = doc.fill_color(color)?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "fill_group_color" => {
+                let group = args
+                    .get("group")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "Pass `group` (1..255).".to_owned())?
+                    as u8;
+                let color = parse_color_arg(args.get("color"))?;
+                let doc = self.doc()?;
+                let stats = doc.fill_group_color(group, color)?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "clear_color" => {
+                let doc = self.doc()?;
+                let stats = doc.clear_color()?;
+                let info = doc.color_info();
+                self.autosave()?;
+                let mut v = serde_json::to_value(stats).map_err(|e| e.to_string())?;
+                v["paint"] = serde_json::to_value(info).map_err(|e| e.to_string())?;
+                Ok(v)
+            }
+            "pick_color" => {
+                let p = parse_vec3_arg(args.get("point"), "point")?;
+                let doc = self.doc()?;
+                let (rgb, painted) = doc.pick_color(p)?;
+                Ok(json!({"rgb": rgb, "hex": color_hex(rgb), "painted": painted}))
+            }
+            "mask_by_cavity" => {
+                let threshold = args.get("threshold").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let invert = args.get("invert").and_then(Value::as_bool).unwrap_or(false);
+                let doc = self.doc()?;
+                let stats = doc.mask_by_cavity(threshold, invert)?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "insert_mesh" => {
+                let position = match args.get("position") {
+                    Some(v) if !v.is_null() => parse_vec3_arg(Some(v), "position")?,
+                    _ => glam::Vec3::ZERO,
+                };
+                let rot = match args.get("rotation_deg") {
+                    Some(v) if !v.is_null() => parse_vec3_arg(Some(v), "rotation_deg")?,
+                    _ => glam::Vec3::ZERO,
+                };
+                let rotation_deg = [rot.x, rot.y, rot.z];
+                let size = args.get("size").and_then(Value::as_f64).map(|v| v as f32);
+                let mirror = args
+                    .get("mirror_x")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let remesh = args
+                    .get("remesh_join")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let shape = args.get("shape").and_then(Value::as_str);
+                let path = args.get("path").and_then(Value::as_str);
+                let stats = match (shape, path) {
+                    (Some(shape), None) => {
+                        let doc = self.doc()?;
+                        doc.insert_shape(shape, position, size, rotation_deg, mirror, remesh)?
+                    }
+                    (None, Some(path)) => {
+                        let mesh = gouge_mesh::load_obj(Path::new(path))?;
+                        let doc = self.doc()?;
+                        let res = doc.volume.res;
+                        let vol = gouge_core::voxelize_mesh(&mesh.positions, &mesh.indices, res)?;
+                        let name = Path::new(path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "obj".to_owned());
+                        doc.insert_volume(
+                            &vol,
+                            &name,
+                            position,
+                            size,
+                            rotation_deg,
+                            mirror,
+                            remesh,
+                        )?
+                    }
+                    _ => return Err("Pass exactly one of `shape` or `path`.".to_owned()),
+                };
+                self.autosave()?;
+                let mut v = serde_json::to_value(stats).map_err(|e| e.to_string())?;
+                if let Some(doc) = &self.doc {
+                    v["triangles"] = json!(gouge_mesh::extract_mesh(&doc.volume).triangle_count());
+                }
+                Ok(v)
+            }
             "list_brushes" => Ok(json!({
                 "brushes": BrushKind::ALL.iter().map(|b| b.name()).collect::<Vec<_>>(),
                 "falloffs": Falloff::ALL.iter().map(|f| f.name()).collect::<Vec<_>>(),
@@ -1190,6 +1423,107 @@ impl Server {
 
 fn error_response(id: Value, code: i64, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
+}
+
+fn parse_vec3_arg(value: Option<&Value>, what: &str) -> Result<glam::Vec3, String> {
+    let arr = value
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| format!("`{what}` must be [x, y, z]."))?;
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        out[i] = arr[i]
+            .as_f64()
+            .ok_or_else(|| format!("`{what}` coordinates must be numbers."))?
+            as f32;
+    }
+    Ok(glam::Vec3::from_array(out))
+}
+
+fn parse_points_value(value: &Value) -> Result<Vec<glam::Vec3>, String> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "`points` must be an array of [x, y, z].".to_owned())?;
+    if arr.is_empty() {
+        return Err("`points` must not be empty.".to_owned());
+    }
+    arr.iter()
+        .map(|p| parse_vec3_arg(Some(p), "point"))
+        .collect()
+}
+
+/// Parse a colour given as [r,g,b] in 0..1 or a string "#rrggbb" / "r,g,b".
+fn parse_color_arg(value: Option<&Value>) -> Result<[f32; 3], String> {
+    let v = value.ok_or_else(|| "Pass `color` ([r,g,b] in 0..1 or \"#rrggbb\").".to_owned())?;
+    if let Some(arr) = v.as_array() {
+        if arr.len() != 3 {
+            return Err("`color` array must have 3 numbers (r, g, b) in 0..1.".to_owned());
+        }
+        let mut out = [0.0f32; 3];
+        for i in 0..3 {
+            let x = arr[i]
+                .as_f64()
+                .ok_or_else(|| "`color` components must be numbers.".to_owned())?
+                as f32;
+            if !x.is_finite() || x < 0.0 {
+                return Err("`color` components must be zero or positive.".to_owned());
+            }
+            out[i] = x.clamp(0.0, 1.0);
+        }
+        return Ok(out);
+    }
+    let text = v
+        .as_str()
+        .ok_or_else(|| "`color` must be [r,g,b] or a string.".to_owned())?
+        .trim();
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    if !text.contains(',') {
+        if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "bad colour '{text}' (expected #rrggbb or r,g,b in 0..1)"
+            ));
+        }
+        let mut out = [0.0f32; 3];
+        for i in 0..3 {
+            out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+                .map_err(|_| format!("bad colour '{text}'"))? as f32
+                / 255.0;
+        }
+        return Ok(out);
+    }
+    let parts: Vec<&str> = text.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!("bad colour '{text}' (expected r,g,b)"));
+    }
+    let mut vals = [0.0f32; 3];
+    for i in 0..3 {
+        vals[i] = parts[i]
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("bad colour component '{}'", parts[i]))?;
+        if !vals[i].is_finite() || vals[i] < 0.0 {
+            return Err(format!("bad colour component '{}'", parts[i]));
+        }
+    }
+    let scale = if vals.iter().any(|&v| v > 1.0) {
+        1.0 / 255.0
+    } else {
+        1.0
+    };
+    Ok([
+        (vals[0] * scale).clamp(0.0, 1.0),
+        (vals[1] * scale).clamp(0.0, 1.0),
+        (vals[2] * scale).clamp(0.0, 1.0),
+    ])
+}
+
+fn color_hex(c: [f32; 3]) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8
+    )
 }
 
 fn parse_points_text(text: &str) -> Result<Vec<glam::Vec3>, String> {

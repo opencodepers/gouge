@@ -88,8 +88,39 @@ echo "== v0.4.0 subtools: split-by-polygroup part and a two-subtool document"
 "$G" render "$tmp/subtools.gouge" --out "$out/subtools.png" \
   --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.35 --pitch 0.12
 
+echo "== v0.5.0 polypaint: painted stone head in colour, mask overlay, polygroup view"
+cp "$tmp/stone-head.gouge" "$tmp/paint-head.gouge"
+"$G" paint "$tmp/paint-head.gouge" --points "0.17,0.055,0.43;0.18,0.05,0.42;0.12,0.10,0.44;0.08,-0.02,0.47" --radius 0.13 --color "#c94a35"
+"$G" paint "$tmp/paint-head.gouge" --points "-0.17,0.055,0.43;-0.18,0.05,0.42;-0.12,0.10,0.44;-0.08,-0.02,0.47" --radius 0.13 --color "#c94a35"
+"$G" paint "$tmp/paint-head.gouge" --points "0.14,0.14,0.42;0.20,0.15,0.38" --radius 0.055 --color "#2f6fae"
+"$G" paint "$tmp/paint-head.gouge" --points "-0.14,0.14,0.42;-0.20,0.15,0.38" --radius 0.055 --color "#2f6fae"
+"$G" paint "$tmp/paint-head.gouge" --points "0.0,0.30,0.38;0.10,0.27,0.37;0.19,0.22,0.35" --radius 0.09 --color "#d9a441"
+"$G" paint "$tmp/paint-head.gouge" --points "0.0,0.30,0.38;-0.10,0.27,0.37;-0.19,0.22,0.35" --radius 0.09 --color "#d9a441"
+"$G" paint "$tmp/paint-head.gouge" --points "0.0,0.02,0.49;0.0,-0.05,0.48" --radius 0.06 --color "#7a4a9c"
+"$G" render "$tmp/paint-head.gouge" --out "$out/polypaint-head.png" \
+  --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --view painted
+cp "$tmp/paint-head.gouge" "$tmp/mask-head.gouge"
+"$G" group-paint "$tmp/mask-head.gouge" --points "0.0,0.18,0.42;0.07,0.24,0.39;0.14,0.16,0.39" --radius 0.17 --group 2
+"$G" mask-group "$tmp/mask-head.gouge" --group 2
+"$G" mask-grow "$tmp/mask-head.gouge" --steps 1
+"$G" render "$tmp/mask-head.gouge" --out "$out/mask-overlay.png" \
+  --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --view mask
+cp "$tmp/stone-head.gouge" "$tmp/groups-head.gouge"
+"$G" group-paint "$tmp/groups-head.gouge" --points "0.35,0.18,0.30;0.38,0.26,0.24" --radius 0.16 --group 1
+"$G" group-paint "$tmp/groups-head.gouge" --points "-0.35,0.18,0.30;-0.38,0.26,0.24" --radius 0.16 --group 2
+"$G" group-paint "$tmp/groups-head.gouge" --points "0.0,0.36,0.28;0.08,0.38,0.24" --radius 0.18 --group 3
+"$G" group-paint "$tmp/groups-head.gouge" --points "0.0,-0.55,0.20;0.10,-0.50,0.22" --radius 0.20 --group 4
+"$G" render "$tmp/groups-head.gouge" --out "$out/polygroups.png" \
+  --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --view polygroup
+
+echo "== v0.5.0 insert mesh: sphere with a rotated cylinder joined by remesh"
+"$G" new "$tmp/insert.gouge" --shape sphere --res 192 --name "Insert demo" --force
+"$G" insert-mesh "$tmp/insert.gouge" --shape cylinder --at "0.52,0.10,0.0" --size 0.42 --rotation "0,0,25"
+"$G" render "$tmp/insert.gouge" --out "$out/insert-mesh.png" \
+  --width 1200 --height 1200 --supersample 2 --material stone --yaw 0.35 --pitch 0.14
+
 echo "== editor screenshot and social card"
-"$E" --screenshot "$out/editor.png" --demo stone --width 1440 --height 900
+"$E" --screenshot "$out/editor.png" --open "$tmp/paint-head.gouge" --view painted --tab paint --width 1440 --height 900
 "$E" --screenshot "$out/social-card.png" --social-card --width 1280 --height 640
 
 rm -rf "$tmp"

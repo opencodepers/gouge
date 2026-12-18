@@ -678,7 +678,7 @@ fn v04_topology_tools_cover_retopo_polygroups_masks_and_subtools() {
             "tools/list must include {tool}"
         );
     }
-    assert_eq!(names.len(), 39);
+    assert_eq!(names.len(), 46);
 
     call_ok(
         &mut s,
@@ -822,5 +822,175 @@ fn v04_topology_tools_cover_retopo_polygroups_masks_and_subtools() {
     assert_eq!(info["subtools"]["count"], 3);
     let err = call_err(&mut s, "split_subtool", json!({"group": 200}));
     assert!(err.contains("polygroup 200"), "error: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v05_paint_mask_insert_tools_and_round_trip() {
+    let dir = tmp_dir("v05");
+    let doc_path = dir.join("paint.gouge");
+    let d = doc_path.to_str().unwrap();
+    let mut s = Server::new();
+    call_ok(
+        &mut s,
+        "create_document",
+        json!({"shape": "sphere", "res": 24, "name": "paint", "path": d}),
+    );
+    // Symmetry on: painting the +X side also paints -X.
+    call_ok(&mut s, "set_symmetry", json!({"x": true}));
+    let painted = call_ok(
+        &mut s,
+        "paint_color",
+        json!({"points": [[0.5, 0.0, 0.0]], "radius": 0.2, "color": "#e6331a", "strength": 1.0}),
+    );
+    assert!(painted["cells"].as_u64().unwrap() > 0, "{painted}");
+    assert_eq!(painted["hex"], "#e6331a");
+    let right = call_ok(&mut s, "pick_color", json!({"point": [0.5, 0.0, 0.0]}));
+    assert_eq!(right["painted"], true);
+    assert_eq!(right["hex"], "#e6331a");
+    let left = call_ok(&mut s, "pick_color", json!({"point": [-0.5, 0.0, 0.0]}));
+    assert_eq!(left["painted"], true, "mirrored paint: {left}");
+    let pick_unpainted = call_ok(&mut s, "pick_color", json!({"point": [0.0, 0.5, 0.0]}));
+    assert_eq!(pick_unpainted["painted"], false);
+
+    // Fill by polygroup, whole-surface fill (array colour), clear.
+    call_ok(
+        &mut s,
+        "paint_polygroup",
+        json!({"points": [[0.5, 0.0, 0.0]], "radius": 0.2, "group": 2}),
+    );
+    let gf = call_ok(
+        &mut s,
+        "fill_group_color",
+        json!({"group": 2, "color": [0.1, 0.8, 0.2]}),
+    );
+    assert!(gf["cells"].as_u64().unwrap() > 0);
+    let gpick = call_ok(&mut s, "pick_color", json!({"point": [0.5, 0.0, 0.0]}));
+    assert!(gpick["rgb"][1].as_f64().unwrap() > 0.7);
+    let fill = call_ok(&mut s, "fill_color", json!({"color": "#e6331a"}));
+    assert!(fill["cells"].as_u64().unwrap() > 500);
+    let cleared = call_ok(&mut s, "clear_color", json!({}));
+    assert!(cleared["blocks_changed"].as_u64().unwrap() > 0);
+    assert_eq!(cleared["paint"]["painted"], false);
+    call_ok(&mut s, "fill_color", json!({"color": "#e6331a"}));
+
+    // Info reports paint.
+    let info = call_ok(&mut s, "sculpt_info", json!({}));
+    assert_eq!(info["paint"]["painted"], true);
+    assert!(info["paint"]["painted_cells"].as_u64().unwrap() > 0);
+    assert!(info["volume"]["color_blocks"].as_u64().unwrap() > 0);
+
+    // Export carries vertex colour in PLY and OBJ; STL reports unsupported.
+    let ply = dir.join("c.ply");
+    let out = call_ok(
+        &mut s,
+        "export_mesh",
+        json!({"path": ply.to_str().unwrap()}),
+    );
+    assert_eq!(out["color"], "vertex");
+    let bytes = std::fs::read(&ply).unwrap();
+    let header = String::from_utf8_lossy(&bytes[..400.min(bytes.len())]).into_owned();
+    assert!(header.contains("property uchar red"), "{header}");
+    let obj = dir.join("c.obj");
+    let out = call_ok(
+        &mut s,
+        "export_mesh",
+        json!({"path": obj.to_str().unwrap()}),
+    );
+    assert_eq!(out["color"], "vertex");
+    let text = std::fs::read_to_string(&obj).unwrap();
+    let coloured = text
+        .lines()
+        .filter(|l| l.starts_with("v ") && l.split_whitespace().count() == 7)
+        .count();
+    assert_eq!(coloured, out["vertices"].as_u64().unwrap() as usize);
+    let stl = dir.join("c.stl");
+    let out = call_ok(
+        &mut s,
+        "export_mesh",
+        json!({"path": stl.to_str().unwrap()}),
+    );
+    assert_eq!(out["color"], "unsupported");
+
+    // Render views.
+    let png = dir.join("v.png");
+    for (view, vertex) in [
+        ("clay", false),
+        ("painted", true),
+        ("mask", true),
+        ("polygroup", true),
+    ] {
+        let r = call_ok(
+            &mut s,
+            "render_viewport",
+            json!({"path": png.to_str().unwrap(), "width": 48, "height": 48, "supersample": 1, "view": view}),
+        );
+        assert_eq!(r["view"], view);
+        assert_eq!(r["vertex_color"], vertex, "view {view}: {r}");
+    }
+    let err = call_err(
+        &mut s,
+        "render_viewport",
+        json!({"path": png.to_str().unwrap(), "width": 16, "height": 16, "view": "bogus"}),
+    );
+    assert!(
+        err.contains("view mode") || err.contains("unknown"),
+        "{err}"
+    );
+
+    // Save/load round trip keeps polypaint.
+    let before = call_ok(&mut s, "sculpt_info", json!({}));
+    let saved = call_ok(&mut s, "save_document", json!({"path": d}));
+    assert!(saved["bytes"].as_u64().unwrap() > 1000, "{saved}");
+    let opened = call_ok(&mut s, "open_document", json!({"path": d}));
+    assert_eq!(opened["paint"], before["paint"]);
+    let again = call_ok(&mut s, "pick_color", json!({"point": [0.0, 0.5, 0.0]}));
+    assert_eq!(again["painted"], true);
+
+    // Cavity mask and insert mesh on a torus.
+    let torus_path = dir.join("torus.gouge");
+    call_ok(
+        &mut s,
+        "create_document",
+        json!({"shape": "torus", "res": 24, "name": "torus", "path": torus_path.to_str().unwrap()}),
+    );
+    let cav = call_ok(&mut s, "mask_by_cavity", json!({"threshold": 1.0}));
+    assert!(cav["protected_cells"].as_u64().unwrap() > 0, "{cav}");
+    assert!(cav["mask_blocks"].as_u64().unwrap() > 0);
+    call_ok(&mut s, "clear_mask", json!({}));
+    let before_ins = call_ok(&mut s, "sculpt_info", json!({}));
+    let ins = call_ok(
+        &mut s,
+        "insert_mesh",
+        json!({"shape": "cylinder", "position": [0.72, 0.0, 0.0], "size": 0.3, "rotation_deg": [0.0, 0.0, 30.0]}),
+    );
+    assert_eq!(ins["source"], "cylinder");
+    assert!(ins["remesh"].is_object(), "{ins}");
+    assert!(ins["triangles"].as_u64().unwrap() > before_ins["triangles"].as_u64().unwrap());
+    let mir = call_ok(
+        &mut s,
+        "insert_mesh",
+        json!({"shape": "sphere", "position": [0.7, 0.2, 0.0], "size": 0.25, "mirror_x": true, "remesh_join": false}),
+    );
+    assert_eq!(mir["mirrored"], true);
+    assert!(mir["remesh"].is_null());
+    // Saved OBJ file as insert source.
+    let obj_src = dir.join("src.obj");
+    std::fs::write(
+        &obj_src,
+        "v -0.2 -0.2 -0.2\nv 0.2 -0.2 -0.2\nv 0.0 0.3 -0.2\nv 0.0 0.0 0.3\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n",
+    )
+    .unwrap();
+    let file_ins = call_ok(
+        &mut s,
+        "insert_mesh",
+        json!({"path": obj_src.to_str().unwrap(), "position": [0.0, 0.6, 0.0], "size": 0.3, "remesh_join": false}),
+    );
+    assert_eq!(file_ins["source"], "src.obj");
+    let bad = call_err(&mut s, "insert_mesh", json!({}));
+    assert!(bad.contains("shape") || bad.contains("path"), "{bad}");
+    let bad_col = call_err(&mut s, "fill_color", json!({"color": "not-a-colour"}));
+    assert!(bad_col.contains("colour"), "{bad_col}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

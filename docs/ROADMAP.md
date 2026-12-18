@@ -95,14 +95,34 @@ Not done in v0.4.0 (moved to later releases):
 - **ZSphere-like blockout.** Still a separate experiment, not in this release.
 - **Adaptive remesh density, fast low-level propagation, windowed interaction and native dialogs on a live desktop, hardware GPU timings and macOS/Windows binaries on the VM.** Still open from earlier releases.
 
-## v0.5.0: Paint and masks (next)
+## v0.5.0: Paint and masks (done)
 
-- **Polypaint**: per-vertex colour on the extracted mesh (the mesh struct already has an optional colour slot), colour brushes, fill by polygroup
-- **Masks**: visible mask overlay in the viewport, invert, clear, grow and shrink, mask by cavity (curvature)
-- **Insert mesh**: drop a saved mesh or starter shape into the current document at the cursor, mirror it, and remesh the join
-- Layer-like morph targets for expression or form tweaks
+Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and decision records D-40 to D-46.
 
-## v0.6.0: AI to base sculpt
+- [x] **Polypaint**: per-cell colour stored in sparse RGB blocks per level (`Volume.color`), colour brush, fill whole surface, fill by polygroup, clear, picker; saved in `.gouge` format version 4 (v1, v2 and v3 still open); exported as vertex colour in OBJ (`v x y z r g b`) and PLY; STL has no colour and says so; remesh drops colour on the remeshed level (undo restores), split/merge transfer colour, retopology samples source colour, decimation averages colour on collapse
+- [x] **Viewport colour**: the renderer shades vertex colour; switch clay / painted / mask / polygroup views in CLI, MCP and editor; the mask is drawn as a blue overlay; polygroup view is real (8-colour palette)
+- [x] **Masks**: visible mask overlay, inverted, cleared, grown and shrunk; mask by cavity curvature (`mask-cavity` / `mask_by_cavity`); mask by polygroup; mask brush stays in the editor; masked cells are protected from sculpt, colour and fill brushes; masks stay per level
+- [x] **Insert mesh**: starter shape (sphere, cube, cylinder, cone, torus, head, blob) or saved OBJ; position, size, XYZ rotation, X mirror, remesh join; CLI, MCP and editor; one undo step for the insert and one for the join remesh
+- [x] `.gouge` format version 4; version 1, 2 and 3 files still open
+- [x] Editor: inspector tabs (Sculpt, Paint, Topology, Subtools, Export) fix the 900 px below-fold layout; view switch; colour palette, hex field, Pick, colour brush drag, Fill, Fill group, Clear paint, Painted cells readout; Mask cavity and mask controls; Insert mesh panel; Meridian look unchanged; headless input test `v05_editor_paint_mask_insert_and_tabs_at_900_px` (7 app tests)
+- [x] CLI and MCP parity for every new operation: `paint`, `paint-fill`, `paint-clear`, `pick-color`, `mask-cavity`, `insert-mesh`, `render --view`, batch steps; MCP 46 tools (adds `paint_color`, `fill_color`, `fill_group_color`, `clear_color`, `pick_color`, `mask_by_cavity`, `insert_mesh`, `view` on `render_viewport`); tests in core, mesh, CLI, MCP and app; 82 tests total
+- [x] Perf: `grow_mask` rewritten with a local block map (79 to 117 ms per step against 550.5 ms on the res-256 sphere); split voxelizer split across threads and one band instead of two (58.0 s against 84.3 s at res 192, still slow and blocky); low-level multires propagation **not** fixed and still slow
+- [x] Benchmarks in [PERFORMANCE.md](PERFORMANCE.md) on the named VM (4 vCPU AMD Ryzen 7 3800X, 7.9 GiB RAM, Linux 7.0.0-38-generic, llvmpipe LLVM 20.1.2 Vulkan Cpu; notes that earlier numbers came from 2-vCPU sessions)
+- [x] New real showcase renders: `polypaint-head.png`, `mask-overlay.png`, `polygroups.png`, `insert-mesh.png`, retaken `editor.png` in painted view on the Paint tab
+- [x] Docs: README, CHANGELOG, SPEC, DECISIONS, CLI, MCP, PERFORMANCE, ROADMAP
+- [x] Release v0.5.0 with 9 assets, verified Linux binary and source archive
+
+Not done in v0.5.0 (stated plainly, not hidden behind controls):
+
+- **Layer-like morph targets.** Not built in this release. They were listed as a possibility for v0.5.0 and are left out; they stay planned for a later release.
+- **Fast split by polygroup.** It dropped from 84.3 s to 58.0 s at res 192 (347k triangles) but is still slow, and the cut edge is still voxelized and blocky.
+- **Fast insert join remesh.** The join remesh takes 4.7 s (cylinder) to 7.5 s (OBJ cube) on a 347k-triangle sphere at res 192, and it drops masks, polygroups, colour and higher levels on the active level (undo restores).
+- **Fast low-level multires propagation.** Not touched in v0.5.0; a base-level stroke with two higher levels took about 10 s on 2 vCPU.
+- **Per-subtool material in merged renders.** Still one material per frame (vertex colours work on top of it).
+- **Explicit edge-loop flow in retopology, adaptive remesh density, ZSphere-like blockout.** Still open from earlier releases.
+- **Windowed interaction and native dialogs on a live desktop, hardware GPU timings and macOS/Windows binaries on the VM.** Still unverified.
+
+## v0.6.0: AI to base sculpt (next)
 
 - **AI prompt, sketch or image to base sculpt**: generate a coarse volume (blockout) locally or through an optional provider, then voxelize it into a Gouge document for hand sculpting. Offline path first (silhouette inflation and depth estimation), hosted providers optional and key-based
 - MCP tools for the generated blockout flow so an agent can prompt, inspect and refine
@@ -111,11 +131,12 @@ Not done in v0.4.0 (moved to later releases):
 
 - Feature parity pass against a classic desktop sculpting workflow: multires, retopo, subtools, polypaint, masks, insert mesh, brushes beyond the v0.1.0 eight (clay strips, trim, move elastic, cloth, curve tubes), alphas and stamps
 - Documented feature matrix with yes/partial/no per item, like the other opencodepers projects
-- Stable `.gouge` format version 2, migration from version 1, and a performance report on named hardware (GPU and CPU)
+- Stable `.gouge` format version 4, migration from older versions, and a performance report on named hardware (GPU and CPU)
 
 ## Later ideas (not scheduled)
 
 - Hair and fiber brushes, cloth simulation brushes
+- Layer-like morph targets for expression or form tweaks (left out of v0.5.0)
 - Turntable and animation export
 - Tablet pressure support (wintab/xinput and udev on Linux)
 - Light mode theme reviewed separately

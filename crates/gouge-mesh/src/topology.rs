@@ -2,6 +2,7 @@
 
 use super::{extract_mesh, Mesh};
 use glam::Vec3;
+use gouge_core::paint::transfer_colors;
 use gouge_core::{voxelize_mesh, SculptDoc};
 
 /// Result of splitting a polygroup off the active subtool.
@@ -58,8 +59,11 @@ pub fn split_by_polygroup(doc: &mut SculptDoc, group: u8) -> Result<SplitResult,
             "polygroup {group} covers the whole surface; nothing would remain in the source subtool"
         ));
     }
-    let new_volume = voxelize_mesh(&mesh.positions, &sel, vol.res)?;
-    let kept_volume = voxelize_mesh(&mesh.positions, &rest, vol.res)?;
+    let mut new_volume = voxelize_mesh(&mesh.positions, &sel, vol.res)?;
+    let mut kept_volume = voxelize_mesh(&mesh.positions, &rest, vol.res)?;
+    // Polypaint follows the surface: both parts sample the source colours at their new cells.
+    transfer_colors(&vol, &mut new_volume);
+    transfer_colors(&vol, &mut kept_volume);
     let new_triangles = sel.len() / 3;
     let remaining_triangles = rest.len() / 3;
     let name = format!("{} · group {}", doc.name, group);
@@ -82,11 +86,38 @@ pub fn merge_meshes(meshes: &[Mesh]) -> Mesh {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
+    let any_colors = meshes.iter().any(|m| m.colors.is_some());
+    let any_masks = meshes.iter().any(|m| m.masks.is_some());
+    let any_groups = meshes.iter().any(|m| m.groups.is_some());
+    let mut colors: Vec<[f32; 3]> = Vec::new();
+    let mut masks: Vec<f32> = Vec::new();
+    let mut groups: Vec<u8> = Vec::new();
     for m in meshes {
         let base = positions.len() as u32;
         positions.extend_from_slice(&m.positions);
         normals.extend_from_slice(&m.normals);
         indices.extend(m.indices.iter().map(|i| i + base));
+        if any_colors {
+            let n = m.positions.len();
+            match &m.colors {
+                Some(c) if c.len() == n => colors.extend_from_slice(c),
+                _ => colors.extend(std::iter::repeat_n(gouge_core::PAINT_BASE, n)),
+            }
+        }
+        if any_masks {
+            let n = m.positions.len();
+            match &m.masks {
+                Some(v) if v.len() == n => masks.extend_from_slice(v),
+                _ => masks.extend(std::iter::repeat_n(0.0, n)),
+            }
+        }
+        if any_groups {
+            let n = m.positions.len();
+            match &m.groups {
+                Some(v) if v.len() == n => groups.extend_from_slice(v),
+                _ => groups.extend(std::iter::repeat_n(0u8, n)),
+            }
+        }
     }
     if normals.len() != positions.len() {
         normals = Mesh::compute_normals(&positions, &indices);
@@ -94,7 +125,9 @@ pub fn merge_meshes(meshes: &[Mesh]) -> Mesh {
     Mesh {
         positions,
         normals,
-        colors: None,
+        colors: any_colors.then_some(colors),
+        masks: any_masks.then_some(masks),
+        groups: any_groups.then_some(groups),
         indices,
     }
 }

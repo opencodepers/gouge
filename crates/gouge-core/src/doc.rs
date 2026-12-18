@@ -13,7 +13,7 @@ use crate::threads;
 use crate::volume::{li, BCoord, Block, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Millimetres per world unit. One world unit is 100 mm (10 cm), so a starter sphere with
 /// radius 0.5 units has a 50 mm radius.
@@ -521,6 +521,31 @@ impl SculptDoc {
         })
     }
 
+    /// Replace the active level's volume and refresh the mirror copy (used by paint.rs).
+    pub(crate) fn replace_active_volume(&mut self, vol: Volume) {
+        let l = self.active_level;
+        self.levels[l] = vol;
+        self.sync_active();
+    }
+
+    /// Push one undoable snapshot step on the active level (used by paint.rs).
+    pub(crate) fn push_snapshots(
+        &mut self,
+        label: &str,
+        before: BlockSnapshot,
+        after: BlockSnapshot,
+    ) {
+        let lvl = self.active_level;
+        self.push_entry(Entry::Snapshots {
+            label: label.to_owned(),
+            subtool: self.active_subtool,
+            level: lvl,
+            before,
+            after,
+        });
+        self.total_steps += 1;
+    }
+
     /// Copy the active levels into the active subtool slot so the subtool list is current.
     fn stash_active(&mut self) {
         let i = self.active_subtool;
@@ -792,7 +817,7 @@ impl SculptDoc {
         }
     }
 
-    fn sync_active(&mut self) {
+    pub(crate) fn sync_active(&mut self) {
         self.volume = self.levels[self.active_level].clone();
     }
 
@@ -1015,6 +1040,7 @@ impl SculptDoc {
                 blocks: session.before_blocks.clone().into_iter().collect(),
                 masks: session.before_masks.clone().into_iter().collect(),
                 groups: Vec::new(),
+                colors: Vec::new(),
             };
             self.volume.restore(&snap);
             session.before_blocks.clear();
@@ -1077,6 +1103,7 @@ impl SculptDoc {
             blocks: session.before_blocks.into_iter().collect(),
             masks: session.before_masks.into_iter().collect(),
             groups: Vec::new(),
+            colors: Vec::new(),
         };
         let changed = before.blocks.len().max(before.masks.len());
         let dab_count = session.dabs.len();
@@ -1760,7 +1787,7 @@ impl SculptDoc {
         (cells, vol.mask_block_count())
     }
 
-    fn commit_mask_change(
+    pub(crate) fn commit_mask_change(
         &mut self,
         label: &str,
         before: BlockSnapshot,
@@ -1832,70 +1859,27 @@ impl SculptDoc {
 
     /// Grow the protection mask by `iterations` cell layers (6-neighbour dilation). Undoable.
     pub fn grow_mask(&mut self, iterations: usize) -> Result<MaskStats, String> {
-        let iterations = iterations.clamp(1, 32);
-        let mut vol = self.levels[self.active_level].clone();
-        let coords = vol.active_coords();
-        let mut before = BlockSnapshot::default();
-        let mut after: BTreeMap<BCoord, Option<Box<[u8; BLOCK_POINTS]>>> = BTreeMap::new();
-        for b in &coords {
-            let old = vol.mask_block_at(*b);
-            // Ensure an entry is recorded even if the block had no mask before.
-            before.masks.push((*b, old.clone()));
-            after.entry(*b).or_insert(old);
-        }
-        for _ in 0..iterations {
-            let cur = vol.clone();
-            for b in &coords {
-                let data = cur.active_block(*b).expect("active");
-                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
-                let mut arr = [0u8; BLOCK_POINTS];
-                let mut any = false;
-                for lx in 0..8i32 {
-                    for ly in 0..8i32 {
-                        for lz in 0..8i32 {
-                            let idx = li(lx, ly, lz);
-                            if data[idx].abs() > BAND {
-                                continue;
-                            }
-                            let p = [base[0] + lx, base[1] + ly, base[2] + lz];
-                            let mut prot = cur.mask_at(p) >= 128;
-                            if !prot {
-                                for d in 0..3 {
-                                    for s in [-1i32, 1] {
-                                        let mut q = p;
-                                        q[d] += s;
-                                        if cur.mask_at(q) >= 128 {
-                                            prot = true;
-                                        }
-                                    }
-                                }
-                            }
-                            if prot {
-                                arr[idx] = 255;
-                                any = true;
-                            }
-                        }
-                    }
-                }
-                let new = if any { Some(Box::new(arr)) } else { None };
-                vol.set_mask_block(*b, new.clone());
-                after.insert(*b, new);
-            }
-        }
-        let after_snap = BlockSnapshot {
-            blocks: Vec::new(),
-            masks: after.into_iter().collect(),
-            groups: Vec::new(),
-        };
-        Ok(self.commit_mask_change("grow mask", before, after_snap, vol))
+        self.morph_mask(iterations, true)
     }
 
     /// Shrink the protection mask by `iterations` cell layers: a cell stays protected only when
     /// it and all six of its neighbours are protected. Undoable.
     pub fn shrink_mask(&mut self, iterations: usize) -> Result<MaskStats, String> {
+        self.morph_mask(iterations, false)
+    }
+
+    /// Shared grow/shrink implementation. It keeps the mask blocks in a local map so most
+    /// neighbour reads hit a block array directly instead of hashing a grid coordinate.
+    fn morph_mask(&mut self, iterations: usize, grow: bool) -> Result<MaskStats, String> {
         let iterations = iterations.clamp(1, 32);
-        let mut vol = self.levels[self.active_level].clone();
+        let vol = self.levels[self.active_level].clone();
         let coords = vol.active_coords();
+        let mut cur: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>> = HashMap::new();
+        for b in &coords {
+            if let Some(m) = vol.mask_block_at(*b) {
+                cur.insert(*b, m);
+            }
+        }
         let mut before = BlockSnapshot::default();
         let mut after: BTreeMap<BCoord, Option<Box<[u8; BLOCK_POINTS]>>> = BTreeMap::new();
         for b in &coords {
@@ -1903,11 +1887,57 @@ impl SculptDoc {
             before.masks.push((*b, old.clone()));
             after.entry(*b).or_insert(old);
         }
+        let label = if grow { "grow mask" } else { "shrink mask" };
+        if cur.is_empty() {
+            return Ok(MaskStats {
+                action: label.to_owned(),
+                protected_cells: 0,
+                mask_blocks: 0,
+            });
+        }
+        // Padded read: interior cells read the current block array, boundary cells look in the
+        // neighbouring mask block. All values are stored at 0 or 255.
+        #[inline]
+        fn nb(
+            cur: &HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>,
+            b: BCoord,
+            arr: &[u8; BLOCK_POINTS],
+            lx: i32,
+            ly: i32,
+            lz: i32,
+        ) -> bool {
+            if (0..8).contains(&lx) && (0..8).contains(&ly) && (0..8).contains(&lz) {
+                return arr[li(lx, ly, lz)] >= 128;
+            }
+            let p = [b[0] * BLOCK + lx, b[1] * BLOCK + ly, b[2] * BLOCK + lz];
+            let bb = [
+                p[0].div_euclid(BLOCK),
+                p[1].div_euclid(BLOCK),
+                p[2].div_euclid(BLOCK),
+            ];
+            match cur.get(&bb) {
+                Some(d) => {
+                    d[li(
+                        p[0].rem_euclid(BLOCK),
+                        p[1].rem_euclid(BLOCK),
+                        p[2].rem_euclid(BLOCK),
+                    )] >= 128
+                }
+                None => false,
+            }
+        }
         for _ in 0..iterations {
-            let cur = vol.clone();
+            let mut next: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>> =
+                HashMap::with_capacity(cur.len());
             for b in &coords {
-                let data = cur.active_block(*b).expect("active");
-                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                let Some(data) = vol.active_block(*b) else {
+                    continue;
+                };
+                let own = cur.get(b);
+                let own_arr: &[u8; BLOCK_POINTS] = match own {
+                    Some(a) => a,
+                    None => &[0u8; BLOCK_POINTS],
+                };
                 let mut arr = [0u8; BLOCK_POINTS];
                 let mut any = false;
                 for lx in 0..8i32 {
@@ -1917,20 +1947,25 @@ impl SculptDoc {
                             if data[idx].abs() > BAND {
                                 continue;
                             }
-                            let p = [base[0] + lx, base[1] + ly, base[2] + lz];
-                            let mut prot = cur.mask_at(p) >= 128;
-                            if prot {
-                                'nb: for d in 0..3 {
-                                    for s in [-1i32, 1] {
-                                        let mut q = p;
-                                        q[d] += s;
-                                        if cur.mask_at(q) < 128 {
-                                            prot = false;
-                                            break 'nb;
-                                        }
-                                    }
-                                }
-                            }
+                            // Fast path: read the block's own mask array for interior samples.
+                            let own_mask = own.is_some() && own_arr[idx] >= 128;
+                            let prot = if grow {
+                                own_mask
+                                    || nb(&cur, *b, own_arr, lx - 1, ly, lz)
+                                    || nb(&cur, *b, own_arr, lx + 1, ly, lz)
+                                    || nb(&cur, *b, own_arr, lx, ly - 1, lz)
+                                    || nb(&cur, *b, own_arr, lx, ly + 1, lz)
+                                    || nb(&cur, *b, own_arr, lx, ly, lz - 1)
+                                    || nb(&cur, *b, own_arr, lx, ly, lz + 1)
+                            } else {
+                                own_mask
+                                    && nb(&cur, *b, own_arr, lx - 1, ly, lz)
+                                    && nb(&cur, *b, own_arr, lx + 1, ly, lz)
+                                    && nb(&cur, *b, own_arr, lx, ly - 1, lz)
+                                    && nb(&cur, *b, own_arr, lx, ly + 1, lz)
+                                    && nb(&cur, *b, own_arr, lx, ly, lz - 1)
+                                    && nb(&cur, *b, own_arr, lx, ly, lz + 1)
+                            };
                             if prot {
                                 arr[idx] = 255;
                                 any = true;
@@ -1938,17 +1973,30 @@ impl SculptDoc {
                         }
                     }
                 }
-                let new = if any { Some(Box::new(arr)) } else { None };
-                vol.set_mask_block(*b, new.clone());
+                if any {
+                    next.insert(*b, Box::new(arr));
+                }
+            }
+            for b in &coords {
+                let new = next.get(b).cloned();
                 after.insert(*b, new);
+            }
+            cur = next;
+            if cur.is_empty() {
+                break;
             }
         }
         let after_snap = BlockSnapshot {
             blocks: Vec::new(),
             masks: after.into_iter().collect(),
             groups: Vec::new(),
+            colors: Vec::new(),
         };
-        Ok(self.commit_mask_change("shrink mask", before, after_snap, vol))
+        let mut new_vol = vol;
+        for b in &coords {
+            new_vol.set_mask_block(*b, cur.get(b).cloned());
+        }
+        Ok(self.commit_mask_change(label, before, after_snap, new_vol))
     }
 
     /// Remove every mask block on the active level. Undoable.
@@ -2031,6 +2079,28 @@ pub fn union_volumes(base: &Volume, other: &Volume) -> Volume {
             }
         }
         out.put_block(b, merged);
+    }
+    // Polypaint: keep the active subtool's colour; fill unpainted cells from the source.
+    for b in src.color_coords() {
+        let Some(sc) = src.color_block_at(b) else {
+            continue;
+        };
+        let mut oc = out
+            .color_block_at(b)
+            .unwrap_or_else(|| Box::new([0u8; crate::volume::COLOR_BLOCK_BYTES]));
+        let mut any = false;
+        for i in 0..BLOCK_POINTS {
+            let k = i * 3;
+            if (oc[k] | oc[k + 1] | oc[k + 2]) == 0 && (sc[k] | sc[k + 1] | sc[k + 2]) != 0 {
+                oc[k] = sc[k];
+                oc[k + 1] = sc[k + 1];
+                oc[k + 2] = sc[k + 2];
+                any = true;
+            }
+        }
+        if any {
+            out.set_color_block(b, Some(oc));
+        }
     }
     out
 }

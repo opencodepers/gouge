@@ -2,6 +2,43 @@
 
 All notable changes to Gouge are recorded here. The format follows Keep a Changelog and the project uses semantic versioning.
 
+## [0.5.0] - 2026-12-18
+
+Paint and masks. Surfaces carry polypaint and the viewport renders colour: clay, painted, mask overlay and polygroup views. The mask can be built from concave cavity curvature, insert mesh joins a starter shape or OBJ into the active level, and the editor inspector is split into tabs. The `.gouge` format is now version 4; version 1, 2 and 3 files still open. Layer-like morph targets are **not** built in this release.
+
+### Added
+
+- **Polypaint** (`gouge-core/src/paint.rs`): `Volume.color` stores sparse RGB blocks (729 samples x 3 bytes per 8 x 8 x 8 cell block, 2,187 bytes), per level. `paint_color(points, radius, color, strength)` blends surface cells along snapped points with the falloff; the mask weakens the blend and X symmetry mirrors. `fill_color`, `fill_group_color(group, color)`, `clear_color`, `color_info`, `pick_color(point)`. All undoable and saved. Unpainted cells keep the plain material base; pure black reads as unpainted.
+- **View colour** (`gouge-mesh`): the extracted `Mesh` carries optional `colors`, `masks` and `groups` (only when those blocks exist). `view_colors(&mesh, mode)` and `VIEW_MODES = ["clay", "painted", "mask", "polygroup"]`; the mask overlay blends toward blue (0.16, 0.42, 0.95); polygroups use an 8-colour palette. `gouge-render` adds a vertex colour attribute and uses it as albedo when present. `render --view`, `render_viewport` `view` and the editor view switch use it.
+- **Export colour**: OBJ writes `v x y z r g b` and PLY writes vertex colours when the mesh has colour; STL has no colour (documented). Decimation averages colours on collapse and keeps the maximum mask. Retopology samples the source colour at its output vertices.
+- **Masks**: `mask_by_cavity(threshold, invert)` masks surface cells where the discrete-Laplacian cavity curvature exceeds the threshold (inverse world units, default 1.0); `grow_mask` rewritten with a local block map (79 to 117 ms per step on the res-256 sphere, against 550.5 ms in v0.4.0). Masked cells are skipped by sculpt, colour and fill brushes.
+- **Insert mesh**: `insert_volume` builds a starter shape (now also `cylinder`, `cone`, `torus`) or a voxelized OBJ on the active grid and min-unions it into the active level with world position, size of the largest dimension, XYZ Euler rotation in degrees and optional X mirror. `remesh_join` resamples at the same resolution with projection as a second undo step. Exposed as `insert-mesh` (CLI), `insert_mesh` (MCP) and the Insert mesh panel (editor).
+- **`.gouge` format version 4**: each level adds `colors` block coordinates and an RGB payload; old versions 1, 2 and 3 open and rewrite as v4; unsupported versions are rejected.
+- **CLI**: `paint`, `paint-fill` (`--group`), `paint-clear`, `pick-color`, `mask-cavity` (`--threshold`, `--invert`), `insert-mesh` (`--shape`/`--file`, `--at`, `--size`, `--rotation`, `--mirror-x`, `--no-remesh`), `render --view`; batch steps `paint`, `paint_fill`, `paint_group`, `paint_clear`, `pick_color`, `mask_cavity`, `mask_cavity_inv`, `insert_mesh` and `view` on render; `info` adds paint and colour block info; negative coordinates accepted for all coordinate flags.
+- **MCP**: 7 new tools (`paint_color`, `fill_color`, `fill_group_color`, `clear_color`, `pick_color`, `mask_by_cavity`, `insert_mesh`; 46 in total), `view` on `render_viewport` (result adds `view` and `vertex_color`), `color` in `export_mesh`, paint info in `sculpt_info`, server version `0.5.0`.
+- **Editor**: inspector tabs **Sculpt, Paint, Topology, Subtools, Export** (fixes the below-fold layout at 900 px); view switch (Clay, Painted, Mask, Groups); colour palette, hex field, Pick, Colour brush drag, Fill, Fill group, Clear paint, Painted cells and colour block readout; Mask cavity with threshold; Insert mesh panel; `--view MODE` and `--tab NAME` startup flags for windowed and screenshot modes; new headless input test `v05_editor_paint_mask_insert_and_tabs_at_900_px`. Meridian look unchanged.
+- **Tests**: 82 in total (34 core with `tests/v05.rs`, 19 mesh with `tests/v05.rs`, 7 headless editor input, 12 CLI, 10 MCP), including save/load round trips of colour and masks, export colour checks and CLI/MCP parity.
+- **Showcase**: `assets/showcase/polypaint-head.png`, `mask-overlay.png`, `polygroups.png`, `insert-mesh.png` and a retaken `editor.png` in painted view on the Paint tab.
+
+### Changed
+
+- **Measured on the build VM in this session** (4 vCPU AMD Ryzen 7 3800X, 7.9 GiB RAM, Linux 7.0.0-38-generic x86_64, llvmpipe LLVM 20.1.2 Vulkan Cpu; see [PERFORMANCE.md](PERFORMANCE.md); earlier releases were measured on 2-vCPU sessions and on this same 4-vCPU VM): mask grow 1 step **79 to 117 ms** (v0.4.0: 550.5 ms); split by polygroup **57.99 s** (v0.4.0: 84.30 s) at res 192; remesh 600 to 800 v/unit **3.41 s** (v0.4.0: 4.10 s); quickstart blob 128 **63.4 ms** (v0.4.0: 131.6 ms; includes new blob 128 and info); editor screenshot in painted view on the Paint tab **607.5 ms**.
+- **Polypaint costs on the res-256 stone head** (750,576 triangles, 9,214 blocks): a 4-point colour stroke radius 0.13 painted 284,680 cells in 370 blocks (28.3 ms); a 2-point stroke radius 0.10 painted 75,189 cells in 153 blocks (5.7 ms); filling the whole head 4,717,568 cells in 9,214 blocks (47.6 ms); filling a polygroup 95,672 cells (4.5 ms); clearing 446 colour blocks (2.0 ms). A painted head saved 28,176,613 bytes (unpainted 20,473,313 bytes), loaded in 49.2 ms and extracted in 235.2 ms.
+- **View renders** at 1200 x 1200 supersample 2 on the stone head: clay 282 to 449 ms, painted 312 to 380 ms, mask 290 to 403 ms, polygroup 303 to 439 ms; extraction 210 to 323 ms.
+- **Cavity mask** at threshold 1.0: sphere 351,630 protected cells; stone head 644,166 protected cells in 6,614 blocks, 365 to 437 ms.
+- **Insert mesh** on a res-192 sphere (346,956 triangles): cylinder with remesh join 4,706.2 ms -> 493,248 triangles; without remesh 469.6 ms -> 385,732 triangles; cone with X mirror and no remesh 450.8 ms -> 520,140 triangles; OBJ cube with remesh join 7,453.8 ms -> 695,216 triangles.
+- **Split by polygroup** was made 1.45 times faster (parallel voxelization of triangles, one band scan) but remains slow and the cut edge stays blocky.
+
+### Known limitations
+
+- **Layer-like morph targets are not built.** No control, tool or file field exists for them; they stay planned.
+- **Split by polygroup is still slow and blocky:** 57.99 s at res 192 (347k triangles) on the VM; both parts lose masks and polygroups and keep only the active level.
+- **Insert join remesh is slow and lossy:** 4.7 to 7.5 s on dense levels; it drops masks, polygroups, colour and higher levels on the active level (undo restores).
+- **Colour resolution follows the voxel grid.** Colour is stored per grid cell; pure black reads as unpainted. Remesh drops colour on the remeshed level. STL has no colour. Decimation averages colour and retopology samples source colour, so both are approximate.
+- **Low-level multires propagation was not fixed.** A base-level stroke with two higher levels took about 10 s on 2 vCPU.
+- **Polygroup colour overlay renders now exist**, but the editor viewport and renders still shade all visible subtools with one material; vertex colours layer on top of it.
+- **Old limits still open:** retopology is quad-dominant without explicit edge loops (59% to 61% quads on the stone head); adaptive remesh density is not built; windowed interaction and native dialogs on a live desktop, hardware GPU timings and the macOS/Windows binaries are unverified on the VM.
+
 ## [0.4.0] - 2026-12-18
 
 Topology tools. A document can hold several sculpted parts as subtools, the surface carries polygroups for masking and splitting, and retopology turns the active level into a curvature-driven, quad-dominant target mesh. The `.gouge` format is now version 3; version 1 and 2 files still open.

@@ -7,6 +7,7 @@
 pub mod brush;
 pub mod doc;
 pub mod fileio;
+pub mod paint;
 pub mod remesh;
 pub mod shapes;
 pub mod threads;
@@ -20,6 +21,7 @@ pub use doc::{
     SubTool, SubToolInfo, SubdivideStats, SubtoolsInfo, MM_PER_UNIT,
 };
 pub use fileio::{load_doc, save_doc};
+pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};
 pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};
 pub use volume::{Block, BlockSnapshot, Volume, VolumeStats, BAND, BLOCK, BLOCK_POINTS};
 pub use voxelize::voxelize_mesh;

@@ -16,6 +16,8 @@ pub const BLOCK: i32 = 8;
 pub const BP: i32 = 9;
 /// Grid points stored per active block.
 pub const BLOCK_POINTS: usize = (BP * BP * BP) as usize;
+/// Bytes per polypaint colour block: one RGB triple per grid cell in the block.
+pub const COLOR_BLOCK_BYTES: usize = BLOCK_POINTS * 3;
 /// Field clamp in voxel units. Blocks with all samples beyond this are not stored.
 pub const BAND: f32 = 3.0;
 
@@ -74,11 +76,16 @@ pub struct BlockSnapshot {
     pub masks: Vec<(BCoord, Option<Box<[u8; BLOCK_POINTS]>>)>,
     /// Polygroup blocks: `None` means the block had no group data.
     pub groups: Vec<(BCoord, Option<Box<[u8; BLOCK_POINTS]>>)>,
+    /// Polypaint colour blocks: `None` means the block had no colour data.
+    pub colors: Vec<(BCoord, Option<Box<[u8; COLOR_BLOCK_BYTES]>>)>,
 }
 
 impl BlockSnapshot {
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.masks.is_empty() && self.groups.is_empty()
+        self.blocks.is_empty()
+            && self.masks.is_empty()
+            && self.groups.is_empty()
+            && self.colors.is_empty()
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -98,6 +105,11 @@ impl BlockSnapshot {
                 bytes += std::mem::size_of_val(&**g);
             }
         }
+        for (_, col) in &self.colors {
+            if let Some(c) = col {
+                bytes += std::mem::size_of_val(&**c);
+            }
+        }
         bytes
     }
 }
@@ -110,6 +122,7 @@ pub struct VolumeStats {
     pub solid_blocks: usize,
     pub mask_blocks: usize,
     pub group_blocks: usize,
+    pub color_blocks: usize,
     pub active_grid_points: usize,
     pub memory_bytes: usize,
 }
@@ -193,6 +206,8 @@ pub struct Volume {
     mask: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>,
     /// Sparse polygroup labels per grid cell: 0 = ungrouped, 1..=255 = group id.
     group: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>,
+    /// Sparse polypaint colours per grid cell: RGB bytes, stored only where painted.
+    color: HashMap<BCoord, Box<[u8; COLOR_BLOCK_BYTES]>>,
 }
 
 impl std::fmt::Debug for Volume {
@@ -203,6 +218,7 @@ impl std::fmt::Debug for Volume {
             .field("active_blocks", &self.blocks.len())
             .field("mask_blocks", &self.mask.len())
             .field("group_blocks", &self.group.len())
+            .field("color_blocks", &self.color.len())
             .finish()
     }
 }
@@ -216,6 +232,7 @@ impl Volume {
             solid: HashMap::new(),
             mask: HashMap::new(),
             group: HashMap::new(),
+            color: HashMap::new(),
         }
     }
 
@@ -576,6 +593,50 @@ impl Volume {
         self.group.len()
     }
 
+    pub fn color_block_at(&self, b: BCoord) -> Option<Box<[u8; COLOR_BLOCK_BYTES]>> {
+        self.color.get(&b).cloned()
+    }
+
+    pub fn set_color_block(&mut self, b: BCoord, data: Option<Box<[u8; COLOR_BLOCK_BYTES]>>) {
+        match data {
+            Some(d) => {
+                self.color.insert(b, d);
+            }
+            None => {
+                self.color.remove(&b);
+            }
+        }
+    }
+
+    /// Polypaint colour (RGB, 0..255, or 0,0,0 when unpainted) at a grid cell.
+    pub fn color_at(&self, p: [i32; 3]) -> [u8; 3] {
+        let b = block_of(p);
+        match self.color.get(&b) {
+            Some(d) => {
+                let l = local_of(p);
+                let i = li(l[0], l[1], l[2]) * 3;
+                [d[i], d[i + 1], d[i + 2]]
+            }
+            None => [0, 0, 0],
+        }
+    }
+
+    /// Polypaint colour at a world position (nearest cell).
+    pub fn color_at_world(&self, w: Vec3) -> [u8; 3] {
+        let g = self.world_to_grid(w);
+        self.color_at([g.x.round() as i32, g.y.round() as i32, g.z.round() as i32])
+    }
+
+    pub fn color_coords(&self) -> Vec<BCoord> {
+        let mut coords: Vec<BCoord> = self.color.keys().copied().collect();
+        coords.sort_unstable();
+        coords
+    }
+
+    pub fn color_block_count(&self) -> usize {
+        self.color.len()
+    }
+
     pub fn solid_columns(&self) -> SolidColumns {
         let mut cols: SolidColumns = self.solid.iter().map(|(k, v)| (*k, v.clone())).collect();
         cols.sort_unstable();
@@ -650,6 +711,7 @@ impl Volume {
             snap.blocks.push((b, self.block_at(b)));
             snap.masks.push((b, self.mask_block_at(b)));
             snap.groups.push((b, self.group_block_at(b)));
+            snap.colors.push((b, self.color_block_at(b)));
         }
         snap
     }
@@ -665,6 +727,9 @@ impl Volume {
         for (b, grp) in &snap.groups {
             self.set_group_block(*b, grp.clone());
         }
+        for (b, col) in &snap.colors {
+            self.set_color_block(*b, col.clone());
+        }
     }
 
     pub fn stats(&self) -> VolumeStats {
@@ -676,6 +741,7 @@ impl Volume {
         let memory_bytes = self.blocks.len() * BLOCK_POINTS * 4
             + self.mask.len() * BLOCK_POINTS
             + self.group.len() * BLOCK_POINTS
+            + self.color.len() * COLOR_BLOCK_BYTES
             + solid_blocks * 8
             + self.solid.len() * 48;
         VolumeStats {
@@ -685,6 +751,7 @@ impl Volume {
             solid_blocks,
             mask_blocks: self.mask.len(),
             group_blocks: self.group.len(),
+            color_blocks: self.color.len(),
             active_grid_points: self.blocks.len() * BLOCK_POINTS,
             memory_bytes,
         }

@@ -1,31 +1,34 @@
-# Gouge specification (v0.4.0)
+# Gouge specification (v0.5.0)
 
-This document describes what v0.4.0 is, how the parts fit, and the formats and invariants the code keeps.
+This document describes what v0.5.0 is, how the parts fit, and the formats and invariants the code keeps.
 
 ## Goal
 
 A free, MIT-licensed sculpting engine that holds tens of millions of polygons in a normal amount of memory, works headless for automation, and ships a native desktop editor. Rust, wgpu, one Cargo workspace, no network access at runtime.
 
-## Non-goals for v0.4.0
+## Non-goals for v0.5.0
 
 These are planned for later releases (see [ROADMAP.md](ROADMAP.md)) and are not hidden behind dead buttons:
 
-- ZRemesher-style retopology, quad-dominant target meshes driven by curvature, subtools, polypaint, insert mesh.
-- AI prompt, sketch or image to base sculpt.
-- Adaptive remesh density (local voxel size where strokes happened). Not done in v0.4.0: the block engine and dual contouring assume one resolution per level. The [ROADMAP](ROADMAP.md) lists it for a later release.
-- True all-quad output. Quad-dominant output pairs triangles where the pair is nearly planar; measured 89% of faces became quads on the undecimated stone head and 73% after 0.25 decimation, and the rest stay triangles.
-- GPU compute brushes. Brushes run on the CPU, on several threads. Partial re-extraction of changed blocks is not in v0.4.0; extraction covers the whole surface and runs on a worker thread in the editor.
+- **Layer-like morph targets.** Not built in v0.5.0. There is no layer/morph control, tool or file field.
+- AI prompt, sketch or image to base sculpt (v0.6.0).
+- ZRemesher-style edge-loop retopology. Retopology is quad-dominant; curvature and guides only steer density, and the measured quad share is 59% to 61% on the stone head and 81% on a sphere.
+- Adaptive remesh density (local voxel size where strokes happened). The block engine and dual contouring assume one resolution per level.
+- True all-quad output. Quad-dominant output pairs triangles where the pair is nearly planar; the rest stay triangles.
+- GPU compute brushes. Brushes run on the CPU, on several threads; partial re-extraction of changed blocks is not in v0.5.0.
+- Per-subtool materials in a merged render. Merged subtools still use one material; vertex colours layer on top of it.
+- Full colour in STL. STL has no colour; use PLY or OBJ for vertex colour.
 
 ## Workspace layout
 
 ```
 crates/
-  gouge-core/    headless engine: volume, brush, doc, shapes, fileio, voxelize
+  gouge-core/    headless engine: volume, brush, paint, doc, shapes, fileio, voxelize
   gouge-mesh/    extraction and mesh I/O: dual contouring, OBJ, PLY, STL
   gouge-render/  wgpu viewport renderer: camera, materials, scene, PNG
   gouge-app/     gouge-editor: library (theme, icons, app UI, demo, screenshot) plus binary
   gouge-cli/     gouge binary: clap commands, batch runner
-  gouge-mcp/     MCP server over stdio: JSON-RPC, 16 tools
+  gouge-mcp/     MCP server over stdio: JSON-RPC, 46 tools
 docs/            this spec, CLI, MCP, performance, roadmap, brand, decisions, changelog
 examples/        stroke specs and batch scripts
 assets/          brand SVGs, showcase renders
@@ -47,6 +50,7 @@ Dependency direction: `gouge-cli`, `gouge-app` and `gouge-mcp` depend on `gouge-
 - Block samples are stored as `Arc<[f32; BLOCK_POINTS]>`, so cloning a block or a volume is a reference count bump. Snapshots and history entries share the same arrays.
 - Solid runs are kept sorted and disjoint; adding a z that is already inside a run changes nothing (`solid_add` is idempotent).
 - Masks: separate sparse blocks of `u8` values, one per cell (512 bytes per block). 0 is unprotected, 255 is fully protected. Mask blocks exist only where mask was painted.
+- Colour (v0.5.0): separate sparse blocks of RGB bytes, one triple per grid sample (729 x 3 = 2,187 bytes per block), stored in `Volume.color: HashMap<BCoord, Box<[u8; COLOR_BLOCK_BYTES]>>` per level. Unpainted samples are (0,0,0); pure black therefore reads as unpainted. Unpainted vertices use the paint base colour (0.70, 0.65, 0.57). Only blocks with painted cells are stored.
 - Threads: `gouge_core::threads` holds the worker count (available cores capped at 16, the `GOUGE_THREADS` environment variable, or `set(n)`; the CLI adds `--threads N`). `map_chunks` runs independent per-block jobs and returns results in input order, so the result is the same for any thread count.
 - All lookups are clamped to the band: outside the active neighbourhood, `sample` returns a positive "far" value or a negative "solid" value, never an interpolation across a missing block.
 - `snap_world(p)` and `raycast(origin, dir)` use the field to find the surface. Snapping is a few Newton steps along the gradient; raycasting marches the field and bisects the sign change.
@@ -114,7 +118,7 @@ Shapes survive remeshing because the field is resampled, not regenerated. Interi
 
 ### Starter shapes (`gouge-core/src/shapes.rs`)
 
-`sphere`, `cube`, `head`, `blob`. Each is an analytic signed distance function sampled only in the active band, so creation time and memory follow surface area. `head` is a stylized skull with jaw, brow, nose, lips, ears and neck. `blob` is a soft union of four ellipsoids.
+`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob` (`SHAPE_NAMES`). Each is an analytic signed distance function sampled only in the active band, so creation time and memory follow surface area. `head` is a stylized skull with jaw, brow, nose, lips, ears and neck. `blob` is a soft union of four ellipsoids. `cylinder`, `cone` and `torus` were added in v0.5.0 for insert mesh.
 
 ### Meshing (`gouge-mesh/src/lib.rs`)
 
@@ -127,9 +131,9 @@ Dual contouring on the sparse grid:
 
 Formats:
 
-- OBJ export: `# Gouge ...` comment, `v`, `vn`, `f a//a b//b c//c` with 1-based indices. OBJ import: `v`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, triangles and convex polygons (fan triangulation), negative (relative) indices.
-- PLY export: ASCII header, binary little-endian body, `float x y z`, `float nx ny nz`, `list uchar int vertex_indices`.
-- STL export: binary, 80-byte header, triangle count `u32`, then 50 bytes per triangle.
+- OBJ export: `# Gouge ...` comment, `v` (with `r g b` appended when the mesh has colour: `v x y z r g b`), `vn`, `f a//a b//b c//c` with 1-based indices. OBJ import: `v`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, triangles and convex polygons (fan triangulation), negative (relative) indices.
+- PLY export: ASCII header, binary little-endian body, `float x y z`, `float nx ny nz`, `uchar red green blue` when the mesh has colour, `list uchar int vertex_indices`.
+- STL export: binary, 80-byte header, triangle count `u32`, then 50 bytes per triangle. STL has no colour, mask or group data.
 - Voxelization (`gouge-core/src/voxelize.rs`): rasterizes triangles into a narrow-band grid, then determines inside/outside with an even-odd scanline test in YZ and fills solid columns. Output is a new `Volume` at the requested resolution.
 - Decimation (`decimate.rs`): quadric error metric (Garland-Heckbert style) edge collapse. Each vertex carries a symmetric 4x4 error quadric; boundary vertices get two extra perpendicular constraint planes with weight 100 so open borders and seams stay put; an interior edge that touches a boundary vertex is never collapsed and a boundary edge is collapsed only into itself; non-manifold edges are frozen. Collapse cost is the quadric error of the best of the edge midpoint and both endpoints; ties break by edge id, so the result is deterministic with no randomness. Degenerate input triangles are dropped first and normals are recomputed. `decimate_mesh(mesh, target_ratio)` clamps the ratio to 0.01..=1 and returns `(Mesh, DecimateStats { before_triangles, after_triangles })`. The error stays bounded by the sum of collapsed quadric errors; tests check volume drift and a Hausdorff-style distance bound (see `tests/decimate.rs`).
 - Quad-dominant output (`quads.rs`): `quad_faces(mesh, max_angle_deg)` pairs two triangles that share an edge when the four corners form a convex, nearly planar quad (adjacent face normals within the angle limit, the diagonal is the shorter one and the other diagonal lies inside). Leftover triangles stay triangles. OBJ and PLY can then be written with mixed 3- and 4-sided faces (`write_obj_quads`, `write_ply_quads`); STL stays triangles. Measured on the stone head (574,696 triangles): 271,245 quads and 32,206 triangles, so 89% of the 303,451 faces are quads; after 0.25 decimation 60,599 of 83,075 faces (73%) are quads. This is **partial** quad output: not an all-quad mesh and not a retopology tool.
@@ -141,19 +145,20 @@ Formats:
 - `Material`: `Clay`, `Stone`, `Terracotta`, `Graphite`. Each is a colour, an ambient floor colour and shading parameters. The WGSL shader computes a soft key light, fill light, rim light, a Blinn-Phong highlight, a hemisphere ambient term and gamma output.
 - Scene: backdrop clear colour `#0B0B0C`, a floor plane at the model's lowest point with a contact shadow and a faint grid of lines.
 - `render_rgba` renders the scene to an offscreen texture at `width * supersample` by `height * supersample`, copies it back, reads it on the CPU and box-filters it down to the output size. `write_png` encodes RGBA8 with the `png` crate.
+- Vertex colour (v0.5.0): `GpuVertex` adds a `color` attribute; the shader uses it as albedo when `SceneMesh.colors` is supplied. `gouge_mesh::view_colors(&mesh, mode)` builds the colours for the four `VIEW_MODES`: `clay` (no colours, material only), `painted` (stored colour or paint base), `mask` (blend toward 0.16, 0.42, 0.95 by vertex mask) and `polygroup` (8-colour palette by vertex group id). `render --view`, MCP `render_viewport.view` and the editor view switch pass the mode.
 - The same `Renderer` is reused by the CLI, the MCP server and the editor (the editor feeds the RGBA buffer to an egui texture).
 
 ## Interfaces
 
-### `.gouge` file format (version 3, little-endian)
+### `.gouge` file format (version 4, little-endian)
 
 ```
 offset  size  contents
 0       6     magic "GOUGE\0"
-6       2     format version u16 = 3
+6       2     format version u16 = 4
 8       4     JSON header length u32
 12      n     JSON header (UTF-8)
-12+n    ...   per subtool, per level: f32 samples for each active block (729 floats, 9^3, x fastest, then y, then z) in sorted block order, then u8 masks (729 bytes; 0 = free, 255 = protected) for each mask block in sorted block order, then u8 groups (729 bytes; 0 = ungrouped, 1..255 = polygroup id) for each group block in sorted block order
+12+n    ...   per subtool, per level: f32 samples for each active block (729 floats, 9^3, x fastest, then y, then z) in sorted block order, then u8 masks (729 bytes; 0 = free, 255 = protected) for each mask block in sorted block order, then u8 groups (729 bytes; 0 = ungrouped, 1..255 = polygroup id) for each group block in sorted block order, then RGB colour bytes (729 x 3 = 2,187 bytes; 0,0,0 = unpainted) for each colour block in sorted block order
 ```
 
 JSON header:
@@ -161,8 +166,8 @@ JSON header:
 ```json
 {
   "format": "gouge",
-  "format_version": 3,
-  "gouge_version": "0.4.0",
+  "format_version": 4,
+  "gouge_version": "0.5.0",
   "name": "head",
   "symmetry_x": false,
   "active_subtool": 0,
@@ -179,7 +184,8 @@ JSON header:
           "solid": [{"x": 0, "y": 0, "ranges": [[12, 14], [16, 17]]}],
           "blocks": [[bx, by, bz], ...],
           "masks": [[bx, by, bz], ...],
-          "groups": [[bx, by, bz], ...]
+          "groups": [[bx, by, bz], ...],
+          "colors": [[bx, by, bz], ...]
         }
       ]
     }
@@ -188,23 +194,23 @@ JSON header:
 ```
 
 - Each subtool has its own level stack: `levels[0]` is the base field and each higher level doubles the resolution; `active_level` is the active level of that subtool on save. `active_subtool` is the active subtool index.
-- Per level, `blocks`, `masks` and `groups` list active, mask and group blocks in sorted coordinate order; that level's sample, mask and group payloads follow in that order. `solid` carries the solid z-ranges per block column; a run `[a, b)` means block z-indices a to b-1 are solid.
-- The reader accepts version 1 (flat header with `res`, `origin`, `solid`, `blocks`, `masks` and one payload) and version 2 (one level stack with `active_level`); both become a single-subtool document. The writer always writes version 3. Unknown versions fail with a message naming the supported versions (1 to 3); trailing bytes and truncation are errors.
+- Per level, `blocks`, `masks`, `groups` and `colors` list active, mask, group and colour blocks in sorted coordinate order; that level's sample, mask, group and colour payloads follow in that order. `colors` was added in version 4; unpainted levels have an empty list. `solid` carries the solid z-ranges per block column; a run `[a, b)` means block z-indices a to b-1 are solid.
+- The reader accepts version 1 (flat header with `res`, `origin`, `solid`, `blocks`, `masks` and one payload), version 2 (one level stack with `active_level`) and version 3 (subtools, masks and groups); all open and rewrite as version 4. The writer always writes version 4. Unknown versions fail with a message naming the supported versions (1 to 4); trailing bytes and truncation are errors.
 
 ### CLI
 
-`gouge` with the global option `--threads N` and the commands `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `groups`, `group-paint`, `group-fill`, `group-clear`, `mask-group`, `mask-grow`, `mask-shrink`, `mask-invert`, `mask-clear`, `subtools`, `subtool-add`, `subtool-select`, `subtool-rename`, `subtool-visible`, `subtool-duplicate`, `subtool-remove`, `subtool-merge`, `subtool-split`, `import`, `export`, `render`, `batch`, `mcp`. Remesh takes `--snap-grid`, `--project`, `--fill-holes`, `--hole-limit`; export takes `--decimate`, `--quads` and `--all`; render takes `--wireframe` and `--retopo N`. See [CLI.md](CLI.md).
+`gouge` with the global option `--threads N` and the commands `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `groups`, `group-paint`, `group-fill`, `group-clear`, `mask-group`, `mask-grow`, `mask-shrink`, `mask-invert`, `mask-clear`, `mask-cavity`, `paint`, `paint-fill`, `paint-clear`, `pick-color`, `insert-mesh`, `subtools`, `subtool-add`, `subtool-select`, `subtool-rename`, `subtool-visible`, `subtool-duplicate`, `subtool-remove`, `subtool-merge`, `subtool-split`, `import`, `export`, `render`, `batch`, `mcp`. Remesh takes `--snap-grid`, `--project`, `--fill-holes`, `--hole-limit`; export takes `--decimate`, `--quads` and `--all`; render takes `--wireframe`, `--retopo N` and `--view`; paint takes `--points`, `--color`, `--radius`, `--strength`; `paint-fill` takes `--color`, `--group`; `mask-cavity` takes `--threshold`, `--invert`; `insert-mesh` takes `--shape` or `--file`, `--at`, `--size`, `--rotation`, `--mirror-x`, `--no-remesh`. See [CLI.md](CLI.md).
 
 ### MCP
 
-`gouge mcp`, JSON-RPC 2.0 over stdio, 39 tools: the 20 v0.3.0 tools plus `retopo`, `paint_polygroup`, `fill_polygroup`, `polygroups`, `clear_polygroups`, `mask_by_polygroup`, `grow_mask`, `shrink_mask`, `invert_mask`, `clear_mask`, `list_subtools`, `add_subtool`, `select_subtool`, `rename_subtool`, `set_subtool_visible`, `duplicate_subtool`, `remove_subtool`, `merge_subtool`, `split_subtool`; `export_mesh` takes `all`; `sculpt_info` reports `subtools`, `active_subtool` and `groups`. See [MCP.md](MCP.md).
+`gouge mcp`, JSON-RPC 2.0 over stdio, 46 tools: the 39 v0.4.0 tools plus `paint_color`, `fill_color`, `fill_group_color`, `clear_color`, `pick_color`, `mask_by_cavity` and `insert_mesh`; `render_viewport` takes `view` and reports `view` and `vertex_color`; `export_mesh` reports `color`; `sculpt_info` reports paint info. See [MCP.md](MCP.md).
 
 ### Editor
 
-`gouge-editor` with optional `--open`, `--demo stone`, `--screenshot`, `--social-card`, `--width`, `--height`, `--smoke-test`, `--version`. See [CLI.md](CLI.md#gouge-editor-desktop-app-binary).
+`gouge-editor` with optional `--open`, `--demo stone`, `--view MODE`, `--tab NAME`, `--screenshot`, `--social-card`, `--width`, `--height`, `--smoke-test`, `--version`. See [CLI.md](CLI.md#gouge-editor-desktop-app-binary).
 
-- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector in a vertical scroll area (brush controls, Multires level controls with the active level shown, remesh with unit toggle, seam smoothing, Snap to voxel grid, Project detail and Fill small holes, Subtools panel, Polygroup & mask section, Retopology section, material, export decimation slider and quad-dominant toggle, last-remesh summary, document stats), status bar with resolution, triangles, volume memory and undo history memory.
-- Viewport interaction: left drag sculpts; right drag orbits; Shift + right drag or middle drag pans; wheel zooms. Each live drag opens a `StrokeSession` at press, sends only new dabs per step, and commits one undo step on release. With the Retopology Guide tool on, a left drag records a guide polyline snapped to the surface instead. The viewport shows the active subtool; merged visible subtools are used for export `--all` and renders.
+- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector with a tab row (**Sculpt**, **Paint**, **Topology**, **Subtools**, **Export**) so each tab fits at 1440 x 900 without scrolling below the fold, status bar with resolution, triangles, volume memory and undo history memory. Sculpt holds brush controls, Multires, Remesh and material; Paint holds the view switch, colour palette/hex/Pick, colour brush toggle, Fill/Fill group/Clear paint, painted cell readout, Insert mesh and Mask cavity; Topology holds Polygroups, mask ops, Retopology and Split group; Subtools holds the subtool list and actions; Export holds decimation, quad-dominant toggle and export buttons.
+- Viewport interaction: left drag sculpts (or paints colour when the colour brush is on); right drag orbits; Shift + right drag or middle drag pans; wheel zooms. Each live drag opens a `StrokeSession` at press, sends only new dabs per step, and commits one undo step on release. With the Retopology Guide tool on, a left drag records a guide polyline snapped to the surface instead. The viewport shows the active subtool; merged visible subtools are used for export `--all` and renders.
 - Mesh extraction runs on a worker thread with a generation counter; the previous mesh stays visible and the busy chip shows while a new mesh is built. `wait_for_mesh()` blocks for screenshots and exports.
 - Dropping `.gouge` or `.obj` files on the window opens or imports them, with a drop overlay while files hover.
 - Shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redo, Ctrl/Cmd+S save (save-as when no path), Ctrl/Cmd+O open, Ctrl/Cmd+N new, Escape closes dialogs.
@@ -222,6 +228,15 @@ JSON header:
 - **Export and render.** `export` / `export_mesh` default to the active subtool; `--all` / `"all": true` merge all visible subtools in index order. Decimation and quad pairing apply to whichever mesh is exported. `render` and the editor viewport use the merged visible subtools with one material; `--wireframe` overlays edges and `render --retopo N` renders a retopology mesh.
 - **Rules across operations.** Masks and polygroups: kept on level switch, save/load and undo/redo; new subdivided levels start empty; remesh drops them on the remeshed level. Subtools: saved and loaded; merge and split keep only the active level of the parts involved; hidden subtools are left out of merged exports and renders.
 
+## v0.5.0 paint, masks and insert mesh
+
+- **Polypaint** (`gouge-core/src/paint.rs`). `paint_color(points, radius, color, strength)` snaps each point to the surface, places dabs along the path (spacing like sculpt strokes) and blends band cells within the radius toward the colour by falloff and strength; cells with mask >= 128 are skipped and symmetry mirrors points across X = 0. `fill_color(color)` fills every surface cell of the active level; `fill_group_color(group, color)` fills cells of one polygroup; `clear_color()` removes every colour block; `color_info()` returns `{color_blocks, painted_cells, painted}`; `pick_color(point)` snaps and returns the blended colour and whether the cell has stored colour. All mutating calls return `ColorStats {action, cells, blocks_changed, color}` and are one undo entry each (history snapshots include colour blocks).
+- **Cavity mask.** `mask_by_cavity(threshold, invert)` computes `cavity = -(sum6 - 6 f) * res * 0.5` at band cells and masks surface cells with `cavity > threshold` (inverse world units, default 1.0); `invert` masks every other surface cell. One undo entry. `grow_mask` uses a local block map (79 to 117 ms per step on the res-256 sphere).
+- **Insert mesh.** `insert_volume` builds the SDF of a starter shape or voxelized OBJ on the active grid and min-unions it into the active level with position, scale to the largest dimension, XYZ Euler degrees and optional mirrored copy evaluated at the mirrored world point (one undo entry). With `remesh_join` it then calls `remesh_with(res, project: true)` at the same resolution (second undo entry), which drops masks, polygroups, colour and higher levels on the active level. `insert_shape(name, at, size, rotation_deg, mirror_x, remesh_join)` builds the shape at `res.max(32.0)`. `InsertStats {source, mirrored, scale, target_res, merged_active_blocks, remesh}`.
+- **Mesh attributes and export.** Extraction fills `Mesh.colors` only when the level has colour blocks, `Mesh.masks` only when it has mask blocks, and `Mesh.groups` only when it has group blocks. OBJ `v` lines append `r g b` and PLY adds `red green blue` when colours exist; STL writes geometry only. Decimation averages colours on collapse and keeps the maximum mask. Retopology samples the source colour at its output vertices. `view_colors` and `VIEW_MODES` are described under Renderer.
+- **Format v4.** Per-level header adds `colors: [[bx, by, bz], ...]`; payload per subtool per level is blocks (f32), masks (u8), groups (u8) and colour blocks (u8 RGB, 2,187 bytes each). Readers accept versions 1, 2, 3 and 4 and rewrite as 4; versions above 4 are rejected with a message naming the supported versions; trailing bytes or truncation are errors. Unpainted documents have no colour blocks and are the same size as v3.
+- **Rules across operations.** Colour, masks and polygroups: kept on level switch, save/load and undo/redo; new subdivided levels start empty; remesh drops them on the remeshed level. Split and merge transfer colour; split keeps only the active level on both parts and loses masks and polygroups.
+
 ## Determinism
 
 - Blocks, masks and columns are kept in sorted order and visited in that order in extraction, remesh and file writing.
@@ -237,11 +252,13 @@ JSON header:
 | `crates/gouge-core/tests/v02.rs` | 7 | Local undo and redo replay, session stroke equals `apply_stroke`, budget trimming, remesh options and errors, v0.1.0 file load, solid-column regression, idempotent solid columns |
 | `crates/gouge-core/tests/v03.rs` | 5 | Multires level round trip through save/load, detail kept across down/up, low-level edits propagate upward, delete higher and remesh truncation with undo/redo, level limits, snap grid, hole filling with limits, deterministic projection, projection accuracy |
 | `crates/gouge-core/tests/v04.rs` | 2 | Polygroup paint/fill, mask by group/grow/shrink/invert/clear, format v3 save/load, survival across level switches, dropped by remesh and restored by undo; subtool add/rename/visible/material/duplicate/switch/merge/remove with undo and persistence |
+| `crates/gouge-core/tests/v05.rs` | 2 | Polypaint stroke with X symmetry, pick, mask protection, polygroup fill colour, whole-surface fill, undo/redo, clear, format v4 save/load round trip, remesh drops colour and undo restores it; cavity mask counts and invert, insert mesh (shape, OBJ, remesh, no-remesh, mirror, rotation) and new starter shapes |
 | `crates/gouge-mesh/tests/mesh.rs` + `golden.rs` | 8 | Cube faces, extraction determinism and scaling, OBJ round trip and parser, PLY/STL layout, triangle counts, mesh hash against v0.1.0 |
 | `crates/gouge-mesh/tests/decimate.rs` + `quads.rs` | 5 | QEM decimation ratio, boundary and seam preservation, error bound, volume drift; quad-dominant pairing on a plane and on a sphere, mixed faces in OBJ and PLY |
 | `crates/gouge-mesh/tests/topology.rs` | 4 | Retopology determinism, closure, quad share, surface distance, guides and option limits; weighted decimation; split by polygroup with undo and merged extraction; mesh merge |
-| `crates/gouge-app/tests/input.rs` | 6 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files, multires and remesh/export controls; guide drag on the viewport, retopo stats and export, polygroup/mask controls, subtool split/rename/select/merge/duplicate/remove/undo at 900 px |
-| `crates/gouge-mcp/tests/protocol.rs` | 9 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options, v0.3 multires/polish/export options, v0.4 retopo, polygroups, masks, subtools, merged export and undo |
-| `crates/gouge-cli/tests/cli.rs` | 11 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism, v0.3 multires, remesh polish and export options, v0.4 retopo, polygroups, masks, subtools, split, merged export and decimation |
+| `crates/gouge-mesh/tests/v05.rs` | 2 | Mesh colour/mask/group extraction attributes (only when blocks exist), view colours for all modes and unknown mode error, decimation attribute carry, retopology colour, OBJ/PLY vertex colour output, split colour transfer |
+| `crates/gouge-app/tests/input.rs` | 7 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files, multires and remesh/export controls; guide drag, retopo stats and export, polygroup/mask controls, subtool split/rename/select/merge/duplicate/remove/undo at 900 px; v0.5.0 Paint tab, tabs at 900 px, view switch, colour-brush drag painting, Fill, mask cavity, insert shape |
+| `crates/gouge-mcp/tests/protocol.rs` | 10 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options, v0.3 multires/polish/export options, v0.4 retopo, polygroups, masks, subtools, merged export and undo; v0.5 paint, fill, fill by group, pick, clear, cavity mask, insert mesh, render view, colour export and format v4 round trip |
+| `crates/gouge-cli/tests/cli.rs` | 12 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism, v0.3 multires, remesh polish and export options, v0.4 retopo, polygroups, masks, subtools, split, merged export and decimation; v0.5 paint, fill, clear, pick, mask cavity, insert mesh, render views, colour export, batch steps and format v4 round trip |
 
-Total: 75 tests. `cargo test --workspace` runs them all.
+Total: 82 tests. `cargo test --workspace` runs them all.

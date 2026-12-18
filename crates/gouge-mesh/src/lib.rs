@@ -7,7 +7,7 @@ use gouge_core::BLOCK;
 
 pub use decimate::{decimate_mesh, decimate_mesh_weighted, DecimateStats};
 pub use mesh::{Mesh, MeshError};
-pub use obj::{load_obj, parse_obj, write_obj};
+pub use obj::{load_obj, obj_string, parse_obj, write_obj};
 pub use ply::{write_ply, write_stl};
 pub use quads::{obj_string_quads, quad_faces, write_obj_quads, write_ply_quads};
 pub use retopo::{retopo_volume, RetopoOptions, RetopoResult, RetopoStats};
@@ -24,7 +24,12 @@ mod mesh {
     pub struct Mesh {
         pub positions: Vec<[f32; 3]>,
         pub normals: Vec<[f32; 3]>,
+        /// Per-vertex polypaint colour (0..1 RGB). `None` when the source has no polypaint.
         pub colors: Option<Vec<[f32; 3]>>,
+        /// Per-vertex protection mask (0..1). `None` when the source has no mask blocks.
+        pub masks: Option<Vec<f32>>,
+        /// Per-vertex polygroup id (0 = ungrouped). `None` when the source has no polygroups.
+        pub groups: Option<Vec<u8>>,
         pub indices: Vec<u32>,
     }
 
@@ -130,8 +135,25 @@ mod obj {
             mesh.triangle_count()
         );
         let _ = writeln!(s, "o gouge");
-        for p in &mesh.positions {
-            let _ = writeln!(s, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
+        let colors = mesh
+            .colors
+            .as_ref()
+            .filter(|c| c.len() == mesh.positions.len());
+        for (i, p) in mesh.positions.iter().enumerate() {
+            if let Some(c) = colors {
+                let _ = writeln!(
+                    s,
+                    "v {:.6} {:.6} {:.6} {:.5} {:.5} {:.5}",
+                    p[0],
+                    p[1],
+                    p[2],
+                    c[i][0].clamp(0.0, 1.0),
+                    c[i][1].clamp(0.0, 1.0),
+                    c[i][2].clamp(0.0, 1.0)
+                );
+            } else {
+                let _ = writeln!(s, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
+            }
         }
         if with_normals && mesh.normals.len() == mesh.positions.len() {
             for n in &mesh.normals {
@@ -246,6 +268,8 @@ mod obj {
             positions,
             normals: mesh_normals,
             colors: None,
+            masks: None,
+            groups: None,
             indices,
         })
     }
@@ -764,12 +788,134 @@ pub fn extract_mesh(vol: &Volume) -> Mesh {
         indices.extend(part);
     }
 
+    // Per-vertex paint, mask and polygroup attributes sampled at the vertex positions (nearest
+    // grid cell). Absent attributes stay `None`, so unpainted documents export as before.
+    let cell_at = |p: &[f32; 3]| -> [i32; 3] {
+        let g = vol.world_to_grid(Vec3::from_array(*p));
+        [g.x.round() as i32, g.y.round() as i32, g.z.round() as i32]
+    };
+    let colors = if vol.color_block_count() > 0 {
+        Some(
+            positions
+                .iter()
+                .map(|p| {
+                    let c = vol.color_at(cell_at(p));
+                    if (c[0] | c[1] | c[2]) == 0 {
+                        gouge_core::PAINT_BASE
+                    } else {
+                        [
+                            c[0] as f32 / 255.0,
+                            c[1] as f32 / 255.0,
+                            c[2] as f32 / 255.0,
+                        ]
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let masks = if vol.mask_block_count() > 0 {
+        Some(
+            positions
+                .iter()
+                .map(|p| vol.mask_at(cell_at(p)) as f32 / 255.0)
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let groups = if vol.group_block_count() > 0 {
+        Some(positions.iter().map(|p| vol.group_at(cell_at(p))).collect())
+    } else {
+        None
+    };
     Mesh {
         positions,
         normals,
-        colors: None,
+        colors,
+        masks,
+        groups,
         indices,
     }
+}
+
+/// Width of one world unit for the mesh view helpers below.
+///
+/// Build per-vertex colours for a view mode: `clay` returns `None` (use the material),
+/// `painted` uses polypaint (unpainted vertices take the clay base colour), `mask` overlays the
+/// protection mask in blue, and `polygroup` gives each polygroup id a distinct palette colour.
+pub fn view_colors(mesh: &Mesh, mode: &str) -> Result<Option<Vec<[f32; 3]>>, String> {
+    let base = gouge_core::PAINT_BASE;
+    let n = mesh.positions.len();
+    match mode.to_ascii_lowercase().as_str() {
+        "clay" => Ok(None),
+        "painted" | "paint" => Ok(Some(match &mesh.colors {
+            Some(c) if c.len() == n => c.clone(),
+            _ => vec![base; n],
+        })),
+        "mask" => {
+            let mask_col = [0.16, 0.42, 0.95];
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let m = mesh
+                    .masks
+                    .as_ref()
+                    .and_then(|v| v.get(i).copied())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                let k = 0.85 * m;
+                out.push([
+                    base[0] + (mask_col[0] - base[0]) * k,
+                    base[1] + (mask_col[1] - base[1]) * k,
+                    base[2] + (mask_col[2] - base[2]) * k,
+                ]);
+            }
+            Ok(Some(out))
+        }
+        "polygroup" | "groups" => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let g = mesh
+                    .groups
+                    .as_ref()
+                    .and_then(|v| v.get(i).copied())
+                    .unwrap_or(0);
+                if g == 0 {
+                    out.push(base);
+                } else {
+                    let p = polygroup_color(g);
+                    out.push([
+                        p[0] * 0.85 + base[0] * 0.15,
+                        p[1] * 0.85 + base[1] * 0.15,
+                        p[2] * 0.85 + base[2] * 0.15,
+                    ]);
+                }
+            }
+            Ok(Some(out))
+        }
+        other => Err(format!(
+            "unknown view mode '{other}' (expected clay, painted, mask or polygroup)"
+        )),
+    }
+}
+
+/// View modes accepted by `view_colors`.
+pub const VIEW_MODES: [&str; 4] = ["clay", "painted", "mask", "polygroup"];
+
+/// Palette colour for a polygroup id (1..=255), deterministic.
+pub fn polygroup_color(group: u8) -> [f32; 3] {
+    const PALETTE: [[f32; 3]; 8] = [
+        [0.86, 0.36, 0.26],
+        [0.24, 0.56, 0.84],
+        [0.36, 0.72, 0.40],
+        [0.90, 0.70, 0.22],
+        [0.64, 0.42, 0.80],
+        [0.20, 0.74, 0.74],
+        [0.90, 0.50, 0.62],
+        [0.56, 0.66, 0.30],
+    ];
+    PALETTE[(group.max(1) as usize - 1) % PALETTE.len()]
 }
 
 /// Number of triangles the current field would extract to, without keeping the mesh.

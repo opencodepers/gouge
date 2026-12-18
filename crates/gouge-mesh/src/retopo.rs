@@ -201,6 +201,27 @@ pub fn retopo_volume(vol: &Volume, opts: &RetopoOptions) -> Result<RetopoResult,
     } else {
         extracted
     };
+    let mut mesh = mesh;
+    // Polypaint is carried across: every output vertex samples the source level's colour.
+    if vol.color_block_count() > 0 {
+        mesh.colors = Some(
+            mesh.positions
+                .iter()
+                .map(|p| {
+                    let c = vol.color_at_world(glam::Vec3::from_array(*p));
+                    if (c[0] | c[1] | c[2]) == 0 {
+                        gouge_core::PAINT_BASE
+                    } else {
+                        [
+                            c[0] as f32 / 255.0,
+                            c[1] as f32 / 255.0,
+                            c[2] as f32 / 255.0,
+                        ]
+                    }
+                })
+                .collect(),
+        );
+    }
     let faces = quad_faces(&mesh, 30.0);
     let quads = faces.iter().filter(|f| f.len() == 4).count();
     let triangles = faces.iter().filter(|f| f.len() == 3).count();

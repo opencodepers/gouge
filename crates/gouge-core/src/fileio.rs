@@ -1,20 +1,22 @@
 //! `.gouge` document file format: a small JSON header followed by raw little-endian samples.
 //!
-//! Layout (format version 3, written by v0.4.0 and later):
-//! - magic `GOUGE\0` + format version `u16` (little endian) = 3
+//! Layout (format version 4, written by v0.5.0 and later):
+//! - magic `GOUGE\0` + format version `u16` (little endian) = 4
 //! - header length `u32` (little endian)
 //! - UTF-8 JSON header: format tag, version, writer version, name, symmetry flag,
 //!   `active_subtool`, and `subtools`: one entry per subtool with `name`, `visible`,
 //!   `material`, `active_level` and `levels` (one entry per multires level: `res`, `origin`,
-//!   `solid` columns, `blocks`, `masks`, `groups`)
+//!   `solid` columns, `blocks`, `masks`, `groups`, `colors`)
 //! - for each subtool, for each level in order: 729 `f32` samples per active block, 729 `u8`
-//!   mask values per mask block, 729 `u8` polygroup labels per group block
+//!   mask values per mask block, 729 `u8` polygroup labels per group block, 729 RGB triples
+//!   (3 x `u8`) per colour block
 //!
-//! Format version 2 (v0.3.0) has one level stack and no groups; version 1 (v0.1.0, v0.2.0) has
-//! one flat level. Both still load as a one-subtool document.
+//! Format version 3 (v0.4.0) has no colour blocks; version 2 (v0.3.0) has one level stack and
+//! no groups or colours; version 1 (v0.1.0, v0.2.0) has one flat level. All still load as a
+//! one-subtool document with no polypaint.
 
 use crate::doc::{SculptDoc, SubTool};
-use crate::volume::{BlockSnapshot, Volume, BLOCK_POINTS};
+use crate::volume::{BlockSnapshot, Volume, BLOCK_POINTS, COLOR_BLOCK_BYTES};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -23,7 +25,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
 /// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 3;
+pub const FORMAT_VERSION: u16 = 4;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -43,6 +45,8 @@ struct LevelHeader {
     masks: Vec<[i32; 3]>,
     #[serde(default)]
     groups: Vec<[i32; 3]>,
+    #[serde(default)]
+    colors: Vec<[i32; 3]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,6 +124,7 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             let active = vol.active_coords();
             let masks = vol.mask_coords();
             let groups = vol.group_coords();
+            let colors = vol.color_coords();
             for b in &active {
                 let data = vol.block_data(*b).expect("active block has data");
                 for v in data.iter() {
@@ -134,6 +139,10 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 let g = vol.group_block_at(*b).expect("group block has data");
                 payload.extend_from_slice(&g[..]);
             }
+            for b in &colors {
+                let c = vol.color_block_at(*b).expect("colour block has data");
+                payload.extend_from_slice(&c[..]);
+            }
             level_headers.push(LevelHeader {
                 res: vol.res,
                 origin: vol.origin.to_array(),
@@ -141,6 +150,7 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 blocks: active,
                 masks,
                 groups,
+                colors,
             });
         }
         sub_headers.push(SubToolHeader {
@@ -181,7 +191,8 @@ fn read_level(bytes: &[u8], cursor: &mut usize, lh: &LevelHeader) -> Result<Volu
     }
     let need = lh.blocks.len() * BLOCK_POINTS * 4
         + lh.masks.len() * BLOCK_POINTS
-        + lh.groups.len() * BLOCK_POINTS;
+        + lh.groups.len() * BLOCK_POINTS
+        + lh.colors.len() * COLOR_BLOCK_BYTES;
     if bytes.len() < *cursor + need {
         return Err("truncated .gouge data section".to_owned());
     }
@@ -210,10 +221,16 @@ fn read_level(bytes: &[u8], cursor: &mut usize, lh: &LevelHeader) -> Result<Volu
         *cursor += BLOCK_POINTS;
         vol.set_group_block(*b, Some(g));
     }
+    for b in &lh.colors {
+        let mut c = Box::new([0u8; COLOR_BLOCK_BYTES]);
+        c[..].copy_from_slice(&bytes[*cursor..*cursor + COLOR_BLOCK_BYTES]);
+        *cursor += COLOR_BLOCK_BYTES;
+        vol.set_color_block(*b, Some(c));
+    }
     Ok(vol)
 }
 
-/// Parse a document from bytes. Reads format versions 1, 2 and 3.
+/// Parse a document from bytes. Reads format versions 1, 2, 3 and 4.
 pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
     if bytes.len() < 12 || &bytes[..6] != MAGIC {
         return Err("not a Gouge document (bad magic)".to_owned());
@@ -244,6 +261,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
             blocks: header.blocks,
             masks: header.masks,
             groups: Vec::new(),
+            colors: Vec::new(),
         };
         let vol = read_level(bytes, &mut cursor, &lh)?;
         if cursor != bytes.len() {
