@@ -161,3 +161,60 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** README, PERFORMANCE.md and CHANGELOG.md state exactly what was measured and what was not. The windowed app is described as built and linked but not opened; all render and sculpt timings name the software Vulkan device; the non-Linux archives are described as built by CI.
 
 **Why.** The project rule is to never claim a speed or quality that was not measured. Marking these items lets a reader see the evidence boundary in one place, and the editor's headless screenshot path means the UI work still has real visual evidence.
+
+## D-21: Parallel field edits and extraction, deterministic for any thread count
+
+**Context.** v0.1.0 ran brushes, remesh and dual contouring on one thread. The build VM has 2 vCPU, and results must stay reproducible (the same document bytes and mesh from the same input) so golden tests can compare against v0.1.0.
+
+**Decision.** `gouge_core::threads` holds the worker count: automatic (available parallelism, capped at 16), the `GOUGE_THREADS` environment variable, or `set(n)`; the CLI adds a global `--threads N`. Work is split into independent jobs per block (or per cell block for extraction, per block for resampling and smoothing) with `map_chunks`, a scoped-thread map that returns results in input order. The per-block math is unchanged and results are combined in a fixed order. `apply_dab` now skips writing a block back when its samples did not change, so `blocks_changed` is smaller than in v0.1.0 while the field is identical.
+
+**Why.** Determinism makes parallel code testable: `crates/gouge-core/tests/golden.rs` and `crates/gouge-mesh/tests/golden.rs` compare FNV-1a hashes of the field and mesh against values recorded from v0.1.0 with 1, 2 and 4 threads, and the CLI test checks that 1 and 4 threads write byte-identical files.
+
+## D-22: Local undo entries with shared read-only blocks
+
+**Context.** In v0.1.0 a stroke cloned every block it touched as `[f32; 729]` values and the whole undo history was a deep copy of the blocks, so a 76,699-block stroke at 1200 voxels per unit cost 496,931,845 bytes of history and seconds to copy. Undo also needed a cheap snapshot chain.
+
+**Decision.** Block data in a `Volume` is `Arc<[f32; BLOCK_POINTS]>`, so cloning a `Volume` or a snapshot is pointer copies. A stroke undo entry stores the first `before` snapshot of every block or mask block the stroke touched (captured once per block in `StrokeSession`) plus the dab list; redo restores those blocks and replays the dabs, which is deterministic. A remesh entry stores `Arc<Volume>` of the volume before the remesh, the target resolution and the smoothing pass count; redo resamples and smooths again. `history_bytes()` sums the stored blocks and dabs; the budget is 1 GiB by default (64 KiB minimum, `set_history_budget`, batch `history_budget`, MCP `set_history_budget`), the oldest entries are dropped over budget, and the newest entry is always kept even if it alone exceeds the budget. History is still not written to `.gouge` files; the format stays version 1.
+
+**Why.** Memory and time for a stroke entry now follow the blocks actually changed, not the volume or its file size. Replaying dabs instead of storing the `after` state halves the stored blocks and keeps redo exact (proven in `crates/gouge-core/tests/v02.rs` against `fileio::to_bytes`).
+
+## D-23: Remesh units (millimetres) and seam smoothing
+
+**Context.** Voxels per world unit is precise but not predictable for artists who think in millimetres, and resampling leaves visible voxel stairs along seams.
+
+**Decision.** One world unit is 100 mm (`MM_PER_UNIT`); `res_for_voxel_mm(mm)` and `voxel_mm_for_res(res)` convert. `RemeshOptions { res, voxel_size_mm, smooth }` and `remesh_with` accept either `res` or `voxel_size_mm`; if both are given they must agree within 0.5 voxels per unit, otherwise the call fails with a message that names both values. Smoothing is 0 to 4 passes of a 0.5-weighted Laplacian over the active block band, applied after resampling. The CLI takes `--voxel-size-mm` (clap conflicts with `--res`) and `--smooth`; MCP `remesh` takes `voxel_size_mm` and `smooth`; the editor has a v/unit vs mm toggle and a smoothing slider. Remesh stats report `voxel_size_mm` and `smooth_passes`.
+
+**Why.** Millimetres plus "voxels per unit" covers both mental models without a second volume type, and smoothing as post-passes keeps the resample itself bit-identical to v0.1.0 when `smooth = 0` (golden tests C and D).
+
+## D-24: Editor extraction worker, incremental strokes, native dialogs and drag-and-drop
+
+**Context.** The v0.1.0 editor extracted the mesh synchronously after every stroke update and cloned the whole document per drag event, dialogs were typed paths, and there was no drop support. The editor is a single binary, which makes it hard to test without a window.
+
+**Decision.** `gouge-app` gains a library target (`src/lib.rs`). Mesh extraction runs on one long-lived worker thread; the UI thread sends the volume and a generation number, keeps drawing the previous mesh, and installs the result only when its generation is current (`wait_for_mesh()` blocks when a screenshot or export needs the fresh mesh). The editor uses `StrokeSession`: each drag step applies only the dabs that are new. Open, Save, Import OBJ and Export OBJ/PLY use `rfd` 0.15 native dialogs with `xdg-portal` and `tokio` features (no GTK dependency on Linux; `rfd` uses the XDG desktop portal). The typed-path modal is gone; only the New sculpt dialog remains in-app. `handle_dropped` opens `.gouge` files and imports `.obj` files, and the viewport shows a drop hint while files hover. A spinner chip and "Extracting mesh" status show the busy state. `--smoke-test` closes the windowed app after 8 seconds for CI.
+
+**Why.** Keeping the extraction worker free of wgpu lets the UI stay at frame rate during a stroke at any volume size; a generation counter makes stale results harmless. Native dialogs and drag-and-drop are the expected desktop behaviour.
+
+## D-25: What is verified on the build VM and what is verified in CI
+
+**Context.** The build VM has no display server, no XDG desktop portal and no hardware GPU, so a window cannot be opened and a native dialog cannot be shown there.
+
+**Decision.** The VM verifies: the library and binary build with `rfd`; `cargo test --workspace` includes headless egui input tests (`crates/gouge-app/tests/input.rs`) that drive the real `EditorApp::ui` with pointer, keyboard and drop events and check background extraction, incremental strokes, local undo, Ctrl+Z/Ctrl+Y and dropped `.gouge`/`.obj` files; `--screenshot` renders the real UI offscreen. CI adds a `windowed-smoke` job on Ubuntu with Xvfb and lavapipe that starts `gouge-editor --demo stone --smoke-test`, checks with `xdotool` that a window titled "Gouge" was mapped, and waits for a clean exit. Native dialog opening is not covered by an automated test on either machine: it needs an interactive desktop portal (or the native macOS/Windows pickers).
+
+**Why.** It is honest about the boundary and puts the windowed check where a virtual display exists.
+
+## D-26: New showcase renders from the same script
+
+**Context.** v0.2.0 adds remesh options and faster remeshing; the showcase should show the detail and the remesh result with real renders.
+
+**Decision.** `scripts/build-showcase.sh` adds `stone-head-detail.png` (close-up of the stone head), `remesh-before.png` (head at 64 voxels per unit after the stone strokes, clay, 47,800 triangles) and `remesh-after.png` (same camera after remesh to 0.4 mm voxels, 250 voxels per unit, with one smoothing pass, 727,296 triangles), plus a re-rendered editor screenshot from the v0.2.0 UI. All images come from the release binaries and the same lavapipe device; nothing is painted by hand.
+
+**Why.** The same command keeps every image reproducible and comparable across releases.
+
+## D-27: Idempotent solid columns and a stroke session whose committed stroke equals `apply_stroke`
+
+**Context.** Local undo and redo replay exposed two problems in the v0.1.0 engine. First, `solid_add` cut an existing solid z-range short when it was given a z that was already inside it, so re-adding a solid block (which v0.1.0 did on every dab that reached an interior block, because it rewrote every target block) removed solid runs and left holes inside the volume at high resolution. Second, the editor stroke path called `apply_stroke` on a cloned volume for every drag event, and a replay-based redo must reproduce the committed stroke exactly.
+
+**Decision.** `solid_add` now finds the insertion point with `partition_point(|&(_, b)| b < z)` and merges forward while the next range starts at or below the range high end, so adding a z that is already inside a range changes nothing. `apply_dab` never writes a block whose samples are unchanged, which also avoids calling `solid_add` on unchanged solid blocks. For live strokes, `StrokeSession` uses `stroke_preview_dabs` (step-spaced dabs without the tip dab) in `begin_stroke`/`step_stroke`, and `finish_stroke(session, points)` applies the remaining final dabs, including the tip dab, and records the full dab list. A committed session stroke is therefore byte-identical to one `apply_stroke` call and redo replays to the same document (`crates/gouge-core/tests/v02.rs`).
+
+**Why.** `solid_add` must be idempotent for redo to be exact and for solid columns to stay intact. v0.1.0 golden hashes for the small reference scenes still match, because those scenes do not rewrite an already solid block. Results of large strokes differ from v0.1.0 only where v0.1.0 corrupted solid runs (see [PERFORMANCE.md](PERFORMANCE.md)). The tip dab stays in `finish_stroke` so a click without a drag still makes one dab, as in v0.1.0.
+

@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `0.1.0` |
+| Server version | `0.2.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 14 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 16 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -65,7 +65,7 @@ Create a document from a built-in starter shape. Saves it when `path` is given.
 | `name` | string | `Untitled` | Document name |
 | `symmetry_x` | boolean | false | X mirror symmetry |
 
-Returns the `sculpt_info` object: `name`, `path`, `triangles`, `vertices`, `bounds {min, max}`, `resolution`, `voxel_size`, `symmetry_x`, `undo_depth`, `redo_depth`, `volume {active_blocks, solid_blocks, mask_blocks, memory_bytes}`, `history_bytes`.
+Returns the `sculpt_info` object: `name`, `path`, `triangles`, `vertices`, `bounds {min, max}`, `resolution`, `voxel_size`, `voxel_size_mm`, `mm_per_unit`, `symmetry_x`, `undo_depth`, `redo_depth`, `threads`, `volume {active_blocks, solid_blocks, mask_blocks, memory_bytes}`, `history_bytes`, `history_budget_bytes`.
 
 ### `open_document`
 
@@ -97,7 +97,7 @@ Apply one brush stroke along world-space points. Points near the surface snap to
 | `spacing` | number | 0.25 | Fraction of the radius |
 | `symmetry_x` | boolean | document setting | Override X symmetry for this stroke only |
 
-Returns `{"brush", "dabs", "blocks_changed", "triangles_before", "triangles_after", "triangles", "undo_depth"}`. `triangles` is the extracted mesh after the stroke.
+Returns `{"brush", "dabs", "blocks_changed", "triangles_before", "triangles_after", "triangles", "undo_depth", "history_bytes", "history_budget_bytes"}`. `triangles` is the extracted mesh after the stroke. The undo entry stores only the blocks the stroke changed plus its dabs, so `history_bytes` stays small on large volumes.
 
 ### `apply_stroke_spec`
 
@@ -112,11 +112,25 @@ Pass one of `spec` or `path`. Returns `{"strokes": [<StrokeStats>...], "triangle
 
 ### `remesh`
 
+| Argument | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `res` | number | none | New voxels per world unit, 8 to 8192 |
+| `voxel_size_mm` | number | none | Target voxel size in millimetres. 1 world unit = 100 mm, so 2.5 mm equals 40 voxels per unit |
+| `smooth` | integer | 0 | Laplacian smoothing passes after resampling, 0 to 4 (softens voxel seams and loses the finest detail) |
+
+Pass `res` or `voxel_size_mm`. If both are passed they must agree within half a voxel, otherwise the tool returns an error. Resamples the field to the new grid and keeps the shape, on multiple threads. Undoable: the undo entry stores the volume before the remesh, and redo resamples (and smooths) again. Returns `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes", "voxel_size_mm", "smooth_passes"}, "history_bytes", "triangles"}`.
+
+### `history`
+
+No arguments. Returns `{"undo_depth", "redo_depth", "can_undo", "can_redo", "total_steps", "history_bytes", "history_budget_bytes", "next_undo", "next_redo"}`. `history_bytes` counts the blocks stored by stroke undo entries, the volume before each remesh, and the redo stack.
+
+### `set_history_budget`
+
 | Argument | Type | Notes |
 | --- | --- | --- |
-| `res` | number, required | New voxels per world unit, 8 to 8192 |
+| `bytes` | integer, required | Memory budget for undo and redo, at least 65536 (64 KiB) |
 
-Resamples the field to the new grid and keeps the shape. Undoable. Returns `{"remesh": {"old_res", "new_res", "old_active_blocks", "new_active_blocks", "memory_bytes"}, "triangles"}`.
+Sets the budget and trims the oldest entries at once. The newest undo entry is always kept, even when it alone is larger than the budget. Returns `{"history_budget_bytes", "undo_depth", "history_bytes"}`.
 
 ### `set_symmetry`
 
@@ -132,7 +146,7 @@ No arguments. Returns `{"undone": "<label>" | null, "can_undo", "can_redo", "und
 
 ### `sculpt_info`
 
-No arguments. Extracts the surface and reports the `sculpt_info` object described under `create_document`. `triangles` and `vertices` are real counts from the extracted mesh.
+No arguments. Extracts the surface and reports the `sculpt_info` object described under `create_document`, including `voxel_size_mm`, `mm_per_unit` (100), `threads`, `history_bytes` and `history_budget_bytes`. `triangles` and `vertices` are real counts from the extracted mesh.
 
 ### `import_obj`
 
@@ -214,4 +228,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 16-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), every error path above, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

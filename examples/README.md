@@ -29,7 +29,7 @@ A stroke spec is a JSON file that `gouge brush --stroke FILE`, `gouge batch` (st
 
 ### `stone.json`
 
-The showcase sculpt. It starts from the built-in `head` shape and uses symmetric strokes to deepen the eye sockets, add brow ridges, build the cheeks, nose, lips and chin, and smooth the joins. It takes about 1.9 s on the test VM (11 paths, 2,868 blocks changed).
+The showcase sculpt. It starts from the built-in `head` shape and uses symmetric strokes to deepen the eye sockets, add brow ridges, build the cheeks, nose, lips and chin, and smooth the joins. It takes about 0.7 s on the test VM (11 paths, 1,420 blocks changed).
 
 ```bash
 gouge new /tmp/stone-head.gouge --shape head --res 224
@@ -67,4 +67,4 @@ gouge render /tmp/big.gouge --out /tmp/big.png --width 1024 --height 1024 \
   --supersample 1 --yaw 0.5 --pitch 0.16
 ```
 
-This needs about 470 MiB of disk for the document, about 1 GiB of RAM for `info` and about 1.7 GiB of RAM for `render`. Measured numbers are in [../docs/PERFORMANCE.md](../docs/PERFORMANCE.md).
+This needs about 450 MiB of disk for the document, about 1 GiB of RAM for `info` and about 1.7 GiB of RAM for `render`. Add `--threads N` or set `GOUGE_THREADS` to change the worker count for field edits, remesh and extraction. Measured numbers are in [../docs/PERFORMANCE.md](../docs/PERFORMANCE.md).

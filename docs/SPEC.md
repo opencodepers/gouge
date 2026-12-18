@@ -1,18 +1,18 @@
-# Gouge v0.1.0 specification
+# Gouge specification (v0.2.0)
 
-This document describes what v0.1.0 is, how the parts fit, and the formats and invariants the code keeps.
+This document describes what v0.2.0 is, how the parts fit, and the formats and invariants the code keeps.
 
 ## Goal
 
 A free, MIT-licensed sculpting engine that holds tens of millions of polygons in a normal amount of memory, works headless for automation, and ships a native desktop editor. Rust, wgpu, one Cargo workspace, no network access at runtime.
 
-## Non-goals for v0.1.0
+## Non-goals for v0.2.0
 
 These are planned for later releases (see [ROADMAP.md](ROADMAP.md)) and are not hidden behind dead buttons:
 
 - Multires subdivision levels, ZRemesher-style retopology, subtools, polypaint, insert mesh.
 - AI prompt, sketch or image to base sculpt.
-- GPU compute brushes. Brushes run on the CPU in v0.1.0.
+- GPU compute brushes. Brushes run on the CPU in v0.2.0, on several threads. Partial re-extraction of changed blocks is not in v0.2.0; extraction covers the whole surface and runs on a worker thread in the editor.
 
 ## Workspace layout
 
@@ -21,13 +21,13 @@ crates/
   gouge-core/    headless engine: volume, brush, doc, shapes, fileio, voxelize
   gouge-mesh/    extraction and mesh I/O: dual contouring, OBJ, PLY, STL
   gouge-render/  wgpu viewport renderer: camera, materials, scene, PNG
-  gouge-app/     gouge-editor binary: theme, icons, app UI, demo, screenshot
+  gouge-app/     gouge-editor: library (theme, icons, app UI, demo, screenshot) plus binary
   gouge-cli/     gouge binary: clap commands, batch runner
-  gouge-mcp/     MCP server over stdio: JSON-RPC, 14 tools
+  gouge-mcp/     MCP server over stdio: JSON-RPC, 16 tools
 docs/            this spec, CLI, MCP, performance, roadmap, brand, decisions, changelog
 examples/        stroke specs and batch scripts
 assets/          brand SVGs, showcase renders
-scripts/         release packaging (package-unix.sh, package-windows.ps1)
+scripts/         release packaging (package-unix.sh, package-windows.ps1), showcase and fonts
 .github/         CI and release workflows
 ```
 
@@ -42,7 +42,10 @@ Dependency direction: `gouge-cli`, `gouge-app` and `gouge-mcp` depend on `gouge-
 - Sample sign: negative inside the solid, positive outside, zero on the surface. Samples in the active band are clamped to [-3, 3] voxel units (`BAND = 3.0`). Beyond the band a sample is either solid or empty.
 - An active block has at least one sign change or one sample inside the band. Memory therefore follows the surface area.
 - Solid interior: each `(bx, by)` block column keeps a sorted list of solid z-ranges (block indices). A column's solid runs cover the interior where no block is stored. This keeps the interior closed without allocating empty blocks.
+- Block samples are stored as `Arc<[f32; BLOCK_POINTS]>`, so cloning a block or a volume is a reference count bump. Snapshots and history entries share the same arrays.
+- Solid runs are kept sorted and disjoint; adding a z that is already inside a run changes nothing (`solid_add` is idempotent).
 - Masks: separate sparse blocks of `u8` values, one per cell (512 bytes per block). 0 is unprotected, 255 is fully protected. Mask blocks exist only where mask was painted.
+- Threads: `gouge_core::threads` holds the worker count (available cores capped at 16, the `GOUGE_THREADS` environment variable, or `set(n)`; the CLI adds `--threads N`). `map_chunks` runs independent per-block jobs and returns results in input order, so the result is the same for any thread count.
 - All lookups are clamped to the band: outside the active neighbourhood, `sample` returns a positive "far" value or a negative "solid" value, never an interpolation across a missing block.
 - `snap_world(p)` and `raycast(origin, dir)` use the field to find the surface. Snapping is a few Newton steps along the gradient; raycasting marches the field and bisects the sign change.
 
@@ -70,20 +73,24 @@ Every dab scales its effect by `1 - mask` for cells in the brush radius. `draw` 
 - A stroke is a polyline of world points. Each point snaps to the surface (`snap_world`), then dabs are placed along each segment every `max(spacing * radius, 0.5 * voxel_size)`, plus the final point if it is more than 20% of the step from the last dab. A single point gives one dab.
 - `grab` uses only the first and last points.
 - X symmetry: the dab is mirrored across X = 0 when `params.symmetry_x` is true and `|center.x| > 1e-6`. `apply_stroke` uses `params.symmetry_x` as given; the CLI, MCP server and editor compute it from the document flag and their own overrides. A spec can set `symmetry_x` for its paths.
-- Undo: `EditCtx` records the before and after snapshot of every block and mask block that a stroke first touches. One `Entry::Blocks` per stroke. Remesh records `Entry::Volume` with the old and new volumes. Re-running the same stroke on the same state produces the same entry.
-- History limits: at most 64 entries and at most 1 GiB of snapshots; the oldest entries are dropped first. `undo_depth()`, `redo_depth()`, `can_undo()`, `can_redo()` and `history_bytes()` report the state. History is kept in memory and is not written to `.gouge` files.
+- Undo: `Entry::Blocks { before, dabs }` holds the first-touch snapshot of every block and mask block a stroke changed, captured once per block, plus the dab list. Undo restores those blocks; redo restores them and replays the dabs, which is exact. `Entry::Volume { before, new_res, smooth }` holds the `Arc<Volume>` before a remesh; redo resamples and smooths again.
+- History budget: 1 GiB by default (64 KiB minimum, `set_history_budget`). The oldest entries are dropped over budget; the newest entry is always kept. `undo_depth()`, `redo_depth()`, `can_undo()`, `can_redo()` and `history_bytes()` report the state. History is kept in memory and is not written to `.gouge` files.
+- Live strokes: `StrokeSession` (`begin_stroke`, `step_stroke`, `finish_stroke`) applies only new preview dabs per step and applies the final dabs, including the tip dab, in `finish_stroke`. The committed stroke is byte-identical to one `apply_stroke` call.
 - Applying a new edit clears the redo stack.
-- Stroke statistics: `{brush, dabs, blocks_changed, triangles_before, triangles_after}`. `blocks_changed` is the larger of changed block count and changed mask block count. Mesh triangle counts are filled in by callers that extract a mesh.
+- Stroke statistics: `{brush, dabs, blocks_changed, triangles_before, triangles_after}`. `blocks_changed` is the larger of changed block count and changed mask block count; a block is counted only when its samples changed (v0.1.0 counted every target block). Mesh triangle counts are filled in by callers that extract a mesh.
 
 ### Remesh
 
-`SculptDoc::remesh(new_res)` (8 to 8192 voxels per unit):
+`SculptDoc::remesh(new_res)` or `remesh_with(RemeshOptions { res, voxel_size_mm, smooth })` (8 to 8192 voxels per unit; one world unit is 100 mm):
 
-1. Clone the old volume (the clone is the undo snapshot).
-2. Create a new empty volume at `new_res`.
+1. Keep the old volume by reference as the undo entry.
+2. Create a new empty volume at the new resolution (`res`, or `res_for_voxel_mm(voxel_size_mm)`; both must agree within 0.5 voxels per unit if given together).
 3. For each active block of the old volume, and each new block whose bounds overlap the old block's voxel neighbourhood expanded by one voxel, sample the old field trilinearly at new grid points that fall within the active band of the old field. New blocks that contain surface-band samples become active.
 4. Rebuild solid columns: a new column is solid where the sampled field is negative and no block is stored.
-5. Return `{old_res, new_res, old_active_blocks, new_active_blocks, memory_bytes}`.
+5. If `smooth` is above zero (0 to 4, clamped), run that many 0.5-weighted Laplacian passes over the active band.
+6. Return `{old_res, new_res, old_active_blocks, new_active_blocks, memory_bytes, voxel_size_mm, smooth_passes}`.
+
+Resampling and smoothing run on the worker threads and give the same result for any thread count.
 
 Shapes survive remeshing because the field is resampled, not regenerated. Interior samples beyond the old band depth stay clamped; that only affects cavities deeper than the band, not the visible surface.
 
@@ -135,7 +142,7 @@ JSON header:
 ```json
 {
   "format_version": 1,
-  "gouge_version": "0.1.0",
+  "gouge_version": "0.2.0",
   "name": "head",
   "res": 224.0,
   "symmetry_x": false,
@@ -151,26 +158,28 @@ JSON header:
 
 ### CLI
 
-`gouge` with the commands `new`, `open`, `info`, `brush`, `remesh`, `import`, `export`, `render`, `batch`, `mcp`. See [CLI.md](CLI.md).
+`gouge` with the global option `--threads N` and the commands `new`, `open`, `info`, `brush`, `remesh`, `import`, `export`, `render`, `batch`, `mcp`. See [CLI.md](CLI.md).
 
 ### MCP
 
-`gouge mcp`, JSON-RPC 2.0 over stdio, 14 tools. See [MCP.md](MCP.md).
+`gouge mcp`, JSON-RPC 2.0 over stdio, 16 tools (including `history` and `set_history_budget`; `remesh` takes `voxel_size_mm` and `smooth`). See [MCP.md](MCP.md).
 
 ### Editor
 
-`gouge-editor` with optional `--open`, `--demo stone`, `--screenshot`, `--social-card`, `--width`, `--height`, `--version`. See [CLI.md](CLI.md#gouge-editor-desktop-app-binary).
+`gouge-editor` with optional `--open`, `--demo stone`, `--screenshot`, `--social-card`, `--width`, `--height`, `--smoke-test`, `--version`. See [CLI.md](CLI.md#gouge-editor-desktop-app-binary).
 
-- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill and control hints, right inspector (brush controls, remesh, material, document stats), status bar.
-- Viewport interaction: left drag sculpts; right drag orbits; Shift + right drag or middle drag pans; wheel zooms. Each live drag snapshots the document at press, applies the accumulated stroke to the snapshot, and commits one undo step on release.
+- Layout: top bar (mark, wordmark, document name, New, Open, Save, Import, Export OBJ, Export PLY, Undo, Redo), left brush rail, viewport with an overlay pill, busy chip and control hints, right inspector (brush controls, remesh with unit toggle and seam smoothing, material, last-remesh summary, document stats), status bar with resolution, triangles, volume memory and undo history memory.
+- Viewport interaction: left drag sculpts; right drag orbits; Shift + right drag or middle drag pans; wheel zooms. Each live drag opens a `StrokeSession` at press, sends only new dabs per step, and commits one undo step on release.
+- Mesh extraction runs on a worker thread with a generation counter; the previous mesh stays visible and the busy chip shows while a new mesh is built. `wait_for_mesh()` blocks for screenshots and exports.
+- Dropping `.gouge` or `.obj` files on the window opens or imports them, with a drop overlay while files hover.
 - Shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redo, Ctrl/Cmd+S save (save-as when no path), Ctrl/Cmd+O open, Ctrl/Cmd+N new, Escape closes dialogs.
-- Dialogs: New (shape and resolution), Open, Save As, Import OBJ (path and resolution), Export OBJ, Export PLY. Paths are typed into a text field; there is no native file picker in v0.1.0.
+- Dialogs: New (shape and resolution) is an in-app dialog. Open, Save As, Import OBJ (path and resolution), Export OBJ and Export PLY use native dialogs through `rfd` 0.15 (XDG desktop portal on Linux).
 - `--screenshot`: runs the same UI through egui-wgpu on an offscreen texture, applying texture updates from two warm-up passes, then reads the RGBA texels back and writes a PNG.
 
 ## Determinism
 
 - Blocks, masks and columns are kept in sorted order and visited in that order in extraction, remesh and file writing.
-- No hash-map iteration order reaches the output.
+- No hash-map iteration order reaches the output. Parallel jobs write into slots indexed by sorted block order, so the output is the same for any thread count (golden tests compare v0.1.0 hashes with 1, 2 and 4 threads).
 - Tests check byte-identical OBJ export from two independent MCP servers running the same script, byte-identical `.gouge` files from the same inputs, and identical triangle counts.
 
 ## Testing
@@ -178,8 +187,11 @@ JSON header:
 | Suite | Tests | Covers |
 | --- | --- | --- |
 | `crates/gouge-core/tests/engine.rs` | 16 | Starter shapes, sparse band storage, snap and raycast, each brush, masks, symmetry, grab, stroke spec, multi-step undo/redo, remesh shape keeping and detail, `.gouge` round trip, determinism |
-| `crates/gouge-mesh/tests/mesh.rs` | 7 | Cube faces, extraction determinism and scaling with resolution, OBJ round trip, OBJ parser edge cases, PLY/STL layout, triangle counts |
-| `crates/gouge-mcp/tests/protocol.rs` | 6 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism |
-| `crates/gouge-cli/tests/cli.rs` | 8 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess |
+| `crates/gouge-core/tests/golden.rs` | 2 | Field hashes against v0.1.0 with 1, 2 and 4 threads (head strokes, sphere remesh) |
+| `crates/gouge-core/tests/v02.rs` | 7 | Local undo and redo replay, session stroke equals `apply_stroke`, budget trimming, remesh options and errors, v0.1.0 file load, solid-column regression, idempotent solid columns |
+| `crates/gouge-mesh/tests/mesh.rs` + `golden.rs` | 8 | Cube faces, extraction determinism and scaling, OBJ round trip and parser, PLY/STL layout, triangle counts, mesh hash against v0.1.0 |
+| `crates/gouge-app/tests/input.rs` | 4 | Headless egui input: strokes, background extraction, local undo, Ctrl+Z/Ctrl+Y, dropped `.gouge`/`.obj` files |
+| `crates/gouge-mcp/tests/protocol.rs` | 7 | Handshake, tool list, full session, stroke spec and import paths, error paths, determinism, v0.2 options (history, remesh mm/smooth) |
+| `crates/gouge-cli/tests/cli.rs` | 9 | Version and help, new/open/info, brush/symmetry/remesh, export formats and import, PNG render, batch pipeline, error cases, `gouge mcp` stdio subprocess, v0.2 options and thread determinism |
 
-Total: 37 tests. `cargo test --workspace` runs them all.
+Total: 53 tests. `cargo test --workspace` runs them all.

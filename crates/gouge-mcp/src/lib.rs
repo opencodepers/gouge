@@ -5,7 +5,7 @@
 //! sculpt info, mesh export, OBJ import and viewport renders. See docs/MCP.md.
 
 use gouge_core::brush::BrushKind;
-use gouge_core::doc::{SculptDoc, StrokeSpec};
+use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{build_shape, load_doc, save_doc, BrushParams, Falloff, SHAPE_NAMES};
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -36,6 +36,8 @@ pub fn tool_names() -> Vec<&'static str> {
         "set_symmetry",
         "undo",
         "redo",
+        "history",
+        "set_history_budget",
         "sculpt_info",
         "import_obj",
         "export_mesh",
@@ -93,7 +95,7 @@ pub fn tool_definitions() -> Value {
                         "description": "World-space points along the stroke."
                     },
                     "radius": {"type": "number", "default": 0.1, "description": "Brush radius in world units."},
-                    "strength": {"type": "number", "default": 0.5, "description": "Brush strength, 0 to 1."},
+                    "strength": {"type": "number", "default": 0.5, "description": "Brush strength, -1 to 1. Negative strength carves with inflate, flatten, pinch and smooth."},
                     "falloff": {"type": "string", "enum": falloff_enum, "default": "smooth"},
                     "spacing": {"type": "number", "default": 0.25, "description": "Dab spacing as a fraction of the radius."},
                     "symmetry_x": {"type": "boolean", "description": "Override the document X symmetry for this stroke."}
@@ -114,11 +116,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "remesh",
-            "description": "Resample the volume to a new resolution while keeping the shape. Undoable.",
+            "description": "Resample the volume to a new voxel size while keeping the shape. Pass `res` (voxels per world unit) or `voxel_size_mm` (millimetres; 1 world unit = 100 mm), plus optional Laplacian smoothing passes. Undoable; a remesh entry stores only the volume before the remesh.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"res": {"type": "number", "description": "New voxels per world unit."}},
-                "required": ["res"]
+                "properties": {
+                    "res": {"type": "number", "description": "New voxels per world unit."},
+                    "voxel_size_mm": {"type": "number", "description": "Target voxel size in millimetres. Ignored when `res` is given unless they agree."},
+                    "smooth": {"type": "integer", "default": 0, "minimum": 0, "maximum": 4, "description": "Light Laplacian smoothing passes after resampling (softens seams and detail)."}
+                }
             }
         },
         {
@@ -141,8 +146,22 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "history",
+            "description": "Report the undo/redo depth, history memory in bytes and the history memory budget. History stores only the blocks each stroke or the volume before a remesh changed.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "set_history_budget",
+            "description": "Set the undo/redo memory budget in bytes (at least 65536). Oldest entries are dropped beyond it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"bytes": {"type": "integer", "minimum": 65536, "description": "History memory budget in bytes."}},
+                "required": ["bytes"]
+            }
+        },
+        {
             "name": "sculpt_info",
-            "description": "Extract the current surface and report true vertex and triangle counts, bounds, resolution, block counts, memory estimates and history depth.",
+            "description": "Extract the current surface and report true vertex and triangle counts, bounds, resolution, voxel size in mm, block counts, memory estimates, history depth and memory, and the worker thread count.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
@@ -252,16 +271,20 @@ impl Server {
             "bounds": bounds,
             "resolution": stats.res,
             "voxel_size": stats.voxel_size,
+            "voxel_size_mm": gouge_core::doc::voxel_mm_for_res(stats.res),
+            "mm_per_unit": gouge_core::MM_PER_UNIT,
             "symmetry_x": doc.symmetry_x,
             "undo_depth": doc.undo_depth(),
             "redo_depth": doc.redo_depth(),
+            "threads": gouge_core::threads::count(),
             "volume": {
                 "active_blocks": stats.active_blocks,
                 "solid_blocks": stats.solid_blocks,
                 "mask_blocks": stats.mask_blocks,
                 "memory_bytes": stats.memory_bytes
             },
-            "history_bytes": doc.history_bytes()
+            "history_bytes": doc.history_bytes(),
+            "history_budget_bytes": doc.history_budget()
         }))
     }
 
@@ -342,16 +365,54 @@ impl Server {
                 }))
             }
             "remesh" => {
-                let res =
-                    args.get("res")
+                let opts = RemeshOptions {
+                    res: args.get("res").and_then(Value::as_f64).map(|v| v as f32),
+                    voxel_size_mm: args
+                        .get("voxel_size_mm")
                         .and_then(Value::as_f64)
-                        .ok_or_else(|| "`res` is required".to_owned())? as f32;
-                let stats = self.doc()?.remesh(res)?;
+                        .map(|v| v as f32),
+                    smooth: args.get("smooth").and_then(Value::as_u64).unwrap_or(0) as u32,
+                };
+                if opts.res.is_none() && opts.voxel_size_mm.is_none() {
+                    return Err("Pass `res` (voxels per unit) or `voxel_size_mm`.".to_owned());
+                }
+                let stats = self.doc()?.remesh_with(&opts)?;
                 self.autosave()?;
                 let doc = self.doc.as_ref().unwrap();
                 Ok(json!({
                     "remesh": stats,
+                    "history_bytes": doc.history_bytes(),
                     "triangles": gouge_mesh::extract_mesh(&doc.volume).triangle_count()
+                }))
+            }
+            "history" => {
+                let doc = self.doc.as_ref().ok_or_else(|| {
+                    "No document is open. Call create_document or open_document first.".to_owned()
+                })?;
+                Ok(json!({
+                    "undo_depth": doc.undo_depth(),
+                    "redo_depth": doc.redo_depth(),
+                    "can_undo": doc.can_undo(),
+                    "can_redo": doc.can_redo(),
+                    "total_steps": doc.total_steps(),
+                    "history_bytes": doc.history_bytes(),
+                    "history_budget_bytes": doc.history_budget(),
+                    "next_undo": doc.next_undo_label(),
+                    "next_redo": doc.next_redo_label()
+                }))
+            }
+            "set_history_budget" => {
+                let bytes = args
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`bytes` (integer) is required".to_owned())?
+                    as usize;
+                let doc = self.doc()?;
+                doc.set_history_budget(bytes);
+                Ok(json!({
+                    "history_budget_bytes": doc.history_budget(),
+                    "undo_depth": doc.undo_depth(),
+                    "history_bytes": doc.history_bytes()
                 }))
             }
             "set_symmetry" => {

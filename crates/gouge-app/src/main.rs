@@ -1,12 +1,7 @@
 //! `gouge-editor`: the Gouge desktop app and its headless screenshot path.
 
-mod app;
-mod demo;
-mod icons;
-mod screenshot;
-mod theme;
-
-use app::EditorApp;
+use gouge_app::app::EditorApp;
+use gouge_app::{screenshot, theme};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,6 +12,7 @@ struct Args {
     width: u32,
     height: u32,
     social_card: bool,
+    smoke_test: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -27,6 +23,7 @@ fn parse_args() -> Result<Args, String> {
         width: 1440,
         height: 900,
         social_card: false,
+        smoke_test: false,
     };
     let mut items = std::env::args().skip(1);
     while let Some(item) = items.next() {
@@ -40,6 +37,7 @@ fn parse_args() -> Result<Args, String> {
             "--demo" => args.demo = Some(next("--demo")?),
             "--screenshot" => args.screenshot = Some(PathBuf::from(next("--screenshot")?)),
             "--social-card" => args.social_card = true,
+            "--smoke-test" => args.smoke_test = true,
             "--width" => {
                 args.width = next("--width")?
                     .parse()
@@ -74,6 +72,7 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --demo NAME       Load a built-in demo sculpt (stone)\n\
   --screenshot PNG  Render the editor headlessly to a PNG and exit\n\
   --social-card     With --screenshot, render the brand social card\n\
+  --smoke-test      Open the windowed editor, run for 8 seconds, then close (for CI)\n\
   --width N         Screenshot width (default 1440)\n\
   --height N        Screenshot height (default 900)\n  --version         Print the version",
         env!("CARGO_PKG_VERSION")
@@ -107,6 +106,7 @@ fn main() -> ExitCode {
     }
     let open = args.open.clone();
     let demo = args.demo.clone();
+    let smoke = args.smoke_test;
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
@@ -126,6 +126,9 @@ fn main() -> ExitCode {
             }
             if let Some(path) = &open {
                 app.open_document(&path.display().to_string());
+            }
+            if smoke {
+                app.set_smoke_exit(8.0);
             }
             Ok(Box::new(app))
         }),

@@ -44,7 +44,7 @@ fn info(doc: &Path) -> Value {
 fn version_and_help() {
     let out = run_ok(&["--version"]);
     assert_eq!(out.trim(), format!("gouge {}", env!("CARGO_PKG_VERSION")));
-    assert!(out.contains("0.1.0"));
+    assert!(out.contains(env!("CARGO_PKG_VERSION")));
     let help = run_ok(&["--help"]);
     for cmd in [
         "new", "open", "info", "brush", "remesh", "import", "export", "render", "batch", "mcp",
@@ -480,7 +480,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 16);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);
@@ -496,5 +496,141 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
     assert_eq!(info["undo_depth"], 1);
     assert_eq!(info["triangles"], stroke["triangles"]);
     assert_eq!(by_id(6)["result"]["isError"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v02_threads_voxel_size_mm_and_history_options() {
+    let dir = tmp_dir("v02");
+    let doc = dir.join("ball.gouge");
+    let d = doc.to_str().unwrap();
+    run_ok(&[
+        "--threads",
+        "1",
+        "new",
+        d,
+        "--shape",
+        "sphere",
+        "--res",
+        "24",
+        "--force",
+    ]);
+    let i = info(&doc);
+    assert!(i["threads"].as_u64().unwrap() >= 1);
+    assert_eq!(i["mm_per_unit"], 100.0);
+    assert!((i["voxel_size_mm"].as_f64().unwrap() - 100.0 / 24.0).abs() < 1e-3);
+    assert!(i["history_budget_bytes"].as_u64().unwrap() >= 65536);
+    let text = run_ok(&["--threads", "1", "info", d]);
+    assert!(text.contains("voxel size"), "{text}");
+    assert!(text.contains("threads: 1"), "{text}");
+
+    // A stroke saves only the touched blocks, not a copy of the volume.
+    let stroke = run_json(&[
+        "--threads",
+        "1",
+        "brush",
+        d,
+        "--brush",
+        "draw",
+        "--points",
+        "0.25,0.08,0.3;0.32,0.1,0.3",
+        "--radius",
+        "0.09",
+        "--strength",
+        "0.8",
+        "--json",
+    ]);
+    assert_eq!(stroke["undo_depth"], 1);
+    let hb = stroke["history_bytes"].as_u64().unwrap();
+    assert!(hb > 0 && hb < 16 * 1024 * 1024, "stroke history {hb} bytes");
+    assert_eq!(stroke["threads"], 1);
+
+    // The same edit with 1 and 4 threads gives the same document and mesh.
+    let a = dir.join("a.gouge");
+    let b = dir.join("b.gouge");
+    for (p, threads) in [(&a, "1"), (&b, "4")] {
+        let p = p.to_str().unwrap();
+        run_ok(&[
+            "new", p, "--shape", "sphere", "--res", "24", "--name", "Same", "--force",
+        ]);
+        run_ok(&[
+            "--threads",
+            threads,
+            "brush",
+            p,
+            "--brush",
+            "draw",
+            "--points",
+            "0.25,0.08,0.3;0.32,0.1,0.3",
+            "--radius",
+            "0.09",
+            "--strength",
+            "0.8",
+        ]);
+    }
+    assert_eq!(info(&a)["triangles"], info(&b)["triangles"]);
+    assert!(
+        std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(),
+        "documents differ between 1 and 4 threads"
+    );
+
+    // Remesh by voxel size in mm with smoothing.
+    let r = run_json(&[
+        "remesh",
+        d,
+        "--voxel-size-mm",
+        "2.5",
+        "--smooth",
+        "2",
+        "--json",
+    ]);
+    assert_eq!(r["remesh"]["new_res"], 40.0);
+    assert_eq!(r["remesh"]["smooth_passes"], 2);
+    assert!((r["remesh"]["voxel_size_mm"].as_f64().unwrap() - 2.5).abs() < 1e-3);
+    assert!(
+        r["history_bytes"].as_u64().unwrap() > hb,
+        "remesh entry stores the old volume"
+    );
+    let i = info(&doc);
+    assert_eq!(i["resolution"], 40.0);
+    // History stays in memory; .gouge files never store undo steps (same as v0.1.0).
+    assert_eq!(i["undo_depth"], 0);
+    assert!((i["voxel_size_mm"].as_f64().unwrap() - 2.5).abs() < 1e-3);
+    let text = run_ok(&["remesh", d, "--res", "32", "--smooth", "1"]);
+    assert!(text.contains("smoothing passes"), "{text}");
+
+    // Disagreeing res and voxel size fail with a clear error.
+    let bad = run(&["remesh", d, "--res", "50", "--voxel-size-mm", "5"]);
+    assert!(!bad.status.success());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        err.contains("disagree") || err.contains("cannot be used with"),
+        "{err}"
+    );
+    let bad = run(&["--threads", "0", "info", d]);
+    assert!(!bad.status.success());
+
+    // Batch: remesh by voxel size and set a history budget.
+    let script = dir.join("script.json");
+    let out = dir.join("out");
+    std::fs::write(
+        &script,
+        json!({
+            "steps": [
+                {"cmd": "new", "shape": "sphere", "res": 20, "name": "Batch", "path": out.join("final.gouge")},
+                {"cmd": "brush", "brush": "draw", "points": [[0.25, 0.08, 0.3], [0.32, 0.1, 0.3]], "radius": 0.09, "strength": 0.8},
+                {"cmd": "history_budget", "bytes": 65536},
+                {"cmd": "remesh", "voxel_size_mm": 4.0, "smooth": 1},
+                {"cmd": "save"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let log = run_ok(&["batch", script.to_str().unwrap()]);
+    assert!(log.contains("history_budget=65536"), "{log}");
+    assert!(log.contains("voxel="), "{log}");
+    let final_info = info(&out.join("final.gouge"));
+    assert_eq!(final_info["resolution"], 25.0);
     let _ = std::fs::remove_dir_all(&dir);
 }

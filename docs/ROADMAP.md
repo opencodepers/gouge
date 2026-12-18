@@ -26,18 +26,30 @@ Known limits in v0.1.0 (see [PERFORMANCE.md](PERFORMANCE.md)):
 - Windowed interaction, hardware GPU timings and the macOS/Windows binaries are unverified on the build VM.
 - No native file picker in the editor; paths are typed.
 
-## v0.2.0: Speed and feel
+## v0.2.0: Speed and feel (done)
 
-The goal is to make the editor feel live at high resolution and close the gaps found in v0.1.0.
+The goal is to make the editor feel live at high resolution and close the gaps found in v0.1.0. Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and the decision records D-21 to D-27.
 
-- Background mesh extraction on a worker thread, with partial re-extraction of the blocks a stroke touched
-- Multi-threaded field edits (split blocks across cores) and faster history (copy-on-write block store shared between undo entries)
-- Local undo memory accounting with a visible memory readout
+- [x] Background mesh extraction on a worker thread (generation counter, last good mesh stays visible, spinner chip and status text)
+- [x] Multi-threaded field edits, remesh resampling, smoothing and dual-contouring extraction, deterministic for any thread count (`--threads N`, `GOUGE_THREADS`, golden hashes vs v0.1.0)
+- [x] Faster history: shared read-only block storage (`Arc`), a stroke entry stores only the first-touch blocks it changed plus its dabs, a remesh entry stores only the volume before the remesh
+- [x] Local undo memory accounting with a visible readout in the editor status bar and document panel, `history` / `set_history_budget` in MCP, batch step `history_budget`
+- [x] Native file dialogs in the editor (`rfd`) for open, save, import OBJ and export OBJ/PLY
+- [x] Drag-and-drop of `.gouge` documents and `.obj` meshes onto the editor window, with a drop hint
+- [x] Remesh polish: input in voxels per unit or voxels in millimetres, optional seam smoothing (0 to 4 passes), last-remesh stats in the editor, parallel resample
+- [x] Editor quality of life: incremental strokes (only new dabs per drag step), brush cursor on the surface, remesh stats, `--smoke-test` for CI, headless egui input tests
+- [x] Windowed editor smoke test under Xvfb in CI (`windowed-smoke` job)
+- [x] 13.5M-triangle benchmark in PERFORMANCE.md with VMA-style before/after numbers for strokes, undo memory and extraction
+- [x] New real showcase renders: close-up detail and before/after remesh
+- [x] CLI and MCP parity for the new options, docs updated
+
+Not done in v0.2.0 (moved to later releases):
+
+- Partial re-extraction of only the blocks a stroke touched. Extraction now runs in the background, so the viewport stays responsive, but each extraction still covers the whole surface.
 - Symmetry on Y and Z axes, radial symmetry
-- Viewport: wireframe overlay, flat/wireframe shading toggle, camera presets, turntable render
-- Native file dialogs in the editor (rfd or egui-file-dialog)
-- Editor quality of life: stroke smoothing (lazy mouse), brush cursor projected on the surface, quick brush size and strength keys
-- Benchmarks in CI on a GitHub runner with recorded numbers in PERFORMANCE.md
+- Viewport wireframe overlay, flat/wireframe toggle, camera presets, turntable render
+- Stroke smoothing (lazy mouse) and quick brush size and strength keys
+- Benchmarks in CI on a GitHub runner (numbers are measured on the build VM and recorded by hand)
 
 ## v0.3.0: Multires and remesh polish
 

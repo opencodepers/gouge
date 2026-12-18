@@ -8,6 +8,7 @@
 
 use glam::Vec3;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Cells per block axis.
 pub const BLOCK: i32 = 8;
@@ -47,9 +48,11 @@ pub fn local_of(p: [i32; 3]) -> [i32; 3] {
 }
 
 /// State of one block. Active blocks carry data; Solid and Empty blocks are implicit.
+/// Active data is reference counted so plain `Clone` of a volume or a snapshot is cheap and
+/// snapshots share unchanged blocks with the live volume.
 #[derive(Clone, Debug)]
 pub enum Block {
-    Active(Box<[f32; BLOCK_POINTS]>),
+    Active(Arc<[f32; BLOCK_POINTS]>),
     Solid,
     Empty,
 }
@@ -105,22 +108,18 @@ pub struct VolumeStats {
 
 fn solid_add(cols: &mut HashMap<(i32, i32), Vec<(i32, i32)>>, x: i32, y: i32, z: i32) {
     let list = cols.entry((x, y)).or_default();
-    // Insert [z, z+1), merging with neighbours.
-    let pos = list.partition_point(|&(a, _)| a < z);
+    // Insert [z, z+1), merging with every range that overlaps or touches it. Adding a z that is
+    // already solid leaves the list unchanged.
+    let pos = list.partition_point(|&(_, b)| b < z);
     let mut lo = z;
     let mut hi = z + 1;
-    let mut start = pos;
     let mut end = pos;
-    if pos > 0 && list[pos - 1].1 >= z {
-        start = pos - 1;
-        lo = list[start].0;
-    }
     while end < list.len() && list[end].0 <= hi {
+        lo = lo.min(list[end].0);
         hi = hi.max(list[end].1);
         end += 1;
     }
-    list.splice(start..end, [(lo, hi)]);
-    let _ = &mut lo;
+    list.splice(pos..end, [(lo, hi)]);
 }
 
 fn solid_remove(cols: &mut HashMap<(i32, i32), Vec<(i32, i32)>>, x: i32, y: i32, z: i32) {
@@ -170,7 +169,7 @@ pub fn classify(data: &[f32; BLOCK_POINTS]) -> Block {
     } else if lo >= BAND {
         Block::Empty
     } else {
-        Block::Active(Box::new(*data))
+        Block::Active(Arc::new(*data))
     }
 }
 
@@ -181,7 +180,7 @@ pub struct Volume {
     pub res: f32,
     /// World position of grid point (0, 0, 0).
     pub origin: Vec3,
-    blocks: HashMap<BCoord, Box<[f32; BLOCK_POINTS]>>,
+    blocks: HashMap<BCoord, Arc<[f32; BLOCK_POINTS]>>,
     solid: HashMap<(i32, i32), Vec<(i32, i32)>>,
     mask: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>,
 }
@@ -466,10 +465,10 @@ impl Volume {
         solid_add(&mut self.solid, b[0], b[1], b[2]);
     }
 
-    /// Insert an active block directly (used by shape builders).
-    pub fn insert_active_block(&mut self, b: BCoord, data: Box<[f32; BLOCK_POINTS]>) {
+    /// Insert an active block directly (used by shape builders and file loading).
+    pub fn insert_active_block(&mut self, b: BCoord, data: impl Into<Arc<[f32; BLOCK_POINTS]>>) {
         solid_remove(&mut self.solid, b[0], b[1], b[2]);
-        self.blocks.insert(b, data);
+        self.blocks.insert(b, data.into());
     }
 
     pub fn is_solid_block(&self, b: BCoord) -> bool {
@@ -555,6 +554,41 @@ impl Volume {
             self.grid_to_world(Vec3::from(min)),
             self.grid_to_world(Vec3::from(max)),
         ))
+    }
+
+    /// Classify a clamped block array without allocating.
+    pub fn block_kind(data: &[f32; BLOCK_POINTS]) -> u8 {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &v in data.iter() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        if hi <= -BAND {
+            0
+        } else if lo >= BAND {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// True when storing `data` for block `b` would not change the volume.
+    pub fn block_unchanged(&self, b: BCoord, data: &[f32; BLOCK_POINTS]) -> bool {
+        match self.blocks.get(&b) {
+            Some(cur) => cur
+                .iter()
+                .zip(data.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            None => {
+                let solid = self.is_solid_block(b);
+                match Self::block_kind(data) {
+                    0 => solid,
+                    1 => !solid,
+                    _ => false,
+                }
+            }
+        }
     }
 
     /// Sparse snapshot of the given blocks (and their mask blocks).

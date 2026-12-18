@@ -56,6 +56,8 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         if let Some(demo) = &opts.demo {
             app.load_demo(demo)?;
         }
+        // Extraction runs on a worker thread; screenshots wait for the fresh mesh.
+        app.wait_for_mesh();
         // Two warm-up passes settle layout and upload the viewport texture; the third is captured.
         for pass in 0..3 {
             let out = ctx.run(raw_input.clone(), |ctx| {
@@ -269,7 +271,7 @@ fn draw_social_card(painter: &egui::Painter, rect: Rect) {
     painter.text(
         chip.center(),
         Align2::CENTER_CENTER,
-        "v0.1.0  ·  github.com/opencodepers/gouge",
+        "v0.2.0  ·  github.com/opencodepers/gouge",
         FontId::new(13.0, FontFamily::Monospace),
         theme::MUTED,
     );

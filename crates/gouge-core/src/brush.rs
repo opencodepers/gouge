@@ -1,13 +1,19 @@
-//! Brush dabs: field operations on the sparse volume, evaluated per dab against a cached copy
+//! Brush dabs: field operations on the sparse volume, evaluated per block against a cached copy
 //! of the old field so that every dab is order-independent and deterministic.
+//!
+//! Blocks inside one dab's reach are independent, so they are split across worker threads
+//! (`crate::threads`). The per-block arithmetic does not depend on the thread count, so results
+//! are bit-identical for one thread and for many.
 
+use crate::threads;
 use crate::volume::{
-    block_of, li, BCoord, Block, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS,
+    block_of, li, local_of, BCoord, Block, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS,
 };
 use glam::Vec3;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-/// Brush types available in v0.1.0.
+/// Brush types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrushKind {
     /// Builds material up with a soft sphere (CSG union).
@@ -155,14 +161,14 @@ pub struct Dab {
     pub delta: Vec3,
 }
 
-/// Cached copy of the field as it was at the start of a dab.
+/// Cached copy of the field as it was at the start of a dab. Read-only during parallel edits.
 pub struct OldField<'a> {
     vol: &'a Volume,
     cache: HashMap<BCoord, Cached>,
 }
 
 enum Cached {
-    Active(Box<[f32; BLOCK_POINTS]>),
+    Active(Arc<[f32; BLOCK_POINTS]>),
     Solid,
     Empty,
 }
@@ -187,39 +193,30 @@ impl<'a> OldField<'a> {
     }
 
     pub fn preload(&mut self, coords: &[BCoord]) {
+        self.cache.reserve(coords.len());
         for &b in coords {
             self.load(b);
         }
     }
 
+    /// Field value at an integer grid point from the pre-dab state.
     #[inline]
-    pub fn point(&mut self, p: [i32; 3]) -> f32 {
+    pub fn point(&self, p: [i32; 3]) -> f32 {
         let b = block_of(p);
-        if !self.cache.contains_key(&b) {
-            self.load(b);
-        }
-        let l = crate::volume::local_of(p);
-        let i = li(l[0], l[1], l[2]);
-        match &self.cache[&b] {
-            Cached::Active(d) => d[i],
-            Cached::Solid => -BAND,
-            Cached::Empty => BAND,
-        }
-    }
-
-    #[inline]
-    fn point_cached(&self, p: [i32; 3]) -> f32 {
-        let b = block_of(p);
-        let l = crate::volume::local_of(p);
-        let i = li(l[0], l[1], l[2]);
         match self.cache.get(&b) {
-            Some(Cached::Active(d)) => d[i],
+            Some(Cached::Active(d)) => {
+                let l = local_of(p);
+                d[li(l[0], l[1], l[2])]
+            }
             Some(Cached::Solid) => -BAND,
-            _ => BAND,
+            Some(Cached::Empty) => BAND,
+            // Blocks outside the preloaded set are untouched by the dab: read the volume.
+            None => self.vol.sample_grid_f(p),
         }
     }
 
-    pub fn trilinear(&mut self, g: Vec3) -> f32 {
+    #[inline]
+    pub fn trilinear(&self, g: Vec3) -> f32 {
         let x0 = g.x.floor();
         let y0 = g.y.floor();
         let z0 = g.z.floor();
@@ -227,23 +224,11 @@ impl<'a> OldField<'a> {
         let fy = g.y - y0;
         let fz = g.z - z0;
         let (xi, yi, zi) = (x0 as i32, y0 as i32, z0 as i32);
-        // Make sure every touched block is cached before reading.
-        for dz in 0..2 {
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let b = block_of([xi + dx, yi + dy, zi + dz]);
-                    if !self.cache.contains_key(&b) {
-                        self.load(b);
-                    }
-                }
-            }
-        }
         let mut c = [0.0f32; 8];
         for dz in 0..2 {
             for dy in 0..2 {
                 for dx in 0..2 {
-                    c[(dx + 2 * (dy + 2 * dz)) as usize] =
-                        self.point_cached([xi + dx, yi + dy, zi + dz]);
+                    c[(dx + 2 * (dy + 2 * dz)) as usize] = self.point([xi + dx, yi + dy, zi + dz]);
                 }
             }
         }
@@ -303,6 +288,18 @@ impl<'a> EditCtx<'a> {
         }
         (before, after)
     }
+
+    /// Close the transaction keeping only the before state (used by history snapshots).
+    pub fn finish_before(self) -> BlockSnapshot {
+        let mut before = BlockSnapshot::default();
+        for (b, block) in self.before_blocks {
+            before.blocks.push((b, block));
+        }
+        for (b, mask) in self.before_masks {
+            before.masks.push((b, mask));
+        }
+        before
+    }
 }
 
 /// Apply one dab to the volume inside an edit context.
@@ -312,51 +309,7 @@ pub fn apply_dab(ctx: &mut EditCtx<'_>, dab: &Dab) {
 
     // Mask brushes edit the protection mask only.
     if matches!(dab.kind, BrushKind::Mask | BrushKind::Unmask) {
-        let blocks = ctx.vol.blocks_in_grid_sphere(center, radius);
-        let strength = dab.strength.clamp(0.0, 1.0);
-        for b in blocks {
-            let mut data: [u8; BLOCK_POINTS] = match ctx.vol.mask_block_at(b) {
-                Some(d) => *d,
-                None => [0u8; BLOCK_POINTS],
-            };
-            let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
-            let mut changed = false;
-            for lx in 0..9 {
-                for ly in 0..9 {
-                    for lz in 0..9 {
-                        let p = [base[0] + lx, base[1] + ly, base[2] + lz];
-                        let pv = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
-                        let d = (pv - center).length();
-                        if d > radius {
-                            continue;
-                        }
-                        let w = dab.falloff.weight(d / radius) * strength;
-                        if w <= 0.0 {
-                            continue;
-                        }
-                        let i = li(lx, ly, lz);
-                        let old = data[i] as f32;
-                        let new = match dab.kind {
-                            BrushKind::Mask => old + (255.0 - old) * w,
-                            BrushKind::Unmask => old * (1.0 - w),
-                            _ => old,
-                        };
-                        let new = new.round().clamp(0.0, 255.0) as u8;
-                        if new != data[i] {
-                            data[i] = new;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if changed {
-                if data.iter().all(|&v| v == 0) {
-                    ctx.write_mask(b, None);
-                } else {
-                    ctx.write_mask(b, Some(Box::new(data)));
-                }
-            }
-        }
+        apply_mask_dab(ctx, dab, radius, center);
         return;
     }
 
@@ -367,115 +320,202 @@ pub fn apply_dab(ctx: &mut EditCtx<'_>, dab: &Dab) {
         radius
     };
     let targets = ctx.vol.blocks_in_grid_sphere(center, reach);
-    let mut old = OldField::new(ctx.vol);
-    old.preload(&targets);
 
-    // Flatten moves the surface toward the average surface height under the brush.
-    let mut flatten_offset = 0.0f32;
-    if dab.kind == BrushKind::Flatten {
-        let mut sum = 0.0f64;
-        let mut wsum = 0.0f64;
-        for b in &targets {
-            let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
-            for lx in 0..9 {
-                for ly in 0..9 {
-                    for lz in 0..9 {
-                        let p = [base[0] + lx, base[1] + ly, base[2] + lz];
-                        let pv = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
-                        let d = (pv - center).length();
-                        if d > radius {
-                            continue;
+    let results: Vec<(BCoord, [f32; BLOCK_POINTS])> = {
+        let vol: &Volume = ctx.vol;
+        let mut old = OldField::new(vol);
+        old.preload(&targets);
+
+        // Flatten moves the surface toward the average surface height under the brush.
+        let mut flatten_offset = 0.0f32;
+        if dab.kind == BrushKind::Flatten {
+            let mut sum = 0.0f64;
+            let mut wsum = 0.0f64;
+            for b in &targets {
+                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                for lx in 0..9 {
+                    for ly in 0..9 {
+                        for lz in 0..9 {
+                            let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                            let pv = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+                            let d = (pv - center).length();
+                            if d > radius {
+                                continue;
+                            }
+                            let w = dab.falloff.weight(d / radius) as f64;
+                            sum += old.point(p) as f64 * w;
+                            wsum += w;
                         }
-                        let w = dab.falloff.weight(d / radius) as f64;
-                        sum += old.point(p) as f64 * w;
-                        wsum += w;
                     }
                 }
             }
+            if wsum > 0.0 {
+                flatten_offset = (sum / wsum) as f32;
+            }
         }
-        if wsum > 0.0 {
-            flatten_offset = (sum / wsum) as f32;
+
+        let old = &old;
+        threads::map_chunks(&targets, |chunk| {
+            chunk
+                .iter()
+                .map(|&b| {
+                    (
+                        b,
+                        compute_block(vol, old, dab, b, radius, center, flatten_offset),
+                    )
+                })
+                .collect()
+        })
+    };
+
+    for (b, arr) in results {
+        if !ctx.vol.block_unchanged(b, &arr) {
+            ctx.write_block(b, arr);
         }
     }
+}
 
-    let mut new_data: Vec<(BCoord, [f32; BLOCK_POINTS])> = Vec::with_capacity(targets.len());
-    for b in &targets {
-        let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
-        let mut arr = [0.0f32; BLOCK_POINTS];
-        for lx in 0..9 {
-            for ly in 0..9 {
-                for lz in 0..9 {
-                    let p = [base[0] + lx, base[1] + ly, base[2] + lz];
-                    let pv = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
-                    let d = (pv - center).length();
-                    let i = li(lx, ly, lz);
-                    let f_old = old.point(p);
-                    if d > radius {
+/// Compute one block's new samples for a dab. Pure function of the pre-dab field.
+#[allow(clippy::too_many_arguments)]
+fn compute_block(
+    vol: &Volume,
+    old: &OldField<'_>,
+    dab: &Dab,
+    b: BCoord,
+    radius: f32,
+    center: Vec3,
+    flatten_offset: f32,
+) -> [f32; BLOCK_POINTS] {
+    let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+    let mut arr = [0.0f32; BLOCK_POINTS];
+    for lx in 0..9 {
+        for ly in 0..9 {
+            for lz in 0..9 {
+                let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                let pv = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+                let d = (pv - center).length();
+                let i = li(lx, ly, lz);
+                let f_old = old.point(p);
+                if d > radius {
+                    arr[i] = f_old;
+                    continue;
+                }
+                let t = d / radius;
+                let fall = dab.falloff.weight(t);
+                if dab.kind == BrushKind::Grab {
+                    let mask = vol.mask_at(p) as f32 / 255.0;
+                    let w = fall * dab.strength * (1.0 - mask);
+                    if w <= 0.0 {
                         arr[i] = f_old;
                         continue;
                     }
-                    let t = d / radius;
-                    let fall = dab.falloff.weight(t);
-                    if dab.kind == BrushKind::Grab {
-                        let mask = ctx.vol.mask_at(p) as f32 / 255.0;
-                        let w = fall * dab.strength * (1.0 - mask);
-                        if w <= 0.0 {
-                            arr[i] = f_old;
-                            continue;
-                        }
-                        let src = pv - dab.delta * w;
-                        arr[i] = old.trilinear(src).clamp(-BAND, BAND);
-                        continue;
-                    }
-                    let mask = ctx.vol.mask_at(p) as f32 / 255.0;
-                    let w = fall * dab.strength * (1.0 - mask);
-                    let f_new = match dab.kind {
-                        BrushKind::Draw => {
-                            if mask > 0.6 {
-                                f_old
-                            } else {
-                                let ball_r = radius * (0.30 + 0.35 * dab.strength.clamp(0.0, 1.0));
-                                let d_ball = d - ball_r;
-                                let k = 0.2 * radius;
-                                crate::volume::smooth_min(f_old, d_ball, k)
-                            }
-                        }
-                        BrushKind::Inflate => {
-                            let disp = (dab.strength * radius * 0.12).min(1.6);
-                            f_old - disp * fall * (1.0 - mask)
-                        }
-                        BrushKind::Smooth => {
-                            let avg = (old.point([p[0] + 1, p[1], p[2]])
-                                + old.point([p[0] - 1, p[1], p[2]])
-                                + old.point([p[0], p[1] + 1, p[2]])
-                                + old.point([p[0], p[1] - 1, p[2]])
-                                + old.point([p[0], p[1], p[2] + 1])
-                                + old.point([p[0], p[1], p[2] - 1]))
-                                / 6.0;
-                            let k = (w * 0.9).clamp(0.0, 0.9);
-                            f_old + (avg - f_old) * k
-                        }
-                        BrushKind::Flatten => {
-                            let plane = flatten_offset + (pv - center).dot(dab.normal);
-                            let k = (w * 0.8).clamp(0.0, 0.95);
-                            f_old + (plane - f_old) * k
-                        }
-                        BrushKind::Pinch => {
-                            let v = center - pv;
-                            let vt = v - dab.normal * v.dot(dab.normal);
-                            let shift = vt * (w * 0.5).clamp(0.0, 0.75);
-                            old.trilinear(pv + shift).clamp(-BAND, BAND)
-                        }
-                        BrushKind::Grab | BrushKind::Mask | BrushKind::Unmask => f_old,
-                    };
-                    arr[i] = f_new.clamp(-BAND, BAND);
+                    let src = pv - dab.delta * w;
+                    arr[i] = old.trilinear(src).clamp(-BAND, BAND);
+                    continue;
                 }
+                let mask = vol.mask_at(p) as f32 / 255.0;
+                let w = fall * dab.strength * (1.0 - mask);
+                let f_new = match dab.kind {
+                    BrushKind::Draw => {
+                        if mask > 0.6 {
+                            f_old
+                        } else {
+                            let ball_r = radius * (0.30 + 0.35 * dab.strength.clamp(0.0, 1.0));
+                            let d_ball = d - ball_r;
+                            let k = 0.2 * radius;
+                            crate::volume::smooth_min(f_old, d_ball, k)
+                        }
+                    }
+                    BrushKind::Inflate => {
+                        let disp = (dab.strength * radius * 0.12).min(1.6);
+                        f_old - disp * fall * (1.0 - mask)
+                    }
+                    BrushKind::Smooth => {
+                        let avg = (old.point([p[0] + 1, p[1], p[2]])
+                            + old.point([p[0] - 1, p[1], p[2]])
+                            + old.point([p[0], p[1] + 1, p[2]])
+                            + old.point([p[0], p[1] - 1, p[2]])
+                            + old.point([p[0], p[1], p[2] + 1])
+                            + old.point([p[0], p[1], p[2] - 1]))
+                            / 6.0;
+                        let k = (w * 0.9).clamp(0.0, 0.9);
+                        f_old + (avg - f_old) * k
+                    }
+                    BrushKind::Flatten => {
+                        let plane = flatten_offset + (pv - center).dot(dab.normal);
+                        let k = (w * 0.8).clamp(0.0, 0.95);
+                        f_old + (plane - f_old) * k
+                    }
+                    BrushKind::Pinch => {
+                        let v = center - pv;
+                        let vt = v - dab.normal * v.dot(dab.normal);
+                        let shift = vt * (w * 0.5).clamp(0.0, 0.75);
+                        old.trilinear(pv + shift).clamp(-BAND, BAND)
+                    }
+                    BrushKind::Grab | BrushKind::Mask | BrushKind::Unmask => f_old,
+                };
+                arr[i] = f_new.clamp(-BAND, BAND);
             }
         }
-        new_data.push((*b, arr));
     }
-    for (b, arr) in new_data {
-        ctx.write_block(b, arr);
+    arr
+}
+
+fn apply_mask_dab(ctx: &mut EditCtx<'_>, dab: &Dab, radius: f32, center: Vec3) {
+    let blocks = ctx.vol.blocks_in_grid_sphere(center, radius);
+    let strength = dab.strength.clamp(0.0, 1.0);
+    let results: Vec<(BCoord, Option<Box<[u8; BLOCK_POINTS]>>)> = {
+        let vol: &Volume = ctx.vol;
+        threads::map_chunks(&blocks, |chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            for &b in chunk {
+                let mut data: [u8; BLOCK_POINTS] = match vol.mask_block_at(b) {
+                    Some(d) => *d,
+                    None => [0u8; BLOCK_POINTS],
+                };
+                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                let mut changed = false;
+                for lx in 0..9 {
+                    for ly in 0..9 {
+                        for lz in 0..9 {
+                            let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                            let pv = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+                            let d = (pv - center).length();
+                            if d > radius {
+                                continue;
+                            }
+                            let w = dab.falloff.weight(d / radius) * strength;
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let i = li(lx, ly, lz);
+                            let old = data[i] as f32;
+                            let new = match dab.kind {
+                                BrushKind::Mask => old + (255.0 - old) * w,
+                                BrushKind::Unmask => old * (1.0 - w),
+                                _ => old,
+                            };
+                            let new = new.round().clamp(0.0, 255.0) as u8;
+                            if new != data[i] {
+                                data[i] = new;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    if data.iter().all(|&v| v == 0) {
+                        out.push((b, None));
+                    } else {
+                        out.push((b, Some(Box::new(data))));
+                    }
+                }
+            }
+            out
+        })
+    };
+    for (b, data) in results {
+        ctx.write_mask(b, data);
     }
 }
 

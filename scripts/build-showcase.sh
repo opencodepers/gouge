@@ -29,6 +29,19 @@ echo "== 13M+ triangle sphere (res 1200, one draw stroke)"
 "$G" render "$tmp/ten-million.gouge" --out "$out/ten-million.png" \
   --width 1024 --height 1024 --supersample 1 --yaw 0.5 --pitch 0.16 --material clay
 
+echo "== close-up detail of the stone head"
+"$G" render "$tmp/stone-head.gouge" --out "$out/stone-head-detail.png" \
+  --width 1200 --height 1200 --supersample 2 --material stone --yaw 0.34 --pitch 0.06 --distance 1.75
+
+echo "== before and after remesh (coarse field, then remesh with one smoothing pass)"
+"$G" new "$tmp/remesh.gouge" --shape head --res 64 --name "Remesh test" --force
+"$G" brush "$tmp/remesh.gouge" --stroke examples/strokes/stone.json
+"$G" render "$tmp/remesh.gouge" --out "$out/remesh-before.png" \
+  --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --distance 2.35
+"$G" remesh "$tmp/remesh.gouge" --voxel-size-mm 0.4 --smooth 1
+"$G" render "$tmp/remesh.gouge" --out "$out/remesh-after.png" \
+  --width 1200 --height 1200 --supersample 2 --material clay --yaw 0.42 --pitch 0.08 --distance 2.35
+
 echo "== editor screenshot and social card"
 "$E" --screenshot "$out/editor.png" --demo stone --width 1440 --height 900
 "$E" --screenshot "$out/social-card.png" --social-card --width 1280 --height 640

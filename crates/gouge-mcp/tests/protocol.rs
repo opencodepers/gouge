@@ -108,6 +108,8 @@ fn tools_list_covers_the_documented_tools() {
         "export_mesh",
         "render_viewport",
         "list_brushes",
+        "history",
+        "set_history_budget",
     ] {
         assert!(names.contains(&required), "missing tool {required}");
     }
@@ -425,4 +427,93 @@ fn same_script_gives_same_result() {
         "exported OBJ bytes must be deterministic"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v02_remesh_options_and_history_tools() {
+    let mut server = Server::new();
+    call_ok(
+        &mut server,
+        "create_document",
+        json!({"shape": "sphere", "res": 20}),
+    );
+    let stroke = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "draw", "points": [[0.25, 0.08, 0.3], [0.32, 0.1, 0.3]], "radius": 0.09, "strength": 0.8}),
+    );
+    assert_eq!(stroke["undo_depth"], 1);
+
+    let h = call_ok(&mut server, "history", json!({}));
+    assert_eq!(h["undo_depth"], 1);
+    assert_eq!(h["next_undo"], "draw");
+    let hb = h["history_bytes"].as_u64().unwrap();
+    assert!(hb > 0, "stroke history must be counted");
+    assert!(h["history_budget_bytes"].as_u64().unwrap() >= 65536);
+
+    // Remesh by voxel size in millimetres, with one smoothing pass.
+    let r = call_ok(
+        &mut server,
+        "remesh",
+        json!({"voxel_size_mm": 4.0, "smooth": 1}),
+    );
+    assert_eq!(r["remesh"]["new_res"], 25.0);
+    assert_eq!(r["remesh"]["smooth_passes"], 1);
+    assert!((r["remesh"]["voxel_size_mm"].as_f64().unwrap() - 4.0).abs() < 1e-4);
+    assert!(r["history_bytes"].as_u64().unwrap() > hb);
+
+    let info = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(info["resolution"], 25.0);
+    assert!((info["voxel_size_mm"].as_f64().unwrap() - 4.0).abs() < 1e-4);
+    assert_eq!(info["mm_per_unit"], 100.0);
+    assert!(info["threads"].as_u64().unwrap() >= 1);
+    assert_eq!(info["undo_depth"], 2);
+
+    // A small history budget drops old entries at once and always keeps the newest one.
+    let b = call_ok(&mut server, "set_history_budget", json!({"bytes": 65536}));
+    assert_eq!(b["history_budget_bytes"], 65536);
+    assert_eq!(
+        b["undo_depth"], 1,
+        "old stroke entry is trimmed, remesh entry is kept"
+    );
+    assert!(b["history_bytes"].as_u64().unwrap() > 0);
+    let info = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(info["history_budget_bytes"], 65536);
+
+    // res and voxel_size_mm that disagree are an error; neither is an error too.
+    let msg = call_err(
+        &mut server,
+        "remesh",
+        json!({"res": 50, "voxel_size_mm": 1.0}),
+    );
+    assert!(msg.contains("disagree"), "{msg}");
+    let msg = call_err(&mut server, "set_history_budget", json!({}));
+    assert!(msg.contains("bytes"), "{msg}");
+
+    // Undo the remesh; the resolution and voxel size come back. The trimmed stroke is gone.
+    call_ok(&mut server, "undo", json!({}));
+    let info = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(info["resolution"], 20.0);
+    assert_eq!(info["undo_depth"], 0);
+    assert_eq!(info["redo_depth"], 1);
+    call_ok(&mut server, "redo", json!({}));
+    let info = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(info["resolution"], 25.0);
+
+    // Tools stay deterministic across runs with the same arguments.
+    let mut s1 = Server::new();
+    let mut s2 = Server::new();
+    for s in [&mut s1, &mut s2] {
+        call_ok(s, "create_document", json!({"shape": "sphere", "res": 20}));
+        call_ok(
+            s,
+            "apply_stroke",
+            json!({"brush": "draw", "points": [[0.25, 0.08, 0.3]], "radius": 0.09, "strength": 0.8}),
+        );
+        call_ok(s, "remesh", json!({"voxel_size_mm": 4.0}));
+    }
+    assert_eq!(
+        call_ok(&mut s1, "sculpt_info", json!({}))["triangles"],
+        call_ok(&mut s2, "sculpt_info", json!({}))["triangles"]
+    );
 }

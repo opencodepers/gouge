@@ -9,13 +9,16 @@ use eframe::egui::{
 };
 use glam::Vec3;
 use gouge_core::brush::BrushKind;
-use gouge_core::doc::SculptDoc;
+use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::{
     build_shape, load_doc, save_doc, voxelize_mesh, BrushParams, Falloff, SHAPE_NAMES,
 };
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const BRUSHES: [(BrushKind, &str, &str); 8] = [
     (BrushKind::Draw, "brush", "Draw: build material up"),
@@ -80,27 +83,72 @@ pub enum StatusKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Dialog {
     New,
-    Open,
-    SaveAs,
-    ImportObj,
-    ExportObj,
-    ExportPly,
 }
 
 struct StrokeDrag {
-    snapshot: SculptDoc,
-    params: BrushParams,
+    session: StrokeSession,
     points: Vec<Vec3>,
     start_hit: Vec3,
     plane_n: Vec3,
     current: Vec3,
     grab: bool,
+    blocks: usize,
+}
+
+struct ExtractRequest {
+    generation: u64,
+    volume: gouge_core::Volume,
+}
+
+struct ExtractDone {
+    generation: u64,
+    mesh: Mesh,
+    ms: f64,
+}
+
+/// Mesh extraction worker. The UI thread sends the edited volume and keeps drawing; the worker
+/// extracts the triangle mesh and sends it back when it is done.
+struct Extractor {
+    tx: Sender<ExtractRequest>,
+    rx: Receiver<ExtractDone>,
+}
+
+impl Extractor {
+    fn spawn() -> Self {
+        let (tx, req_rx) = mpsc::channel::<ExtractRequest>();
+        let (done_tx, rx) = mpsc::channel::<ExtractDone>();
+        thread::Builder::new()
+            .name("gouge-extract".to_owned())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let t = Instant::now();
+                    let mesh = gouge_mesh::extract_mesh(&req.volume);
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    if done_tx
+                        .send(ExtractDone {
+                            generation: req.generation,
+                            mesh,
+                            ms,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn mesh extraction worker");
+        Self { tx, rx }
+    }
 }
 
 pub struct EditorApp {
     doc: Option<SculptDoc>,
     mesh: Option<Mesh>,
     mesh_key: u64,
+    extractor: Extractor,
+    mesh_generation: u64,
+    extracting: Option<u64>,
+    last_extract_ms: Option<f64>,
     renderer: Option<Result<Renderer, String>>,
     camera: Camera,
     viewport_tex: Option<TextureHandle>,
@@ -118,9 +166,13 @@ pub struct EditorApp {
     status: String,
     status_kind: StatusKind,
     dialog: Option<Dialog>,
-    dialog_path: String,
     new_shape: usize,
     new_res: f32,
+    remesh_unit_mm: bool,
+    remesh_mm: f32,
+    remesh_smooth: u32,
+    last_remesh: Option<String>,
+    smoke_deadline: Option<Instant>,
     drag: Option<StrokeDrag>,
     cursor_world: Option<Vec3>,
     adapter_desc: Option<String>,
@@ -138,6 +190,10 @@ impl EditorApp {
             doc: None,
             mesh: None,
             mesh_key: 0,
+            extractor: Extractor::spawn(),
+            mesh_generation: 0,
+            extracting: None,
+            last_extract_ms: None,
             renderer: None,
             camera: Camera::default(),
             viewport_tex: None,
@@ -155,9 +211,13 @@ impl EditorApp {
             status: "Ready. Create a sculpt or open a .gouge file.".to_owned(),
             status_kind: StatusKind::Info,
             dialog: None,
-            dialog_path: String::new(),
             new_shape: 3,
             new_res: 192.0,
+            remesh_unit_mm: false,
+            remesh_mm: 100.0 / 192.0,
+            remesh_smooth: 0,
+            last_remesh: None,
+            smoke_deadline: None,
             drag: None,
             cursor_world: None,
             adapter_desc: None,
@@ -169,27 +229,105 @@ impl EditorApp {
         self.status = text.into();
     }
 
-    fn rebuild_mesh(&mut self) {
+    /// Send the current volume to the extraction worker. The UI keeps running; the new mesh is
+    /// installed when the worker finishes.
+    fn request_mesh(&mut self) {
         if let Some(doc) = &self.doc {
-            let mesh = gouge_mesh::extract_mesh(&doc.volume);
-            self.mesh = Some(mesh);
-            self.mesh_key = self.mesh_key.wrapping_add(1);
+            self.mesh_generation = self.mesh_generation.wrapping_add(1);
+            let generation = self.mesh_generation;
+            self.extracting = Some(generation);
+            let _ = self.extractor.tx.send(ExtractRequest {
+                generation,
+                volume: doc.volume.clone(),
+            });
             self.viewport_dirty = true;
         } else {
             self.mesh = None;
+            self.extracting = None;
         }
     }
 
-    fn fit_camera(&mut self) {
-        if let Some(mesh) = &self.mesh {
-            if let Some((lo, hi)) = mesh.bounds() {
-                let aspect = if self.viewport_px[1] > 0 {
-                    self.viewport_px[0] as f32 / self.viewport_px[1] as f32
-                } else {
-                    1.2
-                };
-                self.camera.fit_bounds(lo, hi, aspect);
+    fn install_mesh(&mut self, done: ExtractDone) {
+        self.mesh = Some(done.mesh);
+        self.mesh_key = self.mesh_key.wrapping_add(1);
+        self.extracting = None;
+        self.last_extract_ms = Some(done.ms);
+        self.viewport_dirty = true;
+    }
+
+    fn poll_mesh(&mut self) {
+        while let Ok(done) = self.extractor.rx.try_recv() {
+            if Some(done.generation) == self.extracting && done.generation == self.mesh_generation {
+                self.install_mesh(done);
             }
+        }
+    }
+
+    /// Block until the current extraction is installed (used by screenshots and tests).
+    pub fn wait_for_mesh(&mut self) {
+        while let Some(wanted) = self.extracting {
+            match self.extractor.rx.recv() {
+                Ok(done) => {
+                    if done.generation == wanted {
+                        self.install_mesh(done);
+                    }
+                }
+                Err(_) => {
+                    self.extracting = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// True while the extraction worker is producing a fresh mesh.
+    pub fn is_extracting(&self) -> bool {
+        self.extracting.is_some()
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.mesh.as_ref().map(|m| m.triangle_count()).unwrap_or(0)
+    }
+
+    pub fn doc_name(&self) -> Option<&str> {
+        self.doc.as_ref().map(|d| d.name.as_str())
+    }
+
+    pub fn has_document(&self) -> bool {
+        self.doc.is_some()
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.doc.as_ref().map(|d| d.undo_depth()).unwrap_or(0)
+    }
+
+    pub fn history_bytes(&self) -> usize {
+        self.doc.as_ref().map(|d| d.history_bytes()).unwrap_or(0)
+    }
+
+    pub fn status_text(&self) -> &str {
+        &self.status
+    }
+
+    /// Ask the windowed editor to close itself after `seconds`. Used by `--smoke-test` in CI.
+    pub fn set_smoke_exit(&mut self, seconds: f32) {
+        self.smoke_deadline = Some(Instant::now() + Duration::from_secs_f32(seconds.max(0.1)));
+    }
+
+    fn fit_camera(&mut self) {
+        let bounds = self.mesh.as_ref().and_then(|m| m.bounds()).or_else(|| {
+            self.doc
+                .as_ref()
+                .and_then(|d| d.volume.bounds())
+                .map(|(a, b)| (a.to_array(), b.to_array()))
+        });
+        if let Some((lo, hi)) = bounds {
+            let aspect = if self.viewport_px[1] > 0 {
+                self.viewport_px[0] as f32 / self.viewport_px[1] as f32
+            } else {
+                1.2
+            };
+            self.camera.fit_bounds(lo, hi, aspect);
         }
     }
 
@@ -201,8 +339,9 @@ impl EditorApp {
         self.doc = Some(doc);
         self.path = path;
         self.drag = None;
-        self.rebuild_mesh();
+        self.last_remesh = None;
         self.fit_camera();
+        self.request_mesh();
         self.set_status(StatusKind::Good, message);
     }
 
@@ -277,6 +416,9 @@ impl EditorApp {
     }
 
     fn export_mesh(&mut self, path: &str, format: &str) {
+        if self.extracting.is_some() {
+            self.wait_for_mesh();
+        }
         let Some(mesh) = &self.mesh else {
             self.set_status(
                 StatusKind::Warn,
@@ -307,7 +449,7 @@ impl EditorApp {
         let Some(doc) = &mut self.doc else { return };
         match doc.undo() {
             Some(label) => {
-                self.rebuild_mesh();
+                self.request_mesh();
                 self.set_status(StatusKind::Info, format!("Undid {label}."));
             }
             None => self.set_status(StatusKind::Warn, "Nothing to undo."),
@@ -318,7 +460,7 @@ impl EditorApp {
         let Some(doc) = &mut self.doc else { return };
         match doc.redo() {
             Some(label) => {
-                self.rebuild_mesh();
+                self.request_mesh();
                 self.set_status(StatusKind::Info, format!("Redid {label}."));
             }
             None => self.set_status(StatusKind::Warn, "Nothing to redo."),
@@ -333,21 +475,145 @@ impl EditorApp {
             );
             return;
         };
-        let target = self.remesh_res.round().clamp(24.0, 2048.0);
-        let t = std::time::Instant::now();
-        match doc.remesh(target) {
+        let opts = if self.remesh_unit_mm {
+            RemeshOptions {
+                res: None,
+                voxel_size_mm: Some(self.remesh_mm.clamp(0.2, 5.0)),
+                smooth: self.remesh_smooth,
+            }
+        } else {
+            RemeshOptions {
+                res: Some(self.remesh_res.round().clamp(20.0, 1024.0)),
+                voxel_size_mm: None,
+                smooth: self.remesh_smooth,
+            }
+        };
+        let t = Instant::now();
+        match doc.remesh_with(&opts) {
             Ok(stats) => {
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
-                self.rebuild_mesh();
-                self.set_status(
-                    StatusKind::Good,
-                    format!(
-                        "Remeshed {:.0} -> {:.0} voxels per unit in {ms:.0} ms ({} active blocks).",
-                        stats.old_res, stats.new_res, stats.new_active_blocks
-                    ),
+                self.remesh_res = stats.new_res;
+                self.remesh_mm = stats.voxel_size_mm;
+                let summary = format!(
+                    "{:.0} -> {:.0} v/unit (voxel {:.3} mm), {} blocks, {:.1} MiB, {:.0} ms",
+                    stats.old_res,
+                    stats.new_res,
+                    stats.voxel_size_mm,
+                    stats.new_active_blocks,
+                    stats.memory_bytes as f64 / 1048576.0,
+                    ms
                 );
+                self.last_remesh = Some(summary.clone());
+                self.request_mesh();
+                self.set_status(StatusKind::Good, format!("Remeshed {summary}."));
             }
             Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    // ---------------------------------------------------------------- native dialogs
+
+    fn native_open_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Gouge document", &["gouge"])
+            .set_title("Open Gouge document")
+            .pick_file()
+        {
+            let s = path.display().to_string();
+            self.open_document(&s);
+        }
+    }
+
+    fn native_save_dialog(&mut self) {
+        if self.doc.is_none() {
+            self.set_status(StatusKind::Warn, "Nothing to save. Create a sculpt first.");
+            return;
+        }
+        if let Some(mut path) = rfd::FileDialog::new()
+            .add_filter("Gouge document", &["gouge"])
+            .set_title("Save Gouge document")
+            .set_file_name("sculpt.gouge")
+            .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension("gouge");
+            }
+            let s = path.display().to_string();
+            self.save_document(&s);
+        }
+    }
+
+    fn native_import_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Wavefront OBJ", &["obj"])
+            .set_title("Import OBJ mesh")
+            .pick_file()
+        {
+            let res = self.remesh_res.round();
+            let s = path.display().to_string();
+            self.import_obj(&s, res);
+        }
+    }
+
+    fn native_export_dialog(&mut self, format: &str) {
+        if self.doc.is_none() {
+            self.set_status(
+                StatusKind::Warn,
+                "Nothing to export. Create a sculpt first.",
+            );
+            return;
+        }
+        let (name, filter, title) = if format == "ply" {
+            ("sculpt.ply", "Binary PLY", "Export PLY mesh")
+        } else {
+            ("sculpt.obj", "Wavefront OBJ", "Export OBJ mesh")
+        };
+        if let Some(mut path) = rfd::FileDialog::new()
+            .add_filter(filter, &[format])
+            .set_title(title)
+            .set_file_name(name)
+            .save_file()
+        {
+            if path.extension().is_none() {
+                path.set_extension(format);
+            }
+            let s = path.display().to_string();
+            self.export_mesh(&s, format);
+        }
+    }
+
+    /// Open dropped files: `.gouge` documents and `.obj` meshes. Other files are reported.
+    pub fn handle_dropped(&mut self, paths: &[PathBuf]) {
+        let mut opened = 0usize;
+        let mut imported = 0usize;
+        let mut skipped: Option<String> = None;
+        for p in paths {
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let s = p.display().to_string();
+            match ext.as_str() {
+                "gouge" => {
+                    self.open_document(&s);
+                    opened += 1;
+                }
+                "obj" => {
+                    let res = self.remesh_res.round();
+                    self.import_obj(&s, res);
+                    imported += 1;
+                }
+                _ => skipped = Some(s),
+            }
+        }
+        if opened + imported > 0 {
+            return;
+        }
+        if let Some(name) = skipped {
+            self.set_status(
+                StatusKind::Warn,
+                format!("Cannot open {name}: drop a .gouge document or an .obj mesh."),
+            );
         }
     }
 
@@ -373,7 +639,7 @@ impl EditorApp {
             .as_mut()
             .ok_or_else(|| "no document open".to_owned())?;
         let stats = doc.apply_spec(spec)?;
-        self.rebuild_mesh();
+        self.request_mesh();
         Ok(stats.len())
     }
 
@@ -455,80 +721,127 @@ impl EditorApp {
     }
 
     fn begin_stroke(&mut self, pos: Pos2, rect: Rect) {
-        let Some(doc) = &self.doc else { return };
         let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
         let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
         let aspect = rect.width() / rect.height().max(1.0);
         let (origin, dir) = self.camera.ray(u, v, aspect);
-        let Some((_, hit, _)) = doc.volume.raycast(origin, dir, 200.0) else {
+        let grab = self.brush == BrushKind::Grab;
+        let params = self.params(self.doc_symmetry());
+        let plane_n = -self.camera.forward();
+        let mut started: Option<StrokeDrag> = None;
+        let mut error: Option<String> = None;
+        let mut missed = false;
+        if let Some(doc) = &mut self.doc {
+            match doc.volume.raycast(origin, dir, 200.0) {
+                Some((_, hit, _)) => {
+                    let pts = [hit];
+                    match doc.begin_stroke(&params, &pts) {
+                        Ok(mut session) => {
+                            let blocks = doc.step_stroke(&mut session, &pts).unwrap_or(0);
+                            started = Some(StrokeDrag {
+                                session,
+                                points: vec![hit],
+                                start_hit: hit,
+                                plane_n,
+                                current: hit,
+                                grab,
+                                blocks,
+                            });
+                        }
+                        Err(e) => error = Some(e),
+                    }
+                }
+                None => missed = true,
+            }
+        }
+        if missed {
             self.set_status(StatusKind::Warn, "No surface under the cursor.");
             return;
-        };
-        let grab = self.brush == BrushKind::Grab;
-        self.drag = Some(StrokeDrag {
-            snapshot: doc.clone(),
-            params: self.params(doc.symmetry_x),
-            points: vec![hit],
-            start_hit: hit,
-            plane_n: -self.camera.forward(),
-            current: hit,
-            grab,
-        });
-        self.update_stroke(hit);
+        }
+        if let Some(e) = error {
+            self.set_status(StatusKind::Error, e);
+            return;
+        }
+        if started.is_some() {
+            self.drag = started;
+            self.request_mesh();
+        }
     }
 
     fn update_stroke(&mut self, world: Vec3) {
-        let Some(drag) = &mut self.drag else { return };
-        if drag.grab {
+        let pts = {
+            let Some(drag) = &mut self.drag else { return };
             drag.current = world;
-        } else {
-            drag.current = world;
-            let last = *drag.points.last().unwrap();
-            if (world - last).length() > self.radius * self.spacing.max(0.05) * 0.5 {
-                drag.points.push(world);
+            if !drag.grab {
+                let last = *drag.points.last().unwrap();
+                if (world - last).length() > self.radius * self.spacing.max(0.05) * 0.5 {
+                    drag.points.push(world);
+                }
             }
-        }
-        let snapshot = drag.snapshot.clone();
-        let params = drag.params.clone();
-        let points = if drag.grab {
-            vec![drag.start_hit, drag.current]
-        } else {
-            drag.points.clone()
+            if drag.grab {
+                vec![drag.start_hit, drag.current]
+            } else {
+                drag.points.clone()
+            }
         };
-        let mut doc = snapshot;
-        match doc.apply_stroke(&params, &points) {
-            Ok(_) => {
-                self.doc = Some(doc);
-                self.rebuild_mesh();
-            }
+        let result = match (&mut self.doc, &mut self.drag) {
+            (Some(doc), Some(drag)) => doc
+                .step_stroke(&mut drag.session, &pts)
+                .map(|changed| drag.blocks += changed),
+            _ => return,
+        };
+        match result {
+            Ok(_) => self.request_mesh(),
             Err(e) => self.set_status(StatusKind::Error, e),
         }
     }
 
     fn end_stroke(&mut self) {
-        if let Some(drag) = self.drag.take() {
-            if let Some(doc) = &self.doc {
-                let blocks: usize = doc.next_undo_label().map(|_| 1).unwrap_or(0);
-                let _ = blocks;
-                self.set_status(
-                    StatusKind::Info,
-                    format!(
-                        "{} stroke applied. {} triangles, {} undo steps.",
-                        self.brush,
-                        theme::fmt_count(
-                            self.mesh.as_ref().map(|m| m.triangle_count()).unwrap_or(0)
-                        ),
-                        doc.undo_depth()
-                    ),
-                );
-            }
-            let _ = drag;
+        let Some(drag) = self.drag.take() else { return };
+        let Some(doc) = &mut self.doc else { return };
+        let mut pts = drag.points;
+        if !drag.grab && (drag.current - *pts.last().unwrap()).length() > 1e-5 {
+            pts.push(drag.current);
         }
+        let stats = doc.finish_stroke(drag.session, &pts);
+        let msg = format!(
+            "{} stroke: {} dabs, {} blocks changed. Undo memory {:.1} MiB ({} steps).",
+            stats.brush,
+            stats.dabs,
+            stats.blocks_changed,
+            doc.history_bytes() as f64 / 1048576.0,
+            doc.undo_depth()
+        );
+        self.set_status(StatusKind::Info, msg);
+        self.request_mesh();
     }
 
     // ---------------------------------------------------------------- UI
 
     pub fn ui(&mut self, ctx: &egui::Context) {
+        self.poll_mesh();
+        if let Some(deadline) = self.smoke_deadline {
+            if Instant::now() >= deadline {
+                self.smoke_deadline = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.handle_dropped(&dropped);
+            self.poll_mesh();
+        }
+        if self.extracting.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         self.shortcuts(ctx);
         self.top_bar(ctx);
         self.status_bar(ctx);
@@ -560,7 +873,7 @@ impl EditorApp {
             self.dialog = Some(Dialog::New);
         }
         if open {
-            self.open_dialog(Dialog::Open);
+            self.native_open_dialog();
         }
         if save {
             match self.path.clone() {
@@ -568,29 +881,9 @@ impl EditorApp {
                     let s = p.display().to_string();
                     self.save_document(&s);
                 }
-                None => self.open_dialog(Dialog::SaveAs),
+                None => self.native_save_dialog(),
             }
         }
-    }
-
-    fn open_dialog(&mut self, dialog: Dialog) {
-        self.dialog_path = match dialog {
-            Dialog::Open => self
-                .path
-                .clone()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            Dialog::SaveAs => self
-                .path
-                .clone()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "sculpt.gouge".to_owned()),
-            Dialog::ImportObj => String::new(),
-            Dialog::ExportObj => "sculpt.obj".to_owned(),
-            Dialog::ExportPly => "sculpt.ply".to_owned(),
-            Dialog::New => String::new(),
-        };
-        self.dialog = Some(dialog);
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
@@ -656,19 +949,19 @@ impl EditorApp {
                             .on_hover_text("Export binary PLY")
                             .clicked()
                         {
-                            self.open_dialog(Dialog::ExportPly);
+                            self.native_export_dialog("ply");
                         }
                         if theme::action_button(ui, "download", "Export", false, has_doc)
                             .on_hover_text("Export OBJ mesh")
                             .clicked()
                         {
-                            self.open_dialog(Dialog::ExportObj);
+                            self.native_export_dialog("obj");
                         }
                         if theme::action_button(ui, "upload", "Import", false, true)
                             .on_hover_text("Import an OBJ mesh and voxelize it")
                             .clicked()
                         {
-                            self.open_dialog(Dialog::ImportObj);
+                            self.native_import_dialog();
                         }
                         if theme::action_button(ui, "save", "Save", false, has_doc)
                             .on_hover_text("Save the .gouge document (Ctrl+S)")
@@ -679,14 +972,14 @@ impl EditorApp {
                                     let s = p.display().to_string();
                                     self.save_document(&s);
                                 }
-                                None => self.open_dialog(Dialog::SaveAs),
+                                None => self.native_save_dialog(),
                             }
                         }
                         if theme::action_button(ui, "folder-open", "Open", false, true)
-                            .on_hover_text("Open a .gouge document (Ctrl+O)")
+                            .on_hover_text("Open a .gouge document (Ctrl+O). You can also drop a file on the window.")
                             .clicked()
                         {
-                            self.open_dialog(Dialog::Open);
+                            self.native_open_dialog();
                         }
                         if theme::action_button(ui, "file-plus", "New", false, true)
                             .on_hover_text("New sculpt from a starter shape (Ctrl+N)")
@@ -717,7 +1010,17 @@ impl EditorApp {
                     };
                     let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 3.0, color);
-                    ui.label(RichText::new(&self.status).size(11.5).color(theme::MUTED));
+                    if self.extracting.is_some() {
+                        let t = ctx.input(|i| i.time);
+                        let dots = ".".repeat(1 + (t * 3.0) as usize % 3);
+                        ui.label(
+                            RichText::new(format!("Extracting mesh{dots}"))
+                                .size(11.5)
+                                .color(theme::INFO),
+                        );
+                    } else {
+                        ui.label(RichText::new(&self.status).size(11.5).color(theme::MUTED));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(adapter) = &self.adapter_desc {
                             let short = adapter.split(" (").next().unwrap_or(adapter);
@@ -727,10 +1030,11 @@ impl EditorApp {
                             let stats = doc.volume.stats();
                             let tris = self.mesh.as_ref().map(|m| m.triangle_count()).unwrap_or(0);
                             let text = format!(
-                                "RES {:.0}   ·   {} TRIS   ·   {}",
+                                "RES {:.0}   ·   {} TRIS   ·   {}   ·   UNDO {}",
                                 stats.res,
                                 theme::fmt_count(tris),
-                                theme::fmt_bytes(stats.memory_bytes)
+                                theme::fmt_bytes(stats.memory_bytes),
+                                theme::fmt_bytes(doc.history_bytes())
                             );
                             ui.label(
                                 RichText::new(text)
@@ -923,10 +1227,91 @@ impl EditorApp {
                     ui.add_space(2.0);
                     let has_doc = self.doc.is_some();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Resolution").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Unit").size(12.0).color(theme::MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if segment_button(ui, "v / unit", !self.remesh_unit_mm).clicked() {
+                                self.remesh_unit_mm = false;
+                            }
+                            if segment_button(ui, "mm", self.remesh_unit_mm).clicked() {
+                                self.remesh_unit_mm = true;
+                                self.remesh_mm = gouge_core::doc::voxel_mm_for_res(self.remesh_res);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if self.remesh_unit_mm {
+                        let mut mm = self.remesh_mm.clamp(0.2, 5.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Voxel size").size(12.0).color(theme::MUTED));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.3} mm", mm))
+                                        .size(12.0)
+                                        .color(theme::TEXT)
+                                        .family(FontFamily::Monospace),
+                                );
+                            });
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut mm, 0.2..=5.0)
+                                    .logarithmic(true)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.remesh_mm = mm;
+                            self.remesh_res = gouge_core::doc::res_for_voxel_mm(mm);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "= {:.0} voxels per unit (1 unit = 100 mm)",
+                                self.remesh_res
+                            ))
+                            .size(11.0)
+                            .color(theme::FAINT),
+                        );
+                    } else {
+                        let mut res = self.remesh_res.clamp(20.0, 1024.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Resolution").size(12.0).color(theme::MUTED));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.0} v/unit", res))
+                                        .size(12.0)
+                                        .color(theme::TEXT)
+                                        .family(FontFamily::Monospace),
+                                );
+                            });
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut res, 20.0..=1024.0)
+                                    .logarithmic(true)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.remesh_res = res;
+                            self.remesh_mm = gouge_core::doc::voxel_mm_for_res(res);
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "= voxel size {:.3} mm",
+                                gouge_core::doc::voxel_mm_for_res(self.remesh_res)
+                            ))
+                            .size(11.0)
+                            .color(theme::FAINT),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Smooth seams").size(12.0).color(theme::MUTED));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(format!("{:.0} v/unit", self.remesh_res))
+                                RichText::new(format!("{} passes", self.remesh_smooth))
                                     .size(12.0)
                                     .color(theme::TEXT)
                                     .family(FontFamily::Monospace),
@@ -934,24 +1319,15 @@ impl EditorApp {
                         });
                     });
                     ui.add(
-                        egui::Slider::new(&mut self.remesh_res, 32.0..=1024.0)
-                            .logarithmic(true)
+                        egui::Slider::new(&mut self.remesh_smooth, 0..=3)
                             .show_value(false)
                             .trailing_fill(true),
                     );
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Voxel {:.4} units",
-                                1.0 / self.remesh_res.max(1.0)
-                            ))
-                            .size(11.0)
-                            .color(theme::FAINT),
-                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::action_button(ui, "refresh-cw", "Remesh", false, has_doc)
                                 .on_hover_text(
-                                    "Resample the volume at the new resolution. Undoable.",
+                                    "Resample the volume at the new voxel size. Undoable.",
                                 )
                                 .clicked()
                             {
@@ -961,11 +1337,20 @@ impl EditorApp {
                     });
                     ui.label(
                         RichText::new(
-                            "Keeps the shape. Detail is re-sampled at the new voxel size.",
+                            "Re-samples the field; detail below the new voxel size is lost.",
                         )
                         .size(11.0)
                         .color(theme::FAINT),
                     );
+                    if let Some(summary) = &self.last_remesh {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(summary)
+                                .size(11.0)
+                                .color(theme::MUTED)
+                                .family(FontFamily::Monospace),
+                        );
+                    }
                     ui.add_space(10.0);
                     ui.separator();
                     ui.add_space(6.0);
@@ -1010,16 +1395,29 @@ impl EditorApp {
                         let tris = self.mesh.as_ref().map(|m| m.triangle_count()).unwrap_or(0);
                         let verts = self.mesh.as_ref().map(|m| m.vertex_count()).unwrap_or(0);
                         theme::kv_row(ui, "Resolution", &format!("{:.0} v/unit", stats.res));
+                        theme::kv_row(
+                            ui,
+                            "Voxel size",
+                            &format!(
+                                "{:.3} mm ({:.4} units)",
+                                gouge_core::doc::voxel_mm_for_res(stats.res),
+                                1.0 / stats.res.max(1.0)
+                            ),
+                        );
                         theme::kv_row(ui, "Triangles", &theme::fmt_count(tris));
                         theme::kv_row(ui, "Vertices", &theme::fmt_count(verts));
                         theme::kv_row(ui, "Active blocks", &theme::fmt_count(stats.active_blocks));
                         theme::kv_row(ui, "Solid blocks", &theme::fmt_count(stats.solid_blocks));
                         theme::kv_row(ui, "Volume memory", &theme::fmt_bytes(stats.memory_bytes));
+                        theme::kv_row(ui, "Undo memory", &theme::fmt_bytes(doc.history_bytes()));
                         theme::kv_row(
                             ui,
                             "History",
                             &format!("{} / {} steps", doc.undo_depth(), doc.redo_depth()),
                         );
+                        if let Some(ms) = self.last_extract_ms {
+                            theme::kv_row(ui, "Last extract", &format!("{ms:.0} ms"));
+                        }
                     } else {
                         ui.label(
                             RichText::new("No sculpt open.")
@@ -1038,6 +1436,28 @@ impl EditorApp {
                 let avail = ui.available_size();
                 let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
+
+                // Drop hint while files hover over the window.
+                if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+                    painter.rect_filled(
+                        rect,
+                        CornerRadius::same(12),
+                        theme::alpha(theme::SURFACE, 225),
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        CornerRadius::same(12),
+                        Stroke::new(1.5_f32, theme::BRAND),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Drop a .gouge document or an .obj mesh to open it",
+                        FontId::new(15.0, FontFamily::Proportional),
+                        theme::TEXT,
+                    );
+                }
 
                 if self.doc.is_none() {
                     self.empty_state(ui, &painter, rect);
@@ -1144,6 +1564,38 @@ impl EditorApp {
                     FontId::new(11.0, FontFamily::Proportional),
                     theme::TEXT,
                 );
+
+                // Busy state: extraction runs on a worker thread while the last mesh stays visible.
+                if self.extracting.is_some() {
+                    let t = ctx.input(|i| i.time);
+                    let chip = Rect::from_min_size(
+                        Pos2::new(rect.right() - 14.0 - 172.0, rect.top() + 14.0),
+                        Vec2::new(172.0, 24.0),
+                    );
+                    painter.rect_filled(chip, CornerRadius::same(12), theme::alpha(theme::SURFACE, 215));
+                    painter.rect_stroke(
+                        chip,
+                        CornerRadius::same(12),
+                        Stroke::new(1.0_f32, theme::alpha(theme::INFO, 170)),
+                        StrokeKind::Inside,
+                    );
+                    let center = Pos2::new(chip.left() + 15.0, chip.center().y);
+                    let a0 = ((t * 1.6) % 1.0) as f32 * std::f32::consts::TAU;
+                    let arc: Vec<Pos2> = (0..=12)
+                        .map(|k| {
+                            let a = a0 + k as f32 / 12.0 * 2.2;
+                            center + Vec2::new(a.cos(), a.sin()) * 5.0
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(arc, Stroke::new(1.6_f32, theme::INFO)));
+                    painter.text(
+                        Pos2::new(chip.left() + 27.0, chip.center().y),
+                        Align2::LEFT_CENTER,
+                        "Extracting mesh",
+                        FontId::new(11.0, FontFamily::Proportional),
+                        theme::TEXT,
+                    );
+                }
 
                 if dragging {
                     ctx.set_cursor_icon(CursorIcon::Crosshair);
@@ -1269,28 +1721,20 @@ impl EditorApp {
         painter.text(
             r.center(),
             Align2::CENTER_CENTER,
-            "or open an existing .gouge file  (Ctrl+O)",
+            "or open a .gouge file  (Ctrl+O), or drop one here",
             FontId::new(12.0, FontFamily::Proportional),
             col,
         );
         if response.clicked() {
-            self.open_dialog(Dialog::Open);
+            self.native_open_dialog();
         }
     }
 
     fn dialog_window(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.dialog else { return };
-        let title = match dialog {
-            Dialog::New => "New sculpt",
-            Dialog::Open => "Open document",
-            Dialog::SaveAs => "Save document as",
-            Dialog::ImportObj => "Import OBJ mesh",
-            Dialog::ExportObj => "Export OBJ mesh",
-            Dialog::ExportPly => "Export PLY mesh",
-        };
         let mut close = false;
         let mut confirm = false;
-        egui::Window::new(title)
+        egui::Window::new("New sculpt")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1303,151 +1747,67 @@ impl EditorApp {
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(18)),
             )
-            .show(ctx, |ui| {
-                match dialog {
-                    Dialog::New => {
-                        ui.label(
-                            RichText::new("Starter shape")
-                                .size(12.0)
-                                .color(theme::MUTED),
-                        );
-                        ui.horizontal(|ui| {
-                            for (i, shape) in SHAPE_NAMES.iter().enumerate() {
-                                if segment_button(ui, &capitalize(shape), self.new_shape == i)
-                                    .clicked()
-                                {
-                                    self.new_shape = i;
-                                }
+            .show(ctx, |ui| match dialog {
+                Dialog::New => {
+                    ui.label(
+                        RichText::new("Starter shape")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        for (i, shape) in SHAPE_NAMES.iter().enumerate() {
+                            if segment_button(ui, &capitalize(shape), self.new_shape == i).clicked()
+                            {
+                                self.new_shape = i;
                             }
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Resolution").size(12.0).color(theme::MUTED));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{:.0} voxels per unit", self.new_res))
-                                        .size(12.0)
-                                        .color(theme::TEXT)
-                                        .family(FontFamily::Monospace),
-                                );
-                            });
-                        });
-                        ui.add(
-                            egui::Slider::new(&mut self.new_res, 48.0..=768.0)
-                                .logarithmic(true)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Higher resolution gives more polygons and uses more memory.",
-                            )
-                            .size(11.0)
-                            .color(theme::FAINT),
-                        );
-                    }
-                    _ => {
-                        let hint = match dialog {
-                            Dialog::Open => "Path to a .gouge document",
-                            Dialog::SaveAs => "Where to save the .gouge document",
-                            Dialog::ImportObj => "Path to a Wavefront OBJ file",
-                            Dialog::ExportObj => "Where to write the OBJ mesh",
-                            Dialog::ExportPly => "Where to write the PLY mesh",
-                            Dialog::New => "",
-                        };
-                        ui.label(RichText::new(hint).size(12.0).color(theme::MUTED));
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut self.dialog_path)
-                                .desired_width(f32::INFINITY)
-                                .font(FontId::new(12.5, FontFamily::Monospace))
-                                .hint_text("path/to/file"),
-                        );
-                        if dialog == Dialog::ImportObj {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Voxelized at {:.0} voxels per unit (the remesh resolution).",
-                                    self.remesh_res
-                                ))
-                                .size(11.0)
-                                .color(theme::FAINT),
-                            );
-                        }
-                        edit.request_focus();
-                    }
-                }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = match dialog {
-                            Dialog::New => "Create",
-                            Dialog::SaveAs => "Save",
-                            Dialog::ImportObj => "Import",
-                            Dialog::ExportObj | Dialog::ExportPly => "Export",
-                            Dialog::Open => "Open",
-                        };
-                        let primary = theme::action_button(ui, "check", label, true, true);
-                        if primary.clicked() {
-                            confirm = true;
-                        }
-                        if theme::action_button(ui, "x", "Cancel", false, true).clicked() {
-                            close = true;
                         }
                     });
-                });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Resolution").size(12.0).color(theme::MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.0} voxels per unit", self.new_res))
+                                    .size(12.0)
+                                    .color(theme::TEXT)
+                                    .family(FontFamily::Monospace),
+                            );
+                        });
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut self.new_res, 48.0..=768.0)
+                            .logarithmic(true)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Higher resolution gives more polygons and uses more memory.",
+                        )
+                        .size(11.0)
+                        .color(theme::FAINT),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::action_button(ui, "check", "Create", true, true).clicked() {
+                                confirm = true;
+                            }
+                            if theme::action_button(ui, "x", "Cancel", false, true).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                }
             });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;
         }
         if confirm {
-            let path = self.dialog_path.trim().to_owned();
-            match dialog {
-                Dialog::New => {
-                    let shape = SHAPE_NAMES[self.new_shape.min(SHAPE_NAMES.len() - 1)];
-                    let res = self.new_res;
-                    self.create_document(shape, res);
-                    close = true;
-                }
-                Dialog::Open => {
-                    if path.is_empty() {
-                        self.set_status(StatusKind::Warn, "Enter a path to open.");
-                    } else {
-                        self.open_document(&path);
-                        close = true;
-                    }
-                }
-                Dialog::SaveAs => {
-                    if path.is_empty() {
-                        self.set_status(StatusKind::Warn, "Enter a path to save.");
-                    } else if self.save_document(&path) {
-                        close = true;
-                    }
-                }
-                Dialog::ImportObj => {
-                    if path.is_empty() {
-                        self.set_status(StatusKind::Warn, "Enter an OBJ path to import.");
-                    } else {
-                        let res = self.remesh_res.round();
-                        self.import_obj(&path, res);
-                        close = true;
-                    }
-                }
-                Dialog::ExportObj => {
-                    if path.is_empty() {
-                        self.set_status(StatusKind::Warn, "Enter a path to export.");
-                    } else {
-                        self.export_mesh(&path, "obj");
-                        close = true;
-                    }
-                }
-                Dialog::ExportPly => {
-                    if path.is_empty() {
-                        self.set_status(StatusKind::Warn, "Enter a path to export.");
-                    } else {
-                        self.export_mesh(&path, "ply");
-                        close = true;
-                    }
-                }
-            }
+            let shape = SHAPE_NAMES[self.new_shape.min(SHAPE_NAMES.len() - 1)];
+            let res = self.new_res;
+            self.create_document(shape, res);
+            close = true;
         }
         if close {
             self.dialog = None;

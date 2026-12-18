@@ -441,156 +441,191 @@ const EDGES: [(usize, usize); 12] = [
     (3, 7),
 ];
 
+/// Cells of one active block found by pass 1.
+struct BlockCells {
+    bits: [u64; 8],
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+}
+
+/// Pass 1 for a single block: one vertex per sign-changing cell.
+fn block_cells(
+    vol: &Volume,
+    b: BCoord,
+    own: &[f32; gouge_core::BLOCK_POINTS],
+    apron: &mut [f32; APN],
+    out: &mut BlockCells,
+) {
+    load_apron(vol, b, own, apron);
+    for cx in 0..8i32 {
+        for cy in 0..8i32 {
+            for cz in 0..8i32 {
+                let mut inside = 0u8;
+                for corner in 0..8usize {
+                    let dx = (corner & 1) as i32;
+                    let dy = ((corner >> 1) & 1) as i32;
+                    let dz = ((corner >> 2) & 1) as i32;
+                    if apron[ai(cx + 1 + dx, cy + 1 + dy, cz + 1 + dz)] < 0.0 {
+                        inside |= 1 << corner;
+                    }
+                }
+                if inside == 0 || inside == 0xff {
+                    continue;
+                }
+                let c = Vec3::new(cx as f32, cy as f32, cz as f32);
+                let mut m = [[0.0f32; 3]; 3];
+                let mut rhs = Vec3::ZERO;
+                let mut mass = Vec3::ZERO;
+                let mut nsum = Vec3::ZERO;
+                let mut count = 0.0f32;
+                for &(ca, cb) in EDGES.iter() {
+                    let ia = (
+                        (ca & 1) as i32,
+                        ((ca >> 1) & 1) as i32,
+                        ((ca >> 2) & 1) as i32,
+                    );
+                    let ib = (
+                        (cb & 1) as i32,
+                        ((cb >> 1) & 1) as i32,
+                        ((cb >> 2) & 1) as i32,
+                    );
+                    let va = apron[ai(cx + 1 + ia.0, cy + 1 + ia.1, cz + 1 + ia.2)];
+                    let vb = apron[ai(cx + 1 + ib.0, cy + 1 + ib.1, cz + 1 + ib.2)];
+                    if (va < 0.0) == (vb < 0.0) {
+                        continue;
+                    }
+                    let denom = va - vb;
+                    let t = if denom.abs() > 1e-12 {
+                        (va / denom).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let pa = c + Vec3::new(ia.0 as f32, ia.1 as f32, ia.2 as f32);
+                    let pb = c + Vec3::new(ib.0 as f32, ib.1 as f32, ib.2 as f32);
+                    let p = pa + (pb - pa) * t;
+                    let ga = apron_grad(apron, cx + 1 + ia.0, cy + 1 + ia.1, cz + 1 + ia.2);
+                    let gb = apron_grad(apron, cx + 1 + ib.0, cy + 1 + ib.1, cz + 1 + ib.2);
+                    let mut n = ga + (gb - ga) * t;
+                    if n.length_squared() < 1e-10 {
+                        n = pb - pa;
+                    }
+                    if n.length_squared() < 1e-10 {
+                        n = Vec3::Y;
+                    }
+                    let n = n.normalize();
+                    let d = n.dot(p);
+                    m[0][0] += n.x * n.x;
+                    m[0][1] += n.x * n.y;
+                    m[0][2] += n.x * n.z;
+                    m[1][1] += n.y * n.y;
+                    m[1][2] += n.y * n.z;
+                    m[2][2] += n.z * n.z;
+                    rhs += n * d;
+                    mass += p;
+                    nsum += n;
+                    count += 1.0;
+                }
+                if count == 0.0 {
+                    continue;
+                }
+                let mass = mass / count;
+                m[1][0] = m[0][1];
+                m[2][0] = m[0][2];
+                m[2][1] = m[1][2];
+                let lambda = 0.02 * count;
+                m[0][0] += lambda;
+                m[1][1] += lambda;
+                m[2][2] += lambda;
+                let rhs = rhs + mass * lambda;
+                let v = solve3(m, rhs.to_array())
+                    .map(Vec3::from_array)
+                    .unwrap_or(mass);
+                // Keep the vertex inside its cell.
+                let v = Vec3::new(
+                    v.x.clamp(c.x, c.x + 1.0),
+                    v.y.clamp(c.y, c.y + 1.0),
+                    v.z.clamp(c.z, c.z + 1.0),
+                );
+                // Smooth normal: interpolated field gradient at the vertex.
+                let x0 = (v.x.floor() as i32).clamp(0, 7);
+                let y0 = (v.y.floor() as i32).clamp(0, 7);
+                let z0 = (v.z.floor() as i32).clamp(0, 7);
+                let f = v - Vec3::new(x0 as f32, y0 as f32, z0 as f32);
+                let mut nrm = Vec3::ZERO;
+                for (dx, dy, dz, w) in [
+                    (0, 0, 0, (1.0 - f.x) * (1.0 - f.y) * (1.0 - f.z)),
+                    (1, 0, 0, f.x * (1.0 - f.y) * (1.0 - f.z)),
+                    (0, 1, 0, (1.0 - f.x) * f.y * (1.0 - f.z)),
+                    (1, 1, 0, f.x * f.y * (1.0 - f.z)),
+                    (0, 0, 1, (1.0 - f.x) * (1.0 - f.y) * f.z),
+                    (1, 0, 1, f.x * (1.0 - f.y) * f.z),
+                    (0, 1, 1, (1.0 - f.x) * f.y * f.z),
+                    (1, 1, 1, f.x * f.y * f.z),
+                ] {
+                    nrm += apron_grad(apron, x0 + 1 + dx, y0 + 1 + dy, z0 + 1 + dz) * w;
+                }
+                let nrm = if nrm.length_squared() > 1e-10 {
+                    nrm.normalize()
+                } else if nsum.length_squared() > 1e-10 {
+                    nsum.normalize()
+                } else {
+                    Vec3::Y
+                };
+                let g = Vec3::new(
+                    (b[0] * BLOCK) as f32 + v.x,
+                    (b[1] * BLOCK) as f32 + v.y,
+                    (b[2] * BLOCK) as f32 + v.z,
+                );
+                let w = vol.grid_to_world(g);
+                out.positions.push([w.x, w.y, w.z]);
+                out.normals.push([nrm.x, nrm.y, nrm.z]);
+                let idx = cell_index(cx, cy, cz);
+                out.bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+    }
+}
+
 /// Extract a triangle mesh from the volume with dual contouring.
 ///
 /// Every cell that straddles the surface gets one vertex placed by a regularised plane fit
 /// (QEF) over its edge crossings. Every sign-changing grid edge joins the four surrounding cell
 /// vertices into a quad, emitted as two triangles with outward winding.
+///
+/// Both passes run per block and are split across worker threads (`gouge_core::threads`).
+/// Vertices and triangles are combined in block order, so the output is identical for any
+/// thread count and identical to the v0.1.0 serial extraction.
 pub fn extract_mesh(vol: &Volume) -> Mesh {
     let coords = vol.active_coords();
     let nblocks = coords.len();
-    let mut masks: Vec<[u64; 8]> = vec![[0u64; 8]; nblocks];
-    let mut bases: Vec<u32> = vec![0u32; nblocks];
+
+    // Pass 1: one vertex per sign-changing cell, in parallel per block.
+    let parts: Vec<BlockCells> = gouge_core::threads::map_chunks(&coords, |chunk| {
+        let mut apron = [0.0f32; APN];
+        chunk
+            .iter()
+            .map(|&b| {
+                let mut cells = BlockCells {
+                    bits: [0u64; 8],
+                    positions: Vec::new(),
+                    normals: Vec::new(),
+                };
+                if let Some(own) = vol.active_block(b) {
+                    block_cells(vol, b, own, &mut apron, &mut cells);
+                }
+                cells
+            })
+            .collect()
+    });
+    let mut masks: Vec<[u64; 8]> = Vec::with_capacity(nblocks);
+    let mut bases: Vec<u32> = Vec::with_capacity(nblocks);
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut apron = [0.0f32; APN];
-
-    // Pass 1: one vertex per sign-changing cell.
-    for (bi, &b) in coords.iter().enumerate() {
-        bases[bi] = positions.len() as u32;
-        let Some(own) = vol.active_block(b) else {
-            continue;
-        };
-        load_apron(vol, b, own, &mut apron);
-        let mut bits = [0u64; 8];
-        for cx in 0..8i32 {
-            for cy in 0..8i32 {
-                for cz in 0..8i32 {
-                    let mut inside = 0u8;
-                    for corner in 0..8usize {
-                        let dx = (corner & 1) as i32;
-                        let dy = ((corner >> 1) & 1) as i32;
-                        let dz = ((corner >> 2) & 1) as i32;
-                        if apron[ai(cx + 1 + dx, cy + 1 + dy, cz + 1 + dz)] < 0.0 {
-                            inside |= 1 << corner;
-                        }
-                    }
-                    if inside == 0 || inside == 0xff {
-                        continue;
-                    }
-                    let c = Vec3::new(cx as f32, cy as f32, cz as f32);
-                    let mut m = [[0.0f32; 3]; 3];
-                    let mut rhs = Vec3::ZERO;
-                    let mut mass = Vec3::ZERO;
-                    let mut nsum = Vec3::ZERO;
-                    let mut count = 0.0f32;
-                    for &(ca, cb) in EDGES.iter() {
-                        let ia = (
-                            (ca & 1) as i32,
-                            ((ca >> 1) & 1) as i32,
-                            ((ca >> 2) & 1) as i32,
-                        );
-                        let ib = (
-                            (cb & 1) as i32,
-                            ((cb >> 1) & 1) as i32,
-                            ((cb >> 2) & 1) as i32,
-                        );
-                        let va = apron[ai(cx + 1 + ia.0, cy + 1 + ia.1, cz + 1 + ia.2)];
-                        let vb = apron[ai(cx + 1 + ib.0, cy + 1 + ib.1, cz + 1 + ib.2)];
-                        if (va < 0.0) == (vb < 0.0) {
-                            continue;
-                        }
-                        let denom = va - vb;
-                        let t = if denom.abs() > 1e-12 {
-                            (va / denom).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
-                        let pa = c + Vec3::new(ia.0 as f32, ia.1 as f32, ia.2 as f32);
-                        let pb = c + Vec3::new(ib.0 as f32, ib.1 as f32, ib.2 as f32);
-                        let p = pa + (pb - pa) * t;
-                        let ga = apron_grad(&apron, cx + 1 + ia.0, cy + 1 + ia.1, cz + 1 + ia.2);
-                        let gb = apron_grad(&apron, cx + 1 + ib.0, cy + 1 + ib.1, cz + 1 + ib.2);
-                        let mut n = ga + (gb - ga) * t;
-                        if n.length_squared() < 1e-10 {
-                            n = pb - pa;
-                        }
-                        if n.length_squared() < 1e-10 {
-                            n = Vec3::Y;
-                        }
-                        let n = n.normalize();
-                        let d = n.dot(p);
-                        m[0][0] += n.x * n.x;
-                        m[0][1] += n.x * n.y;
-                        m[0][2] += n.x * n.z;
-                        m[1][1] += n.y * n.y;
-                        m[1][2] += n.y * n.z;
-                        m[2][2] += n.z * n.z;
-                        rhs += n * d;
-                        mass += p;
-                        nsum += n;
-                        count += 1.0;
-                    }
-                    if count == 0.0 {
-                        continue;
-                    }
-                    let mass = mass / count;
-                    m[1][0] = m[0][1];
-                    m[2][0] = m[0][2];
-                    m[2][1] = m[1][2];
-                    let lambda = 0.02 * count;
-                    m[0][0] += lambda;
-                    m[1][1] += lambda;
-                    m[2][2] += lambda;
-                    let rhs = rhs + mass * lambda;
-                    let v = solve3(m, rhs.to_array())
-                        .map(Vec3::from_array)
-                        .unwrap_or(mass);
-                    // Keep the vertex inside its cell.
-                    let v = Vec3::new(
-                        v.x.clamp(c.x, c.x + 1.0),
-                        v.y.clamp(c.y, c.y + 1.0),
-                        v.z.clamp(c.z, c.z + 1.0),
-                    );
-                    // Smooth normal: interpolated field gradient at the vertex.
-                    let x0 = (v.x.floor() as i32).clamp(0, 7);
-                    let y0 = (v.y.floor() as i32).clamp(0, 7);
-                    let z0 = (v.z.floor() as i32).clamp(0, 7);
-                    let f = v - Vec3::new(x0 as f32, y0 as f32, z0 as f32);
-                    let mut nrm = Vec3::ZERO;
-                    for (dx, dy, dz, w) in [
-                        (0, 0, 0, (1.0 - f.x) * (1.0 - f.y) * (1.0 - f.z)),
-                        (1, 0, 0, f.x * (1.0 - f.y) * (1.0 - f.z)),
-                        (0, 1, 0, (1.0 - f.x) * f.y * (1.0 - f.z)),
-                        (1, 1, 0, f.x * f.y * (1.0 - f.z)),
-                        (0, 0, 1, (1.0 - f.x) * (1.0 - f.y) * f.z),
-                        (1, 0, 1, f.x * (1.0 - f.y) * f.z),
-                        (0, 1, 1, (1.0 - f.x) * f.y * f.z),
-                        (1, 1, 1, f.x * f.y * f.z),
-                    ] {
-                        nrm += apron_grad(&apron, x0 + 1 + dx, y0 + 1 + dy, z0 + 1 + dz) * w;
-                    }
-                    let nrm = if nrm.length_squared() > 1e-10 {
-                        nrm.normalize()
-                    } else if nsum.length_squared() > 1e-10 {
-                        nsum.normalize()
-                    } else {
-                        Vec3::Y
-                    };
-                    let g = Vec3::new(
-                        (b[0] * BLOCK) as f32 + v.x,
-                        (b[1] * BLOCK) as f32 + v.y,
-                        (b[2] * BLOCK) as f32 + v.z,
-                    );
-                    let w = vol.grid_to_world(g);
-                    positions.push([w.x, w.y, w.z]);
-                    normals.push([nrm.x, nrm.y, nrm.z]);
-                    let idx = cell_index(cx, cy, cz);
-                    bits[idx >> 6] |= 1u64 << (idx & 63);
-                }
-            }
-        }
-        masks[bi] = bits;
+    for part in parts {
+        bases.push(positions.len() as u32);
+        masks.push(part.bits);
+        positions.extend(part.positions);
+        normals.extend(part.normals);
     }
 
     // Vertex id lookup for a global cell coordinate.
@@ -619,89 +654,105 @@ pub fn extract_mesh(vol: &Volume) -> Mesh {
         Some(bases[bi] + rank)
     };
 
-    // Pass 2: one quad per sign-changing grid edge.
-    let mut indices: Vec<u32> = Vec::new();
-    for (bi, &bc) in coords.iter().enumerate() {
-        if masks[bi].iter().all(|&w| w == 0) {
-            continue;
-        }
-        let Some(own) = vol.active_block(bc) else {
-            continue;
-        };
-        load_apron(vol, bc, own, &mut apron);
-        let b = [bc[0] * BLOCK, bc[1] * BLOCK, bc[2] * BLOCK];
-        for cx in 0..8i32 {
-            for cy in 0..8i32 {
-                for cz in 0..8i32 {
-                    let idx = cell_index(cx, cy, cz);
-                    if masks[bi][idx >> 6] & (1u64 << (idx & 63)) == 0 {
-                        continue;
-                    }
-                    let c = [b[0] + cx, b[1] + cy, b[2] + cz];
-                    let f0 = apron[ai(cx + 1, cy + 1, cz + 1)];
-                    for axis in 0..3 {
-                        let f1 = match axis {
-                            0 => apron[ai(cx + 2, cy + 1, cz + 1)],
-                            1 => apron[ai(cx + 1, cy + 2, cz + 1)],
-                            _ => apron[ai(cx + 1, cy + 1, cz + 2)],
-                        };
-                        if (f0 < 0.0) == (f1 < 0.0) {
-                            continue;
-                        }
-                        // The four cells around the edge from c along `axis`.
-                        let (ua, va) = match axis {
-                            0 => (1, 2),
-                            1 => (0, 2),
-                            _ => (0, 1),
-                        };
-                        let mut e1 = [0i32; 3];
-                        e1[ua] = 1;
-                        let mut e2 = [0i32; 3];
-                        e2[va] = 1;
-                        let cells = [
-                            c,
-                            [c[0] - e1[0], c[1] - e1[1], c[2] - e1[2]],
-                            [
-                                c[0] - e1[0] - e2[0],
-                                c[1] - e1[1] - e2[1],
-                                c[2] - e1[2] - e2[2],
-                            ],
-                            [c[0] - e2[0], c[1] - e2[1], c[2] - e2[2]],
-                        ];
-                        let mut ids = [0u32; 4];
-                        let mut ok = true;
-                        for (k, cell) in cells.iter().enumerate() {
-                            match cell_vertex(*cell) {
-                                Some(id) => ids[k] = id,
-                                None => {
-                                    ok = false;
-                                    break;
+    // Pass 2: one quad per sign-changing grid edge, in parallel per block.
+    let cell_vertex = &cell_vertex;
+    let positions_ref = &positions;
+    let coords_ref = &coords;
+    let masks_ref = &masks;
+    let parts: Vec<Vec<u32>> = gouge_core::threads::map_chunks(coords_ref, |chunk| {
+        let mut apron = [0.0f32; APN];
+        chunk
+            .iter()
+            .map(|&bc| {
+                let mut indices: Vec<u32> = Vec::new();
+                let bi = coords_ref.binary_search(&bc).unwrap_or(0);
+                if bi >= masks_ref.len() || masks_ref[bi].iter().all(|&w| w == 0) {
+                    return indices;
+                }
+                let Some(own) = vol.active_block(bc) else {
+                    return indices;
+                };
+                load_apron(vol, bc, own, &mut apron);
+                let b = [bc[0] * BLOCK, bc[1] * BLOCK, bc[2] * BLOCK];
+                for cx in 0..8i32 {
+                    for cy in 0..8i32 {
+                        for cz in 0..8i32 {
+                            let idx = cell_index(cx, cy, cz);
+                            if masks_ref[bi][idx >> 6] & (1u64 << (idx & 63)) == 0 {
+                                continue;
+                            }
+                            let c = [b[0] + cx, b[1] + cy, b[2] + cz];
+                            let f0 = apron[ai(cx + 1, cy + 1, cz + 1)];
+                            for axis in 0..3 {
+                                let f1 = match axis {
+                                    0 => apron[ai(cx + 2, cy + 1, cz + 1)],
+                                    1 => apron[ai(cx + 1, cy + 2, cz + 1)],
+                                    _ => apron[ai(cx + 1, cy + 1, cz + 2)],
+                                };
+                                if (f0 < 0.0) == (f1 < 0.0) {
+                                    continue;
+                                }
+                                // The four cells around the edge from c along `axis`.
+                                let (ua, va) = match axis {
+                                    0 => (1, 2),
+                                    1 => (0, 2),
+                                    _ => (0, 1),
+                                };
+                                let mut e1 = [0i32; 3];
+                                e1[ua] = 1;
+                                let mut e2 = [0i32; 3];
+                                e2[va] = 1;
+                                let cells = [
+                                    c,
+                                    [c[0] - e1[0], c[1] - e1[1], c[2] - e1[2]],
+                                    [
+                                        c[0] - e1[0] - e2[0],
+                                        c[1] - e1[1] - e2[1],
+                                        c[2] - e1[2] - e2[2],
+                                    ],
+                                    [c[0] - e2[0], c[1] - e2[1], c[2] - e2[2]],
+                                ];
+                                let mut ids = [0u32; 4];
+                                let mut ok = true;
+                                for (k, cell) in cells.iter().enumerate() {
+                                    match cell_vertex(*cell) {
+                                        Some(id) => ids[k] = id,
+                                        None => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !ok {
+                                    continue;
+                                }
+                                if ids[0] == ids[2] || ids[1] == ids[3] {
+                                    continue;
+                                }
+                                let p = |i: u32| Vec3::from_array(positions_ref[i as usize]);
+                                let n = (p(ids[2]) - p(ids[0])).cross(p(ids[3]) - p(ids[1]));
+                                let mut dir = Vec3::ZERO;
+                                dir[axis] = if f1 > f0 { 1.0 } else { -1.0 };
+                                if n.dot(dir) >= 0.0 {
+                                    indices.extend_from_slice(&[
+                                        ids[0], ids[1], ids[2], ids[0], ids[2], ids[3],
+                                    ]);
+                                } else {
+                                    indices.extend_from_slice(&[
+                                        ids[0], ids[3], ids[2], ids[0], ids[2], ids[1],
+                                    ]);
                                 }
                             }
                         }
-                        if !ok {
-                            continue;
-                        }
-                        if ids[0] == ids[2] || ids[1] == ids[3] {
-                            continue;
-                        }
-                        let p = |i: u32| Vec3::from_array(positions[i as usize]);
-                        let n = (p(ids[2]) - p(ids[0])).cross(p(ids[3]) - p(ids[1]));
-                        let mut dir = Vec3::ZERO;
-                        dir[axis] = if f1 > f0 { 1.0 } else { -1.0 };
-                        if n.dot(dir) >= 0.0 {
-                            indices.extend_from_slice(&[
-                                ids[0], ids[1], ids[2], ids[0], ids[2], ids[3],
-                            ]);
-                        } else {
-                            indices.extend_from_slice(&[
-                                ids[0], ids[3], ids[2], ids[0], ids[2], ids[1],
-                            ]);
-                        }
                     }
                 }
-            }
-        }
+                indices
+            })
+            .collect()
+    });
+    let mut indices: Vec<u32> = Vec::with_capacity(positions.len() * 6);
+    for part in parts {
+        indices.extend(part);
     }
 
     Mesh {

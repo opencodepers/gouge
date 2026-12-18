@@ -3,7 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 use glam::Vec3;
 use gouge_core::brush::BrushKind;
-use gouge_core::doc::{SculptDoc, StrokeSpec};
+use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     build_shape, load_doc, save_doc, voxelize_mesh, BrushParams, Falloff, SHAPE_NAMES,
 };
@@ -21,6 +21,9 @@ use std::time::Instant;
     long_about = "Gouge sculpts a sparse voxel distance field, extracts a dual-contouring triangle mesh, and renders it with wgpu. Commands cover documents, brush strokes, remeshing, OBJ import/export, viewport renders, batch scripts and an MCP server."
 )]
 struct Cli {
+    /// Worker threads for field edits, remesh and extraction (default: all cores, or GOUGE_THREADS)
+    #[arg(long, global = true, value_name = "N")]
+    threads: Option<usize>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -122,8 +125,14 @@ struct BrushArgs {
 struct RemeshArgs {
     path: PathBuf,
     /// New resolution in voxels per world unit
-    #[arg(long)]
-    res: f32,
+    #[arg(long, conflicts_with = "voxel_size_mm")]
+    res: Option<f32>,
+    /// Target voxel size in millimetres (1 world unit = 100 mm)
+    #[arg(long, value_name = "MM")]
+    voxel_size_mm: Option<f32>,
+    /// Light Laplacian smoothing passes after resampling, 0 to 4 (softens seams, softens detail)
+    #[arg(long, default_value_t = 0)]
+    smooth: u32,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -278,9 +287,12 @@ fn mesh_info_json(doc: &SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms: f64
         "triangles": mesh.triangle_count(),
         "vertices": mesh.vertex_count(),
         "bounds": bounds,
+        "voxel_size_mm": gouge_core::doc::voxel_mm_for_res(stats.res),
+        "mm_per_unit": gouge_core::MM_PER_UNIT,
         "symmetry_x": doc.symmetry_x,
         "undo_depth": doc.undo_depth(),
         "redo_depth": doc.redo_depth(),
+        "threads": gouge_core::threads::count(),
         "volume": {
             "active_blocks": stats.active_blocks,
             "solid_blocks": stats.solid_blocks,
@@ -288,6 +300,7 @@ fn mesh_info_json(doc: &SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms: f64
             "memory_bytes": stats.memory_bytes
         },
         "history_bytes": doc.history_bytes(),
+        "history_budget_bytes": doc.history_budget(),
         "extraction_ms": extraction_ms,
         "load_ms": load_ms,
         "peak_memory_bytes": peak_rss_bytes()
@@ -297,9 +310,10 @@ fn mesh_info_json(doc: &SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms: f64
 fn print_info_text(info: &Value) {
     println!("name: {}", info["name"].as_str().unwrap_or(""));
     println!(
-        "resolution: {} voxels/unit (voxel size {:.6})",
+        "resolution: {} voxels/unit (voxel size {:.6} units, {:.3} mm)",
         info["resolution"],
-        info["voxel_size"].as_f64().unwrap_or(0.0)
+        info["voxel_size"].as_f64().unwrap_or(0.0),
+        info["voxel_size_mm"].as_f64().unwrap_or(0.0)
     );
     println!("triangles: {}", info["triangles"]);
     println!("vertices: {}", info["vertices"]);
@@ -330,8 +344,12 @@ fn print_info_text(info: &Value) {
         info["volume"]["memory_bytes"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0)
     );
     println!(
-        "history: {} undo, {} redo, {} bytes",
-        info["undo_depth"], info["redo_depth"], info["history_bytes"]
+        "history: {} undo, {} redo, {} bytes (budget {} bytes)",
+        info["undo_depth"], info["redo_depth"], info["history_bytes"], info["history_budget_bytes"]
+    );
+    println!(
+        "threads: {}   mm_per_unit: {}",
+        info["threads"], info["mm_per_unit"]
     );
     println!(
         "extraction_ms: {:.1}",
@@ -492,7 +510,10 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
                 "extraction_ms": extraction_ms,
                 "saved_bytes": save_bytes,
                 "undo_depth": doc.undo_depth(),
-                "resolution": doc.volume.res
+                "history_bytes": doc.history_bytes(),
+                "history_budget_bytes": doc.history_budget(),
+                "resolution": doc.volume.res,
+                "threads": gouge_core::threads::count()
             }))
             .map_err(|e| e.to_string())?
         );
@@ -513,7 +534,11 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
             mesh.vertex_count()
         );
         println!("extraction_ms: {:.1}", extraction_ms);
-        println!("undo_depth: {}", doc.undo_depth());
+        println!(
+            "undo_depth: {} (history {} bytes)",
+            doc.undo_depth(),
+            doc.history_bytes()
+        );
         println!("Saved {}", args.path.display());
     }
     Ok(())
@@ -521,8 +546,16 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
 
 fn cmd_remesh(args: RemeshArgs) -> Result<(), String> {
     let mut doc = load_doc(&args.path)?;
+    let opts = RemeshOptions {
+        res: args.res,
+        voxel_size_mm: args.voxel_size_mm,
+        smooth: args.smooth,
+    };
+    if opts.res.is_none() && opts.voxel_size_mm.is_none() {
+        return Err("pass --res (voxels per unit) or --voxel-size-mm".to_owned());
+    }
     let t = Instant::now();
-    let stats = doc.remesh(args.res)?;
+    let stats = doc.remesh_with(&opts)?;
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let bytes = save_doc(&doc, &args.path)?;
     let t = Instant::now();
@@ -534,6 +567,8 @@ fn cmd_remesh(args: RemeshArgs) -> Result<(), String> {
             serde_json::to_string_pretty(&json!({
                 "remesh": stats,
                 "ms": ms,
+                "threads": gouge_core::threads::count(),
+                "history_bytes": doc.history_bytes(),
                 "triangles": mesh.triangle_count(),
                 "vertices": mesh.vertex_count(),
                 "extraction_ms": extraction_ms,
@@ -543,14 +578,15 @@ fn cmd_remesh(args: RemeshArgs) -> Result<(), String> {
         );
     } else {
         println!(
-            "remeshed {} -> {} voxels/unit in {:.1} ms",
-            stats.old_res, stats.new_res, ms
+            "remeshed {} -> {} voxels/unit (voxel size {:.3} mm, {} smoothing passes) in {:.1} ms",
+            stats.old_res, stats.new_res, stats.voxel_size_mm, stats.smooth_passes, ms
         );
         println!(
-            "blocks: {} -> {} active, memory {:.1} MiB",
+            "blocks: {} -> {} active, memory {:.1} MiB, undo memory {} bytes",
             stats.old_active_blocks,
             stats.new_active_blocks,
-            stats.memory_bytes as f64 / (1024.0 * 1024.0)
+            stats.memory_bytes as f64 / (1024.0 * 1024.0),
+            doc.history_bytes()
         );
         println!(
             "triangles: {} (vertices {})",
@@ -839,11 +875,12 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     save_doc(d, p).map_err(step_no)?;
                 }
                 println!(
-                    "[{index}] brush {} dabs={} blocks_changed={} ms={:.1}",
+                    "[{index}] brush {} dabs={} blocks_changed={} ms={:.1} history={} bytes",
                     v["brush"].as_str().unwrap_or(""),
                     v["dabs"],
                     v["blocks_changed"],
-                    v["ms"].as_f64().unwrap_or(0.0)
+                    v["ms"].as_f64().unwrap_or(0.0),
+                    d.history_bytes()
                 );
             }
             "stroke" | "stroke_spec" => {
@@ -879,22 +916,50 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                 let d = doc
                     .as_mut()
                     .ok_or_else(|| step_no("no document open".to_owned()))?;
-                let res = step
-                    .get("res")
-                    .and_then(Value::as_f64)
-                    .ok_or_else(|| step_no("\"res\" is required".to_owned()))?
-                    as f32;
+                let opts = RemeshOptions {
+                    res: step.get("res").and_then(Value::as_f64).map(|v| v as f32),
+                    voxel_size_mm: step
+                        .get("voxel_size_mm")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32),
+                    smooth: step.get("smooth").and_then(Value::as_u64).unwrap_or(0) as u32,
+                };
+                if opts.res.is_none() && opts.voxel_size_mm.is_none() {
+                    return Err(step_no(
+                        "pass \"res\" (voxels per unit) or \"voxel_size_mm\"".to_owned(),
+                    ));
+                }
                 let t = Instant::now();
-                let stats = d.remesh(res).map_err(step_no)?;
+                let stats = d.remesh_with(&opts).map_err(step_no)?;
                 if let Some(p) = &path {
                     save_doc(d, p).map_err(step_no)?;
                 }
                 println!(
-                    "[{index}] remesh {} -> {} active_blocks={} ms={:.1}",
+                    "[{index}] remesh {} -> {} voxel={:.3}mm smooth={} active_blocks={} ms={:.1} history={} bytes",
                     stats.old_res,
                     stats.new_res,
+                    stats.voxel_size_mm,
+                    stats.smooth_passes,
                     stats.new_active_blocks,
-                    t.elapsed().as_secs_f64() * 1000.0
+                    t.elapsed().as_secs_f64() * 1000.0,
+                    d.history_bytes()
+                );
+            }
+            "history_budget" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let bytes = step
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| step_no("\"bytes\" is required".to_owned()))?
+                    as usize;
+                d.set_history_budget(bytes);
+                println!(
+                    "[{index}] history_budget={} bytes depth={} history={} bytes",
+                    d.history_budget(),
+                    d.undo_depth(),
+                    d.history_bytes()
                 );
             }
             "symmetry" => {
@@ -915,13 +980,16 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                 let d = doc
                     .as_mut()
                     .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let t = Instant::now();
                 let label = if cmd == "undo" { d.undo() } else { d.redo() };
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
                 if let Some(p) = &path {
                     save_doc(d, p).map_err(step_no)?;
                 }
                 println!(
-                    "[{index}] {cmd}: {}",
-                    label.as_deref().unwrap_or("(nothing to do)")
+                    "[{index}] {cmd}: {} in {ms:.1} ms history={} bytes",
+                    label.as_deref().unwrap_or("(nothing to do)"),
+                    d.history_bytes()
                 );
             }
             "save" => {
@@ -1093,6 +1161,13 @@ fn cmd_batch(args: BatchArgs) -> Result<(), String> {
 
 fn main() {
     let cli = Cli::parse();
+    if let Some(n) = cli.threads {
+        if n == 0 {
+            eprintln!("error: --threads must be at least 1");
+            std::process::exit(2);
+        }
+        gouge_core::threads::set(n);
+    }
     let result = match cli.command {
         Commands::New(a) => cmd_new(a),
         Commands::Open(a) => cmd_info(InfoArgs {
