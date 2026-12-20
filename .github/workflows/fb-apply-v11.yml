@@ -20,10 +20,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/fb
-          for i in 0 1 2 3 4 5 6; do
+          for i in $(seq 0 66); do
             curl -fsSL "https://raw.githubusercontent.com/opencodepers/gouge/fb-push-v11/.fbpush/v11-part${i}.b64" -o "/tmp/fb/${i}.b64"
           done
-          cat /tmp/fb/0.b64 /tmp/fb/1.b64 /tmp/fb/2.b64 /tmp/fb/3.b64 /tmp/fb/4.b64 /tmp/fb/5.b64 /tmp/fb/6.b64 | tr -d '\n' | base64 -d | xz -d > /tmp/v11.patch
+          for i in $(seq 0 66); do cat "/tmp/fb/${i}.b64"; done | tr -d '\n' | base64 -d | xz -d > /tmp/v11.patch
           wc -c /tmp/v11.patch
           git apply --whitespace=nowarn /tmp/v11.patch
           git config user.name "cudic"
