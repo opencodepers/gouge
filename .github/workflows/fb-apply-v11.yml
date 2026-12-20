@@ -21,7 +21,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/fb
           for i in $(seq 0 66); do
-            curl -fsSL "https://raw.githubusercontent.com/opencodepers/gouge/fb-push-v11/.fbpush/v11-part${i}.b64" -o "/tmp/fb/${i}.b64"
+            curl -fsSL -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/opencodepers/gouge/contents/.fbpush/v11-part${i}.b64?ref=fb-push-v11" -o "/tmp/fb/${i}.b64"
           done
           for i in $(seq 0 66); do cat "/tmp/fb/${i}.b64"; done | tr -d '\n' | base64 -d | xz -d > /tmp/v11.patch
           wc -c /tmp/v11.patch
