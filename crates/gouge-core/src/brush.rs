@@ -124,6 +124,93 @@ impl std::fmt::Display for Falloff {
     }
 }
 
+/// Symmetry settings shared by strokes and paint: mirror planes X, Y and Z, and radial
+/// copies around the Y axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Symmetry {
+    pub x: bool,
+    pub y: bool,
+    pub z: bool,
+    /// Number of copies around the Y axis (1 = off, 2 to 32).
+    pub radial: u32,
+}
+
+impl Default for Symmetry {
+    fn default() -> Self {
+        Self {
+            x: false,
+            y: false,
+            z: false,
+            radial: 1,
+        }
+    }
+}
+
+impl Symmetry {
+    /// Radial count clamped to the supported range (1 to 32).
+    pub fn radial_count(self) -> u32 {
+        self.radial.clamp(1, 32)
+    }
+
+    /// True when no mirror plane is on and the radial count is 1.
+    pub fn is_off(self) -> bool {
+        !self.x && !self.y && !self.z && self.radial_count() <= 1
+    }
+
+    /// All distinct images of a point, normal and drag delta. Mirror combinations come in X,
+    /// Y, Z order (none first), then radial rotations about the Y axis. An image that lands
+    /// on the same world point as an earlier one (a point on a mirror plane or on the Y
+    /// axis) is listed once.
+    pub fn transform(&self, p: Vec3, n: Vec3, d: Vec3) -> Vec<(Vec3, Vec3, Vec3)> {
+        let mut mirrors: Vec<[f32; 3]> = vec![[1.0, 1.0, 1.0]];
+        for (axis, on) in [(0usize, self.x), (1, self.y), (2, self.z)] {
+            if on {
+                let base = mirrors.clone();
+                for mut s in base {
+                    s[axis] = -s[axis];
+                    mirrors.push(s);
+                }
+            }
+        }
+        let count = self.radial_count();
+        let mut out: Vec<(Vec3, Vec3, Vec3)> = Vec::new();
+        let mut seen: Vec<Vec3> = Vec::new();
+        for s in mirrors {
+            let mp = Vec3::new(p.x * s[0], p.y * s[1], p.z * s[2]);
+            let mn = Vec3::new(n.x * s[0], n.y * s[1], n.z * s[2]);
+            let md = Vec3::new(d.x * s[0], d.y * s[1], d.z * s[2]);
+            for k in 0..count {
+                let (q, qn, qd) = if k == 0 {
+                    (mp, mn, md)
+                } else {
+                    let a = k as f32 / count as f32 * std::f32::consts::TAU;
+                    let (sin, cos) = a.sin_cos();
+                    let rot =
+                        |v: Vec3| Vec3::new(v.x * cos + v.z * sin, v.y, -v.x * sin + v.z * cos);
+                    (rot(mp), rot(mn), rot(md))
+                };
+                // Duplicates only when the images land on the same world point (1e-6 world
+                // units), which keeps strokes that sit a hair off a mirror plane identical to
+                // the pre-v1.1.0 single-axis mirror.
+                if seen.iter().any(|&c| (c - q).length_squared() < 1e-12) {
+                    continue;
+                }
+                seen.push(q);
+                out.push((q, qn, qd));
+            }
+        }
+        out
+    }
+
+    /// All distinct world-space images of one point.
+    pub fn images(&self, p: Vec3) -> Vec<Vec3> {
+        self.transform(p, Vec3::ZERO, Vec3::ZERO)
+            .into_iter()
+            .map(|(q, _, _)| q)
+            .collect()
+    }
+}
+
 /// Resolved brush parameters (world units).
 #[derive(Clone, Debug)]
 pub struct BrushParams {
@@ -133,6 +220,14 @@ pub struct BrushParams {
     pub falloff: Falloff,
     pub spacing: f32,
     pub symmetry_x: bool,
+    /// Mirror strokes across the Y = 0 plane.
+    pub symmetry_y: bool,
+    /// Mirror strokes across the Z = 0 plane.
+    pub symmetry_z: bool,
+    /// Radial symmetry: copies around the Y axis (1 = off, 2 to 32).
+    pub radial: u32,
+    /// Lazy mouse radius in world units (0 = off). The brush stays this far behind the cursor.
+    pub lazy: f32,
 }
 
 impl Default for BrushParams {
@@ -144,6 +239,22 @@ impl Default for BrushParams {
             falloff: Falloff::Smooth,
             spacing: 0.25,
             symmetry_x: false,
+            symmetry_y: false,
+            symmetry_z: false,
+            radial: 1,
+            lazy: 0.0,
+        }
+    }
+}
+
+impl BrushParams {
+    /// Symmetry settings carried by these parameters.
+    pub fn symmetry(&self) -> Symmetry {
+        Symmetry {
+            x: self.symmetry_x,
+            y: self.symmetry_y,
+            z: self.symmetry_z,
+            radial: self.radial,
         }
     }
 }

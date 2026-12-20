@@ -20,7 +20,7 @@ pub use blockout::{
     decode_blockout_image, image_blockout, load_blockout_image, preset_names, prompt_blockout,
     tight_solid_bounds, BlockoutImage, BlockoutInfo, PROMPT_PRESETS,
 };
-pub use brush::{BrushKind, BrushParams, Falloff};
+pub use brush::{BrushKind, BrushParams, Falloff, Symmetry};
 pub use doc::{
     union_volumes, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats, MergeStats,
     RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession, StrokeSpec, StrokeStats,

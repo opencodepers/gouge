@@ -681,7 +681,7 @@ fn v04_topology_tools_cover_retopo_polygroups_masks_and_subtools() {
             "tools/list must include {tool}"
         );
     }
-    assert_eq!(names.len(), 55);
+    assert_eq!(names.len(), 56);
 
     call_ok(
         &mut s,
@@ -1241,8 +1241,8 @@ fn v10_layer_tools_remesh_split_and_retopo_loops() {
     let bytes = std::fs::read(&doc).unwrap();
     assert_eq!(
         u16::from_le_bytes([bytes[6], bytes[7]]),
-        5,
-        "file is format v5"
+        6,
+        "file is format v6"
     );
     // Reopen from disk: layers, selection and strengths come back.
     let reopened = call_ok(
@@ -1310,5 +1310,118 @@ fn v10_layer_tools_remesh_split_and_retopo_loops() {
     assert_eq!(r2["edge_loops"], false);
     assert_eq!(r2["loops"], 0);
     assert_eq!(r2["quad_percent"], r2["quad_percent_baseline"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v11_symmetry_lazy_and_format_v6() {
+    let dir = tmp_dir("v11");
+    let path = dir.join("sym.gouge");
+    let p = path.to_str().unwrap();
+    let mut server = Server::new();
+
+    // create_document takes the Y/Z mirror flags and the radial count.
+    let created = call_ok(
+        &mut server,
+        "create_document",
+        json!({"shape": "sphere", "res": 24, "path": p, "symmetry_y": true, "radial": 4}),
+    );
+    assert_eq!(created["format_version"], 6);
+    assert_eq!(created["symmetry_x"], false);
+    assert_eq!(created["symmetry_y"], true);
+    assert_eq!(created["symmetry_z"], false);
+    assert_eq!(created["radial"], 4);
+
+    // One off-axis point with Y mirror and radial 4 gives eight dabs; overrides turn them off
+    // for one stroke, and lazy is accepted on the stroke.
+    let st = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "inflate", "points": [[0.40, 0.10, 0.25]], "radius": 0.08, "strength": 0.5}),
+    );
+    assert_eq!(st["dabs"], 8, "{st}");
+    let st2 = call_ok(
+        &mut server,
+        "apply_stroke",
+        json!({"brush": "inflate", "points": [[0.40, 0.10, 0.25]], "radius": 0.08, "strength": 0.5, "symmetry_y": false, "radial": 1, "lazy": 0.1}),
+    );
+    assert_eq!(st2["dabs"], 1, "{st2}");
+
+    // set_symmetry takes any subset and returns the full settings; bad input is rejected.
+    let sym = call_ok(&mut server, "set_symmetry", json!({"radial": 6, "z": true}));
+    assert_eq!(sym["symmetry_x"], false);
+    assert_eq!(sym["symmetry_y"], true);
+    assert_eq!(sym["symmetry_z"], true);
+    assert_eq!(sym["radial"], 6);
+    let err = call_err(&mut server, "set_symmetry", json!({}));
+    assert!(err.contains("at least one"), "{err}");
+    let err = call_err(&mut server, "set_symmetry", json!({"radial": 0}));
+    assert!(err.contains("radial"), "{err}");
+    let err = call_err(&mut server, "set_symmetry", json!({"radial": 99}));
+    assert!(err.contains("radial"), "{err}");
+
+    // The saved file reopens with the same symmetry.
+    let info = call_ok(&mut server, "sculpt_info", json!({}));
+    assert_eq!(info["radial"], 6);
+    assert_eq!(info["symmetry_y"], true);
+    assert_eq!(info["symmetry_z"], true);
+    let mut reopened = Server::new();
+    call_ok(&mut reopened, "open_document", json!({"path": p}));
+    let again = call_ok(&mut reopened, "sculpt_info", json!({}));
+    assert_eq!(again["symmetry_y"], true);
+    assert_eq!(again["symmetry_z"], true);
+    assert_eq!(again["radial"], 6);
+    assert_eq!(again["format_version"], 6);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v11_subtool_material_tool_and_merged_render() {
+    let dir = tmp_dir("v11mat");
+    let path = dir.join("mat.gouge");
+    let png = dir.join("out.png");
+    let p = path.to_str().unwrap();
+    let mut server = Server::new();
+    call_ok(
+        &mut server,
+        "create_document",
+        json!({"shape": "sphere", "res": 20, "path": p}),
+    );
+    let added = call_ok(
+        &mut server,
+        "add_subtool",
+        json!({"shape": "sphere", "res": 20, "name": "orb", "material": "stone", "offset": [0.8, 0.0, 0.0]}),
+    );
+    assert_eq!(added["subtools"][1]["material"], "stone");
+
+    let info = call_ok(
+        &mut server,
+        "set_subtool_material",
+        json!({"index": 1, "material": "graphite"}),
+    );
+    assert_eq!(info["subtools"][1]["material"], "graphite");
+    let err = call_err(
+        &mut server,
+        "set_subtool_material",
+        json!({"index": 1, "material": "lava"}),
+    );
+    assert!(err.contains("unknown material"), "{err}");
+    let err = call_err(
+        &mut server,
+        "set_subtool_material",
+        json!({"index": 9, "material": "clay"}),
+    );
+    assert!(err.contains("does not exist"), "{err}");
+
+    let r = call_ok(
+        &mut server,
+        "render_viewport",
+        json!({"path": png.to_str().unwrap(), "width": 160, "height": 160, "supersample": 1}),
+    );
+    assert_eq!(r["subtool_materials"], true);
+    assert_eq!(r["vertex_color"], false);
+    assert!(png.exists());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

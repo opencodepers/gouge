@@ -497,7 +497,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 55);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 56);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);
@@ -1784,7 +1784,11 @@ fn v10_layers_split_remesh_and_retopo_loops() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("layer 7"));
     let bytes = std::fs::read(&doc).unwrap();
-    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 5, "format v5");
+    assert_eq!(
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        gouge_core::fileio::FORMAT_VERSION,
+        "current format version"
+    );
     let l = run_json(&["layer-bake", d, "--layer", "0", "--json"]);
     assert!(l["layers"].as_array().unwrap().is_empty());
     let l = run_json(&["layer-add", d, "--json"]);
@@ -1928,6 +1932,274 @@ fn v10_layers_split_remesh_and_retopo_loops() {
     let text = run_ok(&["retopo", t, "--target-quads", "300"]);
     assert!(text.contains("edge loops:"), "{text}");
     assert!(text.contains("before retopo:"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v11_symmetry_lazy_and_format_v6() {
+    let dir = tmp_dir("v11");
+    let a = dir.join("a.gouge");
+    let b = dir.join("b.gouge");
+    let c = dir.join("c.gouge");
+    let a_s = a.to_str().unwrap();
+
+    // new takes Y and Z mirror flags and a radial count; info reports all of it and format v6.
+    run_ok(&[
+        "new",
+        a_s,
+        "--shape",
+        "sphere",
+        "--res",
+        "32",
+        "--force",
+        "--symmetry-y",
+        "--radial",
+        "4",
+    ]);
+    let i = info(&a);
+    assert_eq!(i["format_version"], 6);
+    assert_eq!(i["symmetry_x"], false);
+    assert_eq!(i["symmetry_y"], true);
+    assert_eq!(i["symmetry_z"], false);
+    assert_eq!(i["radial"], 4);
+    let text = run_ok(&["info", a_s]);
+    assert!(
+        text.contains("symmetry: x=false y=true z=false radial=4"),
+        "{text}"
+    );
+
+    // One off-axis point with Y mirror and radial 4 gives eight dabs (4 radial x 2 mirror).
+    let st = run_json(&[
+        "brush",
+        a_s,
+        "--brush",
+        "inflate",
+        "--points",
+        "0.40,0.10,0.25",
+        "--radius",
+        "0.08",
+        "--strength",
+        "0.6",
+        "--json",
+    ]);
+    assert_eq!(st["strokes"][0]["dabs"], 8, "{st}");
+
+    // --radial 1 overrides the document radial count for one command.
+    let one = run_json(&[
+        "brush",
+        a_s,
+        "--brush",
+        "inflate",
+        "--points",
+        "0.40,0.10,0.25",
+        "--radius",
+        "0.08",
+        "--radial",
+        "1",
+        "--symmetry-y",
+        "--json",
+    ]);
+    assert_eq!(
+        one["strokes"][0]["dabs"], 2,
+        "radial off, Y mirror only: {one}"
+    );
+
+    // The symmetry subcommand changes any subset and saves it.
+    let sym = run_json(&["symmetry", a_s, "--x", "true", "--radial", "1", "--json"]);
+    assert_eq!(sym["symmetry_x"], true);
+    assert_eq!(sym["symmetry_y"], true);
+    assert_eq!(sym["symmetry_z"], false);
+    assert_eq!(sym["radial"], 1);
+    let i = info(&a);
+    assert_eq!(i["radial"], 1);
+    assert_eq!(i["format_version"], 6);
+    assert!(!run(&["symmetry", a_s]).status.success(), "needs an option");
+    assert!(
+        !run(&["symmetry", a_s, "--radial", "0"]).status.success(),
+        "radial 0 is rejected"
+    );
+    assert!(
+        !run(&["new", a_s, "--shape", "sphere", "--res", "24", "--force", "--radial", "40"])
+            .status
+            .success()
+    );
+
+    // Lazy mouse: the same jittery stroke with and without --lazy.
+    let jitter = "0.10,0.0,0.49;-0.05,0.0,0.49;0.15,0.0,0.48;-0.05,0.0,0.48;0.20,0.0,0.46";
+    run_ok(&[
+        "new",
+        b.to_str().unwrap(),
+        "--shape",
+        "sphere",
+        "--res",
+        "32",
+        "--force",
+    ]);
+    run_ok(&[
+        "new",
+        c.to_str().unwrap(),
+        "--shape",
+        "sphere",
+        "--res",
+        "32",
+        "--force",
+    ]);
+    let plain = run_json(&[
+        "brush",
+        b.to_str().unwrap(),
+        "--brush",
+        "inflate",
+        "--points",
+        jitter,
+        "--radius",
+        "0.08",
+        "--strength",
+        "0.8",
+        "--json",
+    ]);
+    let lazy = run_json(&[
+        "brush",
+        c.to_str().unwrap(),
+        "--brush",
+        "inflate",
+        "--points",
+        jitter,
+        "--radius",
+        "0.08",
+        "--strength",
+        "0.8",
+        "--lazy",
+        "0.12",
+        "--json",
+    ]);
+    let plain_dabs = plain["strokes"][0]["dabs"].as_u64().unwrap();
+    let lazy_dabs = lazy["strokes"][0]["dabs"].as_u64().unwrap();
+    assert!(plain_dabs > 0 && lazy_dabs > 0, "{plain} {lazy}");
+    assert_ne!(plain_dabs, lazy_dabs, "--lazy must change the dab list");
+
+    // Batch: new with Z mirror, radial 3; then a symmetry step turns Y on and X off; a brush
+    // step takes radial and lazy overrides.
+    let script = dir.join("batch.json");
+    std::fs::write(
+        &script,
+        json!({"steps": [
+            {"cmd": "new", "shape": "sphere", "res": 24, "path": a_s, "symmetry_z": true, "radial": 3},
+            {"cmd": "symmetry", "y": true, "x": false},
+            {"cmd": "brush", "brush": "inflate", "points": [[0.40, 0.10, 0.25]], "radius": 0.08, "strength": 0.5, "lazy": 0.05, "radial": 1}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let out = run_ok(&["batch", script.to_str().unwrap()]);
+    assert!(
+        out.contains("symmetry x=false y=true z=true radial=3"),
+        "{out}"
+    );
+    let i = info(&a);
+    assert_eq!(i["symmetry_x"], false);
+    assert_eq!(i["symmetry_y"], true);
+    assert_eq!(i["symmetry_z"], true);
+    assert_eq!(i["radial"], 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v11_subtool_material_and_merged_render() {
+    let dir = tmp_dir("v11mat");
+    let a = dir.join("mat.gouge");
+    let a_s = a.to_str().unwrap();
+    run_ok(&["new", a_s, "--shape", "sphere", "--res", "24", "--force"]);
+    run_ok(&[
+        "subtool-add",
+        a_s,
+        "--shape",
+        "sphere",
+        "--res",
+        "24",
+        "--name",
+        "orb",
+        "--material",
+        "terracotta",
+        "--offset",
+        "0.8,0,0",
+    ]);
+    let info = run_json(&["subtools", a_s, "--json"]);
+    assert_eq!(info["subtools"][1]["material"], "terracotta");
+
+    // A merged render uses the material of each visible subtool.
+    let mixed = dir.join("mixed.png");
+    let r = run_json(&[
+        "render",
+        a_s,
+        "--out",
+        mixed.to_str().unwrap(),
+        "--width",
+        "192",
+        "--height",
+        "192",
+        "--supersample",
+        "1",
+        "--yaw",
+        "0.3",
+        "--pitch",
+        "0.1",
+        "--json",
+    ]);
+    assert_eq!(r["subtool_materials"], true);
+    assert_eq!(r["vertex_color"], false);
+
+    // subtool-material changes the stored material and saves it.
+    let changed = run_json(&[
+        "subtool-material",
+        a_s,
+        "--index",
+        "1",
+        "--material",
+        "clay",
+        "--json",
+    ]);
+    assert_eq!(changed["subtools"][1]["material"], "clay");
+    let info = run_json(&["subtools", a_s, "--json"]);
+    assert_eq!(info["subtools"][1]["material"], "clay");
+    assert!(!run(&[
+        "subtool-material",
+        a_s,
+        "--index",
+        "1",
+        "--material",
+        "lava"
+    ])
+    .status
+    .success());
+
+    // With both subtools on clay the pixels match a plain clay render, and they differ from
+    // the terracotta render above.
+    let plain = dir.join("plain.png");
+    run_json(&[
+        "render",
+        a_s,
+        "--out",
+        plain.to_str().unwrap(),
+        "--width",
+        "192",
+        "--height",
+        "192",
+        "--supersample",
+        "1",
+        "--yaw",
+        "0.3",
+        "--pitch",
+        "0.1",
+        "--json",
+    ]);
+    let mixed_bytes = std::fs::read(&mixed).unwrap();
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    assert_ne!(
+        mixed_bytes, plain_bytes,
+        "a terracotta orb must change the rendered pixels"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

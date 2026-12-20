@@ -8,7 +8,7 @@ use gouge_core::brush::BrushKind;
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout, provider_blockout,
-    save_doc, BlockoutInfo, BrushParams, Falloff, PROMPT_PRESETS, SHAPE_NAMES,
+    save_doc, BlockoutInfo, BrushParams, Falloff, Symmetry, PROMPT_PRESETS, SHAPE_NAMES,
 };
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -73,6 +73,7 @@ pub fn tool_names() -> Vec<&'static str> {
         "select_subtool",
         "rename_subtool",
         "set_subtool_visible",
+        "set_subtool_material",
         "duplicate_subtool",
         "remove_subtool",
         "merge_subtool",
@@ -104,7 +105,10 @@ pub fn tool_definitions() -> Value {
                     "res": {"type": "number", "default": 128, "description": "Voxels per world unit."},
                     "path": {"type": "string", "description": "Optional .gouge path to save the new document."},
                     "name": {"type": "string", "description": "Document name."},
-                    "symmetry_x": {"type": "boolean", "default": false}
+                    "symmetry_x": {"type": "boolean", "default": false},
+                    "symmetry_y": {"type": "boolean", "default": false},
+                    "symmetry_z": {"type": "boolean", "default": false},
+                    "radial": {"type": "integer", "minimum": 1, "maximum": 32, "default": 1, "description": "Radial symmetry copies around the Y axis (1 = off)."}
                 }
             }
         },
@@ -141,7 +145,11 @@ pub fn tool_definitions() -> Value {
                     "strength": {"type": "number", "default": 0.5, "description": "Brush strength, -1 to 1. Negative strength carves with inflate, flatten, pinch and smooth."},
                     "falloff": {"type": "string", "enum": falloff_enum, "default": "smooth"},
                     "spacing": {"type": "number", "default": 0.25, "description": "Dab spacing as a fraction of the radius."},
-                    "symmetry_x": {"type": "boolean", "description": "Override the document X symmetry for this stroke."}
+                    "symmetry_x": {"type": "boolean", "description": "Override the document X mirror for this stroke."},
+                    "symmetry_y": {"type": "boolean", "description": "Override the document Y mirror for this stroke."},
+                    "symmetry_z": {"type": "boolean", "description": "Override the document Z mirror for this stroke."},
+                    "radial": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Override the document radial symmetry count around the Y axis for this stroke (1 = off)."},
+                    "lazy": {"type": "number", "minimum": 0, "default": 0, "description": "Lazy mouse radius in world units: the brush stays this far behind the cursor (0 = off)."}
                 },
                 "required": ["points"]
             }
@@ -263,11 +271,15 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "set_symmetry",
-            "description": "Turn X mirror symmetry on or off for the active document.",
+            "description": "Set mirror symmetry planes (X, Y, Z) and the radial symmetry count around the Y axis for the active document. Pass any subset of `x`, `y`, `z` and `radial`; radial 1 turns radial symmetry off.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"x": {"type": "boolean"}},
-                "required": ["x"]
+                "properties": {
+                    "x": {"type": "boolean"},
+                    "y": {"type": "boolean"},
+                    "z": {"type": "boolean"},
+                    "radial": {"type": "integer", "minimum": 1, "maximum": 32}
+                }
             }
         },
         {
@@ -470,6 +482,11 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {"type": "object", "properties": {"index": {"type": "integer"}, "visible": {"type": "boolean"}}, "required": ["index", "visible"]}
         },
         {
+            "name": "set_subtool_material",
+            "description": "Set the material of a subtool: clay, stone, terracotta or graphite. Merged renders (`render_viewport` and `gouge render`) shade each visible subtool with its own material.",
+            "inputSchema": {"type": "object", "properties": {"index": {"type": "integer", "minimum": 0}, "material": {"type": "string", "enum": ["clay", "stone", "terracotta", "graphite"]}}, "required": ["index", "material"]}
+        },
+        {
             "name": "duplicate_subtool",
             "description": "Duplicate the active subtool (all levels) and make the copy active. Undoable.",
             "inputSchema": {"type": "object", "properties": {}}
@@ -655,7 +672,11 @@ impl Server {
             "voxel_size": stats.voxel_size,
             "voxel_size_mm": gouge_core::doc::voxel_mm_for_res(stats.res),
             "mm_per_unit": gouge_core::MM_PER_UNIT,
+            "format_version": gouge_core::fileio::FORMAT_VERSION,
             "symmetry_x": doc.symmetry_x,
+            "symmetry_y": doc.symmetry_y,
+            "symmetry_z": doc.symmetry_z,
+            "radial": doc.radial_count(),
             "active_level": doc.active_level(),
             "level_count": doc.level_count(),
             "layer_count": doc.layers_info().layers.len(),
@@ -697,6 +718,19 @@ impl Server {
                     .get("symmetry_x")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                doc.symmetry_y = args
+                    .get("symmetry_y")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                doc.symmetry_z = args
+                    .get("symmetry_z")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                doc.radial = args
+                    .get("radial")
+                    .and_then(Value::as_u64)
+                    .map(|v| (v as u32).clamp(1, 32))
+                    .unwrap_or(1);
                 self.path = args.get("path").and_then(Value::as_str).map(PathBuf::from);
                 self.doc = Some(doc);
                 self.autosave()?;
@@ -723,7 +757,7 @@ impl Server {
             "apply_stroke" => {
                 let params = stroke_params(
                     args,
-                    self.doc.as_ref().map(|d| d.symmetry_x).unwrap_or(false),
+                    self.doc.as_ref().map(|d| d.symmetry()).unwrap_or_default(),
                 )?;
                 let points = stroke_points(args)?;
                 let stats = self.doc()?.apply_stroke(&params, &points)?;
@@ -945,13 +979,44 @@ impl Server {
                 }))
             }
             "set_symmetry" => {
-                let x = args
-                    .get("x")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| "`x` (boolean) is required".to_owned())?;
-                self.doc()?.symmetry_x = x;
+                let x = args.get("x").and_then(Value::as_bool);
+                let y = args.get("y").and_then(Value::as_bool);
+                let z = args.get("z").and_then(Value::as_bool);
+                let radial = args.get("radial").and_then(Value::as_u64).map(|v| v as u32);
+                if x.is_none() && y.is_none() && z.is_none() && radial.is_none() {
+                    return Err(
+                        "pass at least one of `x`, `y`, `z` (boolean) or `radial` (1 to 32)"
+                            .to_owned(),
+                    );
+                }
+                if let Some(r) = radial {
+                    if !(1..=32).contains(&r) {
+                        return Err(
+                            "`radial` must be 1 to 32 (1 turns radial symmetry off)".to_owned()
+                        );
+                    }
+                }
+                let doc = self.doc()?;
+                if let Some(v) = x {
+                    doc.symmetry_x = v;
+                }
+                if let Some(v) = y {
+                    doc.symmetry_y = v;
+                }
+                if let Some(v) = z {
+                    doc.symmetry_z = v;
+                }
+                if let Some(r) = radial {
+                    doc.radial = r;
+                }
+                let sym = doc.symmetry();
                 self.autosave()?;
-                Ok(json!({"symmetry_x": x}))
+                Ok(json!({
+                    "symmetry_x": sym.x,
+                    "symmetry_y": sym.y,
+                    "symmetry_z": sym.z,
+                    "radial": sym.radial_count()
+                }))
             }
             "undo" => {
                 let label = self.doc()?.undo();
@@ -1038,7 +1103,7 @@ impl Server {
             "render_viewport" => {
                 let path = req_str(args, "path")?;
                 let doc = self.doc()?;
-                let mesh = gouge_mesh::extract_doc_mesh(doc, true);
+                let (mesh, material_slots) = gouge_mesh::extract_doc_mesh_materials(doc);
                 let view = args
                     .get("view")
                     .and_then(Value::as_str)
@@ -1089,6 +1154,7 @@ impl Server {
                     positions: &mesh.positions,
                     normals: &mesh.normals,
                     colors: colors.as_deref(),
+                    materials: (!material_slots.is_empty()).then_some(material_slots.as_slice()),
                     indices: &mesh.indices,
                 };
                 let rgba = renderer.render_rgba(Some(scene), &settings)?;
@@ -1106,7 +1172,8 @@ impl Server {
                     "bytes": bytes,
                     "adapter": renderer.adapter_description(),
                     "view": view,
-                    "vertex_color": colors.is_some()
+                    "vertex_color": colors.is_some(),
+                    "subtool_materials": !material_slots.is_empty()
                 }))
             }
             "retopo" => {
@@ -1327,6 +1394,18 @@ impl Server {
                 let visible = args.get("visible").and_then(Value::as_bool).unwrap_or(true);
                 let doc = self.doc()?;
                 doc.set_subtool_visible(index, visible)?;
+                self.autosave()?;
+                let doc = self.doc()?;
+                Ok(json!(doc.subtools_info()))
+            }
+            "set_subtool_material" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or("`index` is required")? as usize;
+                let material = req_str(args, "material")?;
+                let doc = self.doc()?;
+                doc.set_subtool_material(index, &material)?;
                 self.autosave()?;
                 let doc = self.doc()?;
                 Ok(json!(doc.subtools_info()))
@@ -1942,7 +2021,7 @@ fn stroke_points(args: &Value) -> Result<Vec<glam::Vec3>, String> {
     Ok(out)
 }
 
-fn stroke_params(args: &Value, doc_symmetry: bool) -> Result<BrushParams, String> {
+fn stroke_params(args: &Value, doc_symmetry: Symmetry) -> Result<BrushParams, String> {
     let brush_name = args.get("brush").and_then(Value::as_str).unwrap_or("draw");
     let kind =
         BrushKind::parse(brush_name).ok_or_else(|| format!("unknown brush '{brush_name}'"))?;
@@ -1961,7 +2040,25 @@ fn stroke_params(args: &Value, doc_symmetry: bool) -> Result<BrushParams, String
         symmetry_x: args
             .get("symmetry_x")
             .and_then(Value::as_bool)
-            .unwrap_or(doc_symmetry),
+            .unwrap_or(doc_symmetry.x),
+        symmetry_y: args
+            .get("symmetry_y")
+            .and_then(Value::as_bool)
+            .unwrap_or(doc_symmetry.y),
+        symmetry_z: args
+            .get("symmetry_z")
+            .and_then(Value::as_bool)
+            .unwrap_or(doc_symmetry.z),
+        radial: args
+            .get("radial")
+            .and_then(Value::as_u64)
+            .map(|v| (v as u32).clamp(1, 32))
+            .unwrap_or(doc_symmetry.radial_count()),
+        lazy: args
+            .get("lazy")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as f32,
     })
 }
 

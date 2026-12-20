@@ -976,3 +976,125 @@ fn v10_editor_layers_controls_work_at_900_px() {
         frame(&mut app, &ctx, vec![]);
     }
 }
+
+/// Real pointer click at a window position: move, press, release.
+fn click_at(app: &mut EditorApp, ctx: &egui::Context, pos: Pos2) {
+    frame(app, ctx, vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(
+            app,
+            ctx,
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+}
+
+#[test]
+fn v11_editor_symmetry_camera_wire_lazy_and_brush_keys_at_900_px() {
+    let ctx = new_ctx();
+    let mut app = EditorApp::new();
+    app.create_document("sphere", 24.0);
+    app.wait_for_mesh();
+    frame(&mut app, &ctx, vec![]);
+
+    // Symmetry row in the Sculpt tab at 1440 x 900: X, Y and Z toggle buttons and a radial value.
+    assert_eq!(app.symmetry().unwrap(), gouge_core::Symmetry::default());
+    click_at(&mut app, &ctx, Pos2::new(1220.0, 466.0));
+    let sym = app.symmetry().expect("document");
+    assert!(
+        sym.y,
+        "a click on Y turns the Y mirror on: {sym:?} status {}",
+        app.status_text()
+    );
+    assert!(!sym.x && !sym.z && sym.radial == 1, "{sym:?}");
+    click_at(&mut app, &ctx, Pos2::new(1264.0, 466.0));
+    assert!(app.symmetry().unwrap().z, "Z mirror toggled");
+    click_at(&mut app, &ctx, Pos2::new(1176.0, 466.0));
+    let sym = app.symmetry().unwrap();
+    assert!(sym.x && sym.y && sym.z, "{sym:?}");
+    // Toggle X, Y and Z off again with real clicks.
+    for x in [1176.0, 1220.0, 1264.0] {
+        click_at(&mut app, &ctx, Pos2::new(x, 466.0));
+    }
+    assert_eq!(app.symmetry().unwrap(), gouge_core::Symmetry::default());
+
+    // Camera preset buttons along the bottom-left of the viewport.
+    click_at(&mut app, &ctx, Pos2::new(108.0, 834.0));
+    let (yaw, pitch) = app.camera_angles();
+    assert!(
+        yaw.abs() < 1e-4 && pitch.abs() < 1e-4,
+        "Front preset: {yaw} {pitch}"
+    );
+    click_at(&mut app, &ctx, Pos2::new(320.0, 834.0));
+    let (yaw, pitch) = app.camera_angles();
+    assert!(
+        yaw.abs() < 1e-4 && (pitch - 1.40).abs() < 1e-3,
+        "Top preset: {yaw} {pitch}"
+    );
+    click_at(&mut app, &ctx, Pos2::new(161.0, 834.0));
+    let (yaw, pitch) = app.camera_angles();
+    assert!(
+        (yaw - 0.62).abs() < 1e-3 && (pitch - 0.20).abs() < 1e-3,
+        "3/4 preset: {yaw} {pitch}"
+    );
+    click_at(&mut app, &ctx, Pos2::new(214.0, 834.0));
+    let (yaw, _) = app.camera_angles();
+    assert!(
+        (yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-3,
+        "Side preset: {yaw}"
+    );
+
+    // Wireframe toggle by click.
+    assert!(!app.is_wireframe());
+    click_at(&mut app, &ctx, Pos2::new(377.0, 834.0));
+    assert!(app.is_wireframe(), "status: {}", app.status_text());
+    click_at(&mut app, &ctx, Pos2::new(377.0, 834.0));
+    assert!(!app.is_wireframe());
+
+    // Quick brush keys without a modifier: ] and [ change the radius, . and , the strength.
+    let press = |app: &mut EditorApp, ctx: &egui::Context, k: Key| {
+        for pressed in [true, false] {
+            frame_mod(
+                app,
+                ctx,
+                vec![Event::Key {
+                    key: k,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                Modifiers::NONE,
+            );
+        }
+    };
+    let (r0, s0, lazy0) = app.brush_settings();
+    assert_eq!(lazy0, 0.0);
+    press(&mut app, &ctx, Key::CloseBracket);
+    let (r1, _, _) = app.brush_settings();
+    assert!((r1 - r0 * 1.1).abs() < 1e-4, "radius {r0} -> {r1}");
+    press(&mut app, &ctx, Key::OpenBracket);
+    let (r2, _, _) = app.brush_settings();
+    assert!((r2 - r0).abs() < 1e-3 && r2 < r1, "{r0} -> {r1} -> {r2}");
+    press(&mut app, &ctx, Key::Period);
+    assert!(
+        (app.brush_settings().1 - (s0 + 0.05)).abs() < 1e-4,
+        "strength up: {} -> {}",
+        s0,
+        app.brush_settings().1
+    );
+    press(&mut app, &ctx, Key::Comma);
+    assert!((app.brush_settings().1 - s0).abs() < 1e-4);
+
+    // Every tab still draws at 1440 x 900 with the new controls present.
+    for tab in ["sculpt", "paint", "topology", "subtools", "export"] {
+        assert!(app.set_inspector_tab(tab));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+    }
+}

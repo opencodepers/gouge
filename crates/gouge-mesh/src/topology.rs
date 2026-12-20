@@ -471,6 +471,41 @@ pub fn merge_meshes(meshes: &[Mesh]) -> Mesh {
     }
 }
 
+/// Material slot for a subtool material name: 0 clay, 1 stone, 2 terracotta, 3 graphite.
+/// Unknown names fall back to clay (0), matching the renderer's default material.
+pub fn material_index(name: &str) -> u8 {
+    match name {
+        "stone" => 1,
+        "terracotta" => 2,
+        "graphite" => 3,
+        _ => 0,
+    }
+}
+
+/// Extract every visible subtool merged together, with a per-vertex material slot (see
+/// [`material_index`]) so the renderer can shade each subtool with its own material. Subtool
+/// order is index order, so the mesh and the slot list are deterministic. A hidden subtool
+/// contributes no vertices. When no subtool is visible the result is an empty mesh.
+pub fn extract_doc_mesh_materials(doc: &SculptDoc) -> (Mesh, Vec<u8>) {
+    let meta = doc.subtool_meta();
+    let mut parts = Vec::new();
+    let mut slots: Vec<u8> = Vec::new();
+    for (i, (_name, visible, material)) in meta.iter().enumerate() {
+        if !visible {
+            continue;
+        }
+        if let Some(vol) = doc.subtool_active_volume(i) {
+            let m = extract_mesh(&vol);
+            slots.extend(std::iter::repeat_n(
+                material_index(material),
+                m.positions.len(),
+            ));
+            parts.push(m);
+        }
+    }
+    (merge_meshes(&parts), slots)
+}
+
 /// Extract a mesh for the active subtool, or for every visible subtool merged together when
 /// `all_visible` is true. Subtool order is index order, so the merged mesh is deterministic.
 pub fn extract_doc_mesh(doc: &SculptDoc, all_visible: bool) -> Mesh {

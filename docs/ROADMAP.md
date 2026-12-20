@@ -164,6 +164,27 @@ Not done in v1.0.0 (stated plainly):
 - **Loop-guided retopo is triangle pairing, not a quad layout.** Quad share is 3 to 4 points below the plain greedy pairing on the stone head; loops can branch or stop at irregular vertices; distance before and after is equal because pairing does not move vertices.
 - **Carried over from v0.6.0:** hosted Stability provider mock-tested only; prompt grammar curated; image blockout single-view; windowed desktop app, native file dialogs on a live desktop, hardware GPU timings and macOS/Windows binaries unverified on the VM.
 
+## v1.1.0: Feel (done)
+
+Takes the first things a ZBrush user notices from the v1.0.0 gap list. Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and the decision records D-57 to D-61.
+
+- [x] **Full symmetry**: mirror planes X, Y and Z combine (up to 8 images) and radial copies around Y (1 to 32) dedupe images that land on the same world point; applies to sculpt strokes, polypaint and polygroup paint; `SculptDoc::symmetry()`, `set_symmetry(Symmetry)`; CLI `gouge symmetry`, `--symmetry-y`, `--symmetry-z`, `--radial` on `new` and `brush`; MCP `set_symmetry` with any subset of `x`, `y`, `z`, `radial`, and the new arguments on `create_document` and `apply_stroke`
+- [x] **Lazy mouse**: `--lazy R` (world units, 0 = off); the brush anchor stays `R` behind the cursor on a smoothed path and catches up at stroke end; one-shot strokes and live sessions give the same result; tested for jitter smoothing, catch-up, deviation, determinism and zero-lazy identity
+- [x] **Editor polish**: Symmetry row (X, Y, Z, Radial) and Lazy mouse slider in the Sculpt tab (replacing Mirror X); camera presets Front, 3/4, Side, Back, Top and a Wire toggle along the viewport bottom; quick keys `[` / `]` (radius x0.9 / x1.1) and `,` / `.` (strength -0.05 / +0.05) when no text field has focus; material swatch stores the material on the active subtool; headless input test clicks the new controls at 1440 x 900
+- [x] **Per-subtool materials in merged renders**: shader palette of the four built-in materials with a per-vertex slot from `extract_doc_mesh_materials`; `gouge subtool-material`, MCP `set_subtool_material` (56 tools in total), batch step `subtool_material`; `render --json` and `render_viewport` report `subtool_materials`
+- [x] **`.gouge` format version 6**: `symmetry_y`, `symmetry_z`, `radial` in the header; v1 to v5 files still open and rewrite as v6
+- [x] **Tests**: 118 in total (53 core, 23 mesh, 10 editor, 18 CLI, 14 MCP), including `tests/v11.rs` in core and mesh and new CLI, MCP and editor tests
+- [x] **Showcase**: four new images in `examples/renders/` from `scripts/build-v11-showcase.sh` (`v11-radial-symmetry.png`, `v11-lazy-mouse.png`, `v11-subtool-materials.png`, `v11-editor-sculpt.png`)
+- [x] **Docs**: README, ROADMAP, CHANGELOG, SPEC, PERFORMANCE, CLI, MCP and DECISIONS updated for v1.1.0
+- [x] **Release v1.1.0** with 9 assets, verified hashes and release notes from the CHANGELOG
+
+Not done in v1.1.0 (stated plainly):
+
+- **Lazy mouse is path smoothing only**: no pressure input, no visible anchor ring in the viewport; radial symmetry is around Y only.
+- **Symmetry is not an undo step** and cannot be limited to a viewport region; radial is capped at 32.
+- **Per-subtool materials apply to renders, not to OBJ/PLY export** (vertex colour still carries polypaint only), and the four materials have fixed colours.
+- **Carried over from v1.0.0:** adaptive remesh density; voxel-blocky split cut; level-local linear layers; loop-guided retopo as triangle pairing, not a quad layout; hosted Stability provider mock-tested only; prompt grammar curated; image blockout single-view; windowed desktop app, live native dialogs, hardware GPU timings and macOS/Windows binaries unverified on the VM.
+
 ## Later ideas (not scheduled)
 
 - Hair and fiber brushes, cloth simulation brushes

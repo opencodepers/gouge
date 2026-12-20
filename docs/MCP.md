@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `1.0.0` |
+| Server version | `1.1.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 55 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 56 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -64,8 +64,11 @@ Create a document from a built-in starter shape. Saves it when `path` is given.
 | `path` | string | none | `.gouge` path to save to. Later edits autosave to this path |
 | `name` | string | `Untitled` | Document name |
 | `symmetry_x` | boolean | false | X mirror symmetry |
+| `symmetry_y` | boolean | false | Y mirror symmetry (v1.1.0) |
+| `symmetry_z` | boolean | false | Z mirror symmetry (v1.1.0) |
+| `radial` | integer | 1 | Radial copies around the Y axis, 1 to 32 (1 = off; v1.1.0) |
 
-Returns the `sculpt_info` object: `name`, `path`, `triangles`, `vertices`, `bounds {min, max}`, `resolution`, `voxel_size`, `voxel_size_mm`, `mm_per_unit`, `symmetry_x`, `active_level`, `level_count`, `undo_depth`, `redo_depth`, `threads`, `volume {active_blocks, solid_blocks, mask_blocks, memory_bytes}`, `history_bytes`, `history_budget_bytes`.
+Returns the `sculpt_info` object: `name`, `path`, `format_version`, `triangles`, `vertices`, `bounds {min, max}`, `resolution`, `voxel_size`, `voxel_size_mm`, `mm_per_unit`, `symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`, `active_level`, `level_count`, `undo_depth`, `redo_depth`, `threads`, `volume {active_blocks, solid_blocks, mask_blocks, memory_bytes}`, `history_bytes`, `history_budget_bytes`.
 
 ### `open_document`
 
@@ -96,6 +99,9 @@ Apply one brush stroke along world-space points. Points near the surface snap to
 | `falloff` | string | `smooth` | `smooth`, `linear`, `dome`, `sharp` |
 | `spacing` | number | 0.25 | Fraction of the radius |
 | `symmetry_x` | boolean | document setting | Override X symmetry for this stroke only |
+| `symmetry_y`, `symmetry_z` | boolean | document setting | Override Y / Z symmetry for this stroke only (v1.1.0) |
+| `radial` | integer | document value | Override radial copies around Y for this stroke only, 1 to 32 (v1.1.0) |
+| `lazy` | number | 0 | Lazy mouse radius in world units, 0 = off (v1.1.0). The brush anchor stays `lazy` behind the cursor on a smoothed path and catches up at the last point |
 
 Returns `{"brush", "dabs", "blocks_changed", "triangles_before", "triangles_after", "triangles", "undo_depth", "history_bytes", "history_budget_bytes"}`. `triangles` is the extracted mesh after the stroke. The undo entry stores only the blocks the stroke changed plus its dabs, so `history_bytes` stays small on large volumes.
 
@@ -160,9 +166,10 @@ Sets the budget and trims the oldest entries at once. The newest undo entry is a
 
 | Argument | Type | Notes |
 | --- | --- | --- |
-| `x` | boolean, required | Turn X mirror symmetry on or off |
+| `x`, `y`, `z` | boolean, optional | Turn the X, Y or Z mirror plane on or off |
+| `radial` | integer, optional | Radial copies around the Y axis, 1 to 32 (1 = off) |
 
-Returns `{"symmetry_x": true}`.
+At least one of `x`, `y`, `z`, `radial` is required. Omitted fields keep their current value. Returns `{"symmetry_x", "symmetry_y", "symmetry_z", "radial"}`. Not undoable (it is a document flag).
 
 ### `undo` and `redo`
 
@@ -212,7 +219,7 @@ Extract the surface and render a PNG with the wgpu viewport renderer.
 | `show_floor` | boolean | true | Studio floor grid |
 | `view` | string | `clay` | `clay` (material only), `painted` (polypaint), `mask` (blue mask overlay) or `polygroup` (polygroup colours) |
 
-Returns `{"rendered", "width", "height", "triangles", "bytes", "adapter", "view", "vertex_color"}`. `rendered` is the output path. `adapter` names the Vulkan adapter, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`. `vertex_color` is true when a colour view path was used.
+Returns `{"rendered", "width", "height", "triangles", "bytes", "adapter", "view", "vertex_color", "subtool_materials"}`. `rendered` is the output path. `adapter` names the Vulkan adapter, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`. `vertex_color` is true when a colour view path was used. Since v1.1.0 the merged mesh carries per-vertex material slots from each visible subtool and the shader shades each subtool with its own stored material (`subtool_materials: true`); vertex colour still wins when supplied.
 
 ### `list_brushes`
 
@@ -229,7 +236,7 @@ No arguments. Returns `{"brushes": [...], "falloffs": [...], "shapes": [...], "m
 - `mask_by_polygroup`: `group`, optional `invert` (default false).
 - `grow_mask`, `shrink_mask`: `steps` (default 1). `invert_mask`, `clear_mask`.
 - `list_subtools`: `{active, count, subtools: [{index, name, res, active_level, level_count, visible, material, active_blocks, memory_bytes, active}]}`.
-- `add_subtool`: `shape`, `res`, `name`, `material`, optional `offset: [x,y,z]`; becomes active.
+- `add_subtool`: `shape`, `res`, `name`, `material`, optional `offset: [x,y,z]`; becomes active. `offset` is subtracted from the new subtool's grid origin (the same convention as CLI `subtool-add --offset`).
 - `select_subtool`, `rename_subtool`, `set_subtool_visible`, `remove_subtool`: `index`; `rename_subtool` needs `name`, `set_subtool_visible` needs `visible`.
 - `duplicate_subtool`: copies the active subtool as `<name> copy` and makes it active.
 - `merge_subtool`: `index` of the source; merges it into the active subtool (union on the active level, source resampled if needed, source removed, active higher levels dropped). Returns merge stats plus `subtools`.
@@ -240,7 +247,7 @@ All mutating tools autosave when the document has a path, are undoable where the
 
 ### Paint, mask and insert tools (v0.5.0)
 
-- `paint_color`: `points` (`[[x,y,z],...]`) or `points_text` (`"x,y,z;x,y,z"`), `radius` (default 0.1), `color` (`[r,g,b]` in 0..1 or hex `#rrggbb`), `strength` (0..1, default 1). Each point snaps to the surface; masked cells are protected and X symmetry mirrors. Returns `action`, `cells`, `blocks_changed`, `color` (0..1 RGB array), `hex`. Undoable.
+- `paint_color`: `points` (`[[x,y,z],...]`) or `points_text` (`"x,y,z;x,y,z"`), `radius` (default 0.1), `color` (`[r,g,b]` in 0..1 or hex `#rrggbb`), `strength` (0..1, default 1). Each point snaps to the surface; masked cells are protected and since v1.1.0 the document symmetry images (X/Y/Z mirrors and radial around Y) apply. Returns `action`, `cells`, `blocks_changed`, `color` (0..1 RGB array), `hex`. Undoable.
 - `fill_color`: `color`. Fills every surface cell of the active level. Returns `action`, `cells`, `blocks_changed`, `color`. Undoable.
 - `fill_group_color`: `group` (1..255), `color`. Fills cells of that polygroup. Returns `action`, `cells`, `blocks_changed`, `color`. Undoable.
 - `clear_color`: no arguments. Removes every colour block on the active level. Returns the clear stats plus `paint` (`color_blocks`, `painted_cells`, `painted`). Undoable.
@@ -259,7 +266,14 @@ All mutating tools autosave when the document has a path, are undoable where the
 - `set_layer_muted`: `layer`, `muted` (boolean). Re-evaluates the level; undoable.
 - `remove_layer`: `layer`. Removes the layer and takes its effect out of the level; undoable.
 - `bake_layer`: `layer`. Adds the visible effect to the base field and removes the layer; undoable.
-- `sculpt_info` adds `layer_count` and `layers`. `remesh` stats add `higher_levels_kept`, `masks_kept`, `groups_kept`, `colors_kept` (`removed_higher_levels` is always 0). `split_subtool` reports the new counters above. `.gouge` files are format version 5; v1 to v4 files still open.
+- `sculpt_info` adds `layer_count` and `layers`. `remesh` stats add `higher_levels_kept`, `masks_kept`, `groups_kept`, `colors_kept` (`removed_higher_levels` is always 0). `split_subtool` reports the new counters above. `.gouge` files are format version 6 since v1.1.0 (version 5 in v1.0.0); v1 to v5 files still open.
+
+### v1.1.0 symmetry, lazy mouse and subtool material
+
+- `set_symmetry` now takes any subset of `x`, `y`, `z` and `radial` (1..=32); see above.
+- `create_document` takes `symmetry_y`, `symmetry_z`, `radial`; `apply_stroke` takes `symmetry_y`, `symmetry_z`, `radial` and `lazy`; see above.
+- `set_subtool_material`: `index` (integer, subtool index) and `material` (`clay`, `stone`, `terracotta`, `graphite`). Sets the material of subtool `index`; undoable. Returns the `list_subtools` object. Merged renders use each visible subtool's material.
+- `sculpt_info` adds `format_version` (6), `symmetry_y`, `symmetry_z` and `radial`; `render_viewport` adds `subtool_materials`.
 
 ### Blockout tools (v0.6.0)
 
@@ -325,4 +339,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 55-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, v1.0.0 layer tools (add, select, strength, mute, remove, bake, errors), split counters that keep levels and attributes, remesh kept-attribute counters, retopo with and without loops, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 56-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, v1.0.0 layer tools (add, select, strength, mute, remove, bake, errors), split counters that keep levels and attributes, remesh kept-attribute counters, retopo with and without loops, v1.1.0 symmetry subsets (X/Y/Z and radial), format v6 with lazy and radial stroke arguments, `set_subtool_material` and the merged material render, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

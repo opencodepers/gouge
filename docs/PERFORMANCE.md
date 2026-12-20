@@ -1,6 +1,60 @@
 # Performance
 
-This page records what was measured for v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v1.1.0 on the build VM (measured 2026-12-20)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X (**2 vCPUs visible**), **3,910 MiB RAM (3.9 GiB)**, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`, `gouge 1.1.0` and `gouge-editor 1.1.0` release binaries (`cargo build --release --locked -p gouge-cli -p gouge-app`). Script: `scripts/bench-v11.sh`. This session reported a smaller VM than the v1.0.0 session (4 vCPU, 7.9 GiB); do not compare single-thread or wall times across those sessions directly.
+
+### Symmetry (sphere res 128, one inflate dab at (0.30, 0.10, 0.25), radius 0.08, strength 0.6; copy of the base file each time)
+
+| Setting | Dabs | Blocks changed | Stroke ms (in-process) | Whole CLI call ms (load + stroke + save) |
+| --- | --- | --- | --- | --- |
+| plain | 1 | 36 | 0.9 | 61.6 |
+| mirror X | 2 | 72 | 1.5 | 49.5 |
+| mirror X + Y + Z | 8 | 288 | 6.0 | 55.1 |
+| radial 4 | 4 | 144 | 3.0 | 51.1 |
+| radial 8 | 8 | 284 | 6.1 | 54.1 |
+| radial 8 + X | 16 | 312 | 11.9 | 60.4 |
+| radial 16 + X + Y + Z | 64 | 1,136 | 49.6 | 102.6 |
+
+The stroke time grows with the number of images because each image is a full dab. The dab count is exactly 1, 2, 8, 4, 8, 16 and 64 as listed. Block counts are the union of blocks changed by all images of the stroke, so they are not always an exact multiple of the single-dab count (radial 8 changes 284 blocks, not 288). Whole CLI call time is dominated by load and save of the res-128 file, which is why it varies by about 10 ms between rows.
+
+### Lazy mouse (sphere res 128, 49-point saw-tooth arc from x = -0.3 to 0.3 with +-0.04 Z bumps, radius 0.05, strength 0.8)
+
+| Setting | Dabs | Blocks changed | Stroke ms | Whole CLI call ms |
+| --- | --- | --- | --- | --- |
+| lazy 0 (off) | 278 | 80 | 64.7 | 113.1 |
+| lazy 0.05 | 51 | 64 | 12.8 | 61.5 |
+| lazy 0.12 | 50 | 64 | 12.1 | 60.2 |
+
+Lazy mouse smooths the anchor path, so the same 49 cursor points produce about 50 dabs instead of 278 and the stroke follows a smooth line (see `examples/renders/v11-lazy-mouse.png`). The lower stroke time follows from the dab count; it is not a separate optimisation, and a straight stroke gets no speedup.
+
+### Per-subtool materials (sphere clay + torus terracotta + cube graphite, res 96, 230,584 triangles, 512 x 512, supersample 2)
+
+| Document | Extraction ms | Render ms | PNG bytes |
+| --- | --- | --- | --- |
+| mixed materials (clay, terracotta, graphite) | 58.3 | 73.2 | 121,448 |
+| all three set to clay | 56.5 | 73.3 | 121,729 |
+
+Rendering a three-material document costs the same as one material on this VM (software Vulkan, CPU rasteriser). The extraction time difference is noise on a shared VM. Both PNGs are from `gouge render --json` on the same document.
+
+### Editor screenshot (1440 x 900, Sculpt tab, new controls)
+
+`gouge-editor --screenshot` with a res-128 head document on the Sculpt tab: **181.4 ms**. The headless input test `v11_editor_symmetry_camera_wire_lazy_and_brush_keys_at_900_px` clicks the symmetry X/Y/Z buttons, the camera presets and the Wire toggle with real pointer events and presses the quick keys; it runs in the debug test build, so it is not a performance number.
+
+### Checks
+
+- `cargo test --workspace --locked`: 118 tests pass (core 53, mesh 23, editor 10, CLI 18, MCP 14).
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`: clean.
+- `scripts/build-v11-showcase.sh` wrote four PNGs at 1200 x 1200, 1400 x 800, 1400 x 700 and 1440 x 900.
+
+### Not measured in v1.1.0
+
+- **Hardware GPU costs.** No GPU was present; all render numbers are llvmpipe on 2 vCPU.
+- **Live windowed editor interaction and tablet/pen input.** No display and no tablet; lazy mouse was measured through CLI strokes and MCP calls only. The editor slider and keys are covered by the headless input test.
+- **macOS and Windows binaries.** Built by the release workflow only.
+- **Radial above 16 or mixed radial and all three mirrors in the editor.** CLI and core support up to radial 32; the editor drag value stops at 16 so the row fits at 900 px.
 
 ## v1.0.0 on the build VM (measured 2026-12-18)
 
@@ -298,8 +352,8 @@ The remesh difference is within the VM's run-to-run variation and the extra mask
 | Item | Value |
 | --- | --- |
 | Host | Freebuff cloud VM |
-| CPU | 2 vCPU (x86_64), shared, in v0.1.0 to v0.3.0 sessions; **4 vCPU of an AMD Ryzen 7 3800X** in the v0.4.0 and v0.5.0 sessions |
-| Memory | 3.9 GiB RAM in v0.1.0 to v0.3.0 sessions; **7,936 MiB (7.9 GiB)** in the v0.4.0 and v0.5.0 sessions |
+| CPU | 2 vCPU (x86_64), shared, in v0.1.0 to v0.3.0 and v1.1.0 sessions; **4 vCPU of an AMD Ryzen 7 3800X** in the v0.4.0, v0.5.0 and v1.0.0 sessions |
+| Memory | 3.9 GiB RAM in v0.1.0 to v0.3.0 and v1.1.0 sessions; **7,936 MiB (7.9 GiB)** in the v0.4.0, v0.5.0 and v1.0.0 sessions |
 | Disk | 7.8 GiB workspace volume |
 | OS | Linux 7.0.0-38-generic x86_64 |
 | Display | None (headless; no X11 or Wayland server) |

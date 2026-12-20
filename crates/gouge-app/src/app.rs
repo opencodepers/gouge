@@ -218,8 +218,12 @@ pub struct EditorApp {
     strength: f32,
     falloff: Falloff,
     spacing: f32,
+    /// Lazy mouse radius in world units (0 = off).
+    lazy: f32,
     material: Material,
     show_floor: bool,
+    /// Draw the triangle edges over the shaded viewport mesh.
+    wireframe: bool,
     remesh_res: f32,
     path: Option<PathBuf>,
     status: String,
@@ -303,8 +307,10 @@ impl EditorApp {
             strength: 0.6,
             falloff: Falloff::Smooth,
             spacing: 0.25,
+            lazy: 0.0,
             material: Material::Clay,
             show_floor: true,
+            wireframe: false,
             remesh_res: 192.0,
             path: None,
             status: "Ready. Create a sculpt or open a .gouge file.".to_owned(),
@@ -917,19 +923,37 @@ impl EditorApp {
         }
     }
 
-    fn params(&self, symmetry: bool) -> BrushParams {
+    fn params(&self) -> BrushParams {
+        let sym = self.doc.as_ref().map(|d| d.symmetry()).unwrap_or_default();
         BrushParams {
             kind: self.brush,
             radius: self.radius,
             strength: self.strength,
             falloff: self.falloff,
             spacing: self.spacing,
-            symmetry_x: symmetry,
+            symmetry_x: sym.x,
+            symmetry_y: sym.y,
+            symmetry_z: sym.z,
+            radial: sym.radial,
+            lazy: self.lazy,
         }
     }
 
-    fn doc_symmetry(&self) -> bool {
-        self.doc.as_ref().map(|d| d.symmetry_x).unwrap_or(false)
+    pub fn camera_angles(&self) -> (f32, f32) {
+        (self.camera.yaw, self.camera.pitch)
+    }
+
+    pub fn is_wireframe(&self) -> bool {
+        self.wireframe
+    }
+
+    pub fn symmetry(&self) -> Option<gouge_core::Symmetry> {
+        self.doc.as_ref().map(|d| d.symmetry())
+    }
+
+    /// (radius, strength, lazy radius) of the current brush settings.
+    pub fn brush_settings(&self) -> (f32, f32, f32) {
+        (self.radius, self.strength, self.lazy)
     }
 
     /// Apply a list of strokes to the current document (used by demos and tests).
@@ -947,8 +971,14 @@ impl EditorApp {
         crate::demo::run(self, name)
     }
 
+    /// Pick a material for the viewport and store it on the active subtool, so merged renders
+    /// show each subtool with its own material.
     pub fn set_material(&mut self, material: Material) {
         self.material = material;
+        if let Some(doc) = &mut self.doc {
+            let index = doc.active_subtool();
+            let _ = doc.set_subtool_material(index, material.name());
+        }
         self.viewport_dirty = true;
     }
 
@@ -969,7 +999,7 @@ impl EditorApp {
             material: self.material,
             show_floor: self.show_floor,
             supersample: 1,
-            wireframe: false,
+            wireframe: self.wireframe,
         };
         if self.renderer.is_none() {
             let created = Renderer::new();
@@ -999,6 +1029,7 @@ impl EditorApp {
                 positions: &m.positions,
                 normals: &m.normals,
                 colors: colours.as_deref(),
+                materials: None,
                 indices: &m.indices,
             });
             renderer.render_rgba(scene, &settings)?
@@ -1036,7 +1067,7 @@ impl EditorApp {
         let aspect = rect.width() / rect.height().max(1.0);
         let (origin, dir) = self.camera.ray(u, v, aspect);
         let grab = self.brush == BrushKind::Grab;
-        let params = self.params(self.doc_symmetry());
+        let params = self.params();
         let plane_n = -self.camera.forward();
         let mut started: Option<StrokeDrag> = None;
         let mut error: Option<String> = None;
@@ -1202,6 +1233,33 @@ impl EditorApp {
                     self.save_document(&s);
                 }
                 None => self.native_save_dialog(),
+            }
+        }
+        // Quick brush keys: [ and ] change the radius, , and . change the strength.
+        if !ctx.wants_keyboard_input() {
+            let (smaller, bigger, weaker, stronger) = ctx.input(|i| {
+                let plain = !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt;
+                (
+                    plain && i.key_pressed(egui::Key::OpenBracket),
+                    plain && i.key_pressed(egui::Key::CloseBracket),
+                    plain && i.key_pressed(egui::Key::Comma),
+                    plain && i.key_pressed(egui::Key::Period),
+                )
+            });
+            if smaller {
+                self.radius = (self.radius * 0.9).max(0.02);
+            }
+            if bigger {
+                self.radius = (self.radius * 1.1).min(0.35);
+            }
+            if weaker {
+                self.strength = (self.strength - 0.05).max(0.02);
+            }
+            if stronger {
+                self.strength = (self.strength + 0.05).min(1.0);
+            }
+            if smaller || bigger || weaker || stronger {
+                self.viewport_dirty = true;
             }
         }
     }
@@ -1510,38 +1568,63 @@ impl EditorApp {
                     });
                     ui.add_space(8.0);
 
-                    // Symmetry toggle.
-                    let mut sym = self.doc_symmetry();
+                    // Symmetry: mirror planes X, Y and Z, and radial copies around the Y axis.
                     let enabled = self.doc.is_some();
+                    let mut sym = self.symmetry().unwrap_or_default();
+                    let mut sym_changed = false;
+                    ui.label(
+                        RichText::new("Symmetry")
+                            .size(12.5)
+                            .color(if enabled { theme::TEXT } else { theme::FAINT }),
+                    );
                     ui.horizontal(|ui| {
-                        if theme::icon_button(
-                            ui,
-                            "flip-horizontal-2",
-                            "Mirror strokes across X = 0",
-                            sym,
-                            enabled,
-                        )
-                        .clicked()
-                        {
-                            sym = !sym;
+                        for (axis, on) in [
+                            ("X", &mut sym.x),
+                            ("Y", &mut sym.y),
+                            ("Z", &mut sym.z),
+                        ] {
+                            if segment_button(ui, axis, *on).clicked() && enabled {
+                                *on = !*on;
+                                sym_changed = true;
+                            }
                         }
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Mirror X").size(12.5).color(if enabled {
-                                theme::TEXT
-                            } else {
-                                theme::FAINT
-                            }));
-                            ui.label(
-                                RichText::new("Strokes repeat across the X = 0 plane.")
-                                    .size(11.0)
-                                    .color(theme::FAINT),
-                            );
-                        });
-                        if let Some(doc) = &mut self.doc {
-                            doc.symmetry_x = sym;
+                        ui.label(RichText::new("Radial").size(12.0).color(theme::MUTED));
+                        let mut radial = sym.radial;
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                egui::DragValue::new(&mut radial).range(1..=16).speed(0.1),
+                            )
+                            .on_hover_text("Radial copies around the Y axis (1 = off)")
+                            .changed()
+                        {
+                            sym.radial = radial.clamp(1, 16);
+                            sym_changed = true;
                         }
                     });
-                    ui.add_space(10.0);
+                    if sym_changed {
+                        if let Some(doc) = &mut self.doc {
+                            doc.set_symmetry(sym);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Lazy mouse").size(12.0).color(theme::MUTED));
+                        ui.add(
+                            egui::Slider::new(&mut self.lazy, 0.0..=0.2)
+                                .fixed_decimals(2)
+                                .show_value(true),
+                        )
+                        .on_hover_text(
+                            "The brush stays this far behind the cursor, so small jitter does not reach the surface",
+                        );
+                    });
+                    ui.label(
+                        RichText::new("Mirror across X, Y or Z = 0; radial repeats around Y. Lazy mouse smooths the stroke.")
+                            .size(11.0)
+                            .color(theme::FAINT),
+                    );
+                    ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
 
@@ -3892,9 +3975,9 @@ impl EditorApp {
                     }
                 }
 
-                // Corner hint.
+                // Corner hint, above the camera preset row along the bottom edge.
                 let hint = "Left drag  Sculpt     Right drag  Orbit     Shift + right / Middle  Pan     Wheel  Zoom";
-                let hint_pos = Pos2::new(rect.left() + 14.0, rect.bottom() - 12.0);
+                let hint_pos = Pos2::new(rect.left() + 14.0, rect.bottom() - 46.0);
                 painter.text(
                     hint_pos,
                     Align2::LEFT_BOTTOM,
@@ -3946,6 +4029,81 @@ impl EditorApp {
                         FontId::new(11.0, FontFamily::Proportional),
                         theme::TEXT,
                     );
+                }
+
+                // Camera presets and the wireframe toggle along the bottom-left of the viewport.
+                let btn_h = 24.0;
+                let row_y = rect.bottom() - 14.0 - btn_h;
+                let mut bx = rect.left() + 14.0;
+                for (label, yaw, pitch) in [
+                    ("Front", 0.0_f32, 0.0_f32),
+                    ("3/4", 0.62, 0.20),
+                    ("Side", std::f32::consts::FRAC_PI_2, 0.0),
+                    ("Back", std::f32::consts::PI, 0.0),
+                    ("Top", 0.0, 1.40),
+                ] {
+                    let w = 50.0;
+                    let r = Rect::from_min_size(Pos2::new(bx, row_y), Vec2::new(w, btn_h));
+                    let active = (self.camera.yaw - yaw).abs() < 0.01
+                        && (self.camera.pitch - pitch).abs() < 0.01;
+                    let resp = ui.put(
+                        r,
+                        egui::Button::new(
+                            RichText::new(label)
+                                .size(11.0)
+                                .color(if active { theme::TEXT } else { theme::MUTED }),
+                        )
+                        .fill(theme::alpha(theme::SURFACE, 205))
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            theme::alpha(
+                                if active {
+                                    theme::BRAND
+                                } else {
+                                    theme::LINE_STRONG
+                                },
+                                200,
+                            ),
+                        )),
+                    );
+                    if resp.clicked() {
+                        self.camera.yaw = yaw;
+                        self.camera.pitch = pitch;
+                        self.viewport_dirty = true;
+                    }
+                    bx += w + 6.0;
+                }
+                {
+                    let w = 58.0;
+                    let r = Rect::from_min_size(Pos2::new(bx + 6.0, row_y), Vec2::new(w, btn_h));
+                    let active = self.wireframe;
+                    let resp = ui.put(
+                        r,
+                        egui::Button::new(
+                            RichText::new("Wire")
+                                .size(11.0)
+                                .color(if active { theme::TEXT } else { theme::MUTED }),
+                        )
+                        .fill(theme::alpha(theme::SURFACE, 205))
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            theme::alpha(
+                                if active {
+                                    theme::BRAND
+                                } else {
+                                    theme::LINE_STRONG
+                                },
+                                200,
+                            ),
+                        )),
+                    )
+                    .on_hover_text("Draw the triangle edges over the shaded mesh");
+                    if resp.clicked() {
+                        self.wireframe = !self.wireframe;
+                        self.viewport_dirty = true;
+                    }
                 }
 
                 if dragging {

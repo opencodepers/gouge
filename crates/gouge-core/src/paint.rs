@@ -162,8 +162,9 @@ impl SculptDoc {
     /// Paint polypaint colour along world points (each point snaps to the surface). Surface
     /// cells within `radius` blend from their current colour toward `color` by falloff and
     /// `strength` (0..1). The protection mask weakens the blend by `1 - mask / 255`, so a
-    /// fully masked cell takes no colour. With X symmetry on, each point is mirrored across
-    /// X = 0. Undoable as one step.
+    /// fully masked cell takes no colour. Document symmetry applies: each point is repeated
+    /// on the enabled mirror planes and in radial copies around the Y axis. Undoable as one
+    /// step.
     pub fn paint_color(
         &mut self,
         points: &[Vec3],
@@ -183,13 +184,12 @@ impl SculptDoc {
         let vol = self.volume.clone();
         let mut changed: BTreeMap<BCoord, Box<[u8; COLOR_BLOCK_BYTES]>> = BTreeMap::new();
         let mut cells = 0usize;
-        let sym = self.symmetry_x;
+        let sym = self.symmetry();
         let mut centers: Vec<Vec3> = Vec::with_capacity(points.len() * 2);
         for &raw in points {
             let p = vol.snap_world(raw).unwrap_or(raw);
-            centers.push(p);
-            if sym && p.x.abs() > 1e-6 {
-                centers.push(Vec3::new(-p.x, p.y, p.z));
+            for q in sym.images(p) {
+                centers.push(q);
             }
         }
         let base = base_u8();

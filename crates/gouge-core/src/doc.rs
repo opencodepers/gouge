@@ -7,7 +7,9 @@
 //! - A remesh entry stores only the volume before the remesh and the target settings. Redo
 //!   resamples that volume again, which is deterministic.
 
-use crate::brush::{apply_dab, surface_normal, BrushKind, BrushParams, Dab, EditCtx, Falloff};
+use crate::brush::{
+    apply_dab, surface_normal, BrushKind, BrushParams, Dab, EditCtx, Falloff, Symmetry,
+};
 use crate::remesh::{
     carry_attributes, fill_small_holes, propagate_delta, propagate_delta_changed,
     resample_volume_opts,
@@ -56,6 +58,18 @@ pub struct StrokeSpec {
     pub spacing: f32,
     /// Overrides the document symmetry for this spec when set.
     pub symmetry_x: Option<bool>,
+    /// Overrides the document Y mirror for this spec when set.
+    #[serde(default)]
+    pub symmetry_y: Option<bool>,
+    /// Overrides the document Z mirror for this spec when set.
+    #[serde(default)]
+    pub symmetry_z: Option<bool>,
+    /// Overrides the document radial count around the Y axis for this spec when set.
+    #[serde(default)]
+    pub radial: Option<u32>,
+    /// Lazy mouse radius in world units for this spec (0 = off).
+    #[serde(default)]
+    pub lazy: Option<f32>,
     pub strokes: Vec<StrokePath>,
 }
 
@@ -68,6 +82,10 @@ impl Default for StrokeSpec {
             falloff: "smooth".to_owned(),
             spacing: 0.25,
             symmetry_x: None,
+            symmetry_y: None,
+            symmetry_z: None,
+            radial: None,
+            lazy: None,
             strokes: Vec::new(),
         }
     }
@@ -522,6 +540,12 @@ pub struct SculptDoc {
     /// Always equals `levels[active_level]`; kept as a direct field for existing callers.
     pub volume: Volume,
     pub symmetry_x: bool,
+    /// Mirror strokes across the Y = 0 plane.
+    pub symmetry_y: bool,
+    /// Mirror strokes across the Z = 0 plane.
+    pub symmetry_z: bool,
+    /// Radial symmetry copies around the Y axis (1 = off, 2 to 32).
+    pub radial: u32,
     /// Multires stack: `levels[0]` is the base field, each next level doubles the resolution.
     levels: Vec<Volume>,
     active_level: usize,
@@ -540,6 +564,9 @@ impl SculptDoc {
             name: name.into(),
             volume: volume.clone(),
             symmetry_x: false,
+            symmetry_y: false,
+            symmetry_z: false,
+            radial: 1,
             subtools: vec![SubTool {
                 name: "base".to_owned(),
                 levels: Vec::new(),
@@ -576,6 +603,9 @@ impl SculptDoc {
             name: doc_name.clone(),
             volume,
             symmetry_x: false,
+            symmetry_y: false,
+            symmetry_z: false,
+            radial: 1,
             subtools: vec![SubTool {
                 name: doc_name,
                 levels: Vec::new(),
@@ -659,6 +689,9 @@ impl SculptDoc {
             name: name.into(),
             volume,
             symmetry_x: false,
+            symmetry_y: false,
+            symmetry_z: false,
+            radial: 1,
             levels,
             active_level,
             subtools,
@@ -668,6 +701,29 @@ impl SculptDoc {
             total_steps: 0,
             history_budget: HISTORY_BUDGET_BYTES,
         })
+    }
+
+    /// Radial symmetry count clamped to the supported range (1 to 32).
+    pub fn radial_count(&self) -> u32 {
+        self.radial.clamp(1, 32)
+    }
+
+    /// Symmetry settings of the document.
+    pub fn symmetry(&self) -> Symmetry {
+        Symmetry {
+            x: self.symmetry_x,
+            y: self.symmetry_y,
+            z: self.symmetry_z,
+            radial: self.radial_count(),
+        }
+    }
+
+    /// Replace the document symmetry settings (radial is clamped to 1..=32).
+    pub fn set_symmetry(&mut self, sym: Symmetry) {
+        self.symmetry_x = sym.x;
+        self.symmetry_y = sym.y;
+        self.symmetry_z = sym.z;
+        self.radial = sym.radial_count();
     }
 
     /// Replace the active level's volume and refresh the mirror copy (used by paint.rs).
@@ -1422,9 +1478,18 @@ impl SculptDoc {
         if spec.strokes.is_empty() {
             return Err("stroke spec has no strokes".to_owned());
         }
-        let saved_sym = self.symmetry_x;
+        let saved = self.symmetry();
         if let Some(sym) = spec.symmetry_x {
             self.symmetry_x = sym;
+        }
+        if let Some(sym) = spec.symmetry_y {
+            self.symmetry_y = sym;
+        }
+        if let Some(sym) = spec.symmetry_z {
+            self.symmetry_z = sym;
+        }
+        if let Some(count) = spec.radial {
+            self.radial = count.clamp(1, 32);
         }
         let mut out = Vec::with_capacity(spec.strokes.len());
         for path in &spec.strokes {
@@ -1441,11 +1506,15 @@ impl SculptDoc {
                 falloff: default_falloff,
                 spacing: spec.spacing,
                 symmetry_x: self.symmetry_x,
+                symmetry_y: self.symmetry_y,
+                symmetry_z: self.symmetry_z,
+                radial: self.radial,
+                lazy: spec.lazy.unwrap_or(0.0).max(0.0),
             };
             let pts: Vec<Vec3> = path.points.iter().map(|p| Vec3::from_array(*p)).collect();
             out.push(self.apply_stroke(&params, &pts)?);
         }
-        self.symmetry_x = saved_sym;
+        self.set_symmetry(saved);
         Ok(out)
     }
 
@@ -2318,7 +2387,8 @@ impl SculptDoc {
     // ---------------- Polygroups and masks ----------------
 
     /// Paint polygroup `group` (1..=255) into surface cells within `radius` of each point.
-    /// Points snap to the surface. Undoable. Returns the number of cells painted.
+    /// Points snap to the surface and repeat under the document symmetry (mirror planes and
+    /// radial copies). Undoable. Returns the number of cells painted.
     pub fn paint_group(
         &mut self,
         points: &[Vec3],
@@ -2335,10 +2405,17 @@ impl SculptDoc {
             return Err("polygroup radius must be positive".to_owned());
         }
         let vol = self.levels[self.active_level].clone();
+        let sym = self.symmetry();
         let mut changed: BTreeMap<BCoord, [u8; BLOCK_POINTS]> = BTreeMap::new();
         let mut cells = 0usize;
+        let mut centers: Vec<Vec3> = Vec::with_capacity(points.len());
         for &raw in points {
             let p = vol.snap_world(raw).unwrap_or(raw);
+            for q in sym.images(p) {
+                centers.push(q);
+            }
+        }
+        for p in centers {
             let g = vol.world_to_grid(p);
             let r = radius * vol.res;
             for b in vol.blocks_in_grid_sphere(g, r) {
@@ -2945,41 +3022,39 @@ fn stroke_dabs_impl(
     }
     let grid_radius = (params.radius * vol.res).max(1.0);
     let strength = params.strength.clamp(-1.0, 1.0);
-    let snapped: Vec<Vec3> = points
+    let lazy = params.lazy.max(0.0);
+    let sym = params.symmetry();
+    // Lazy mouse: the brush follows an anchor that stays `lazy` world units behind the cursor.
+    // With zero lazy the raw points are used, so strokes are unchanged from earlier builds.
+    let path: Vec<Vec3> = if lazy > 0.0 && params.kind != BrushKind::Grab {
+        let step = (lazy * 0.2).max(vol.voxel_size()).max(1e-4);
+        lazy_path(points, lazy, step, with_tip)
+    } else {
+        points.to_vec()
+    };
+    let snapped: Vec<Vec3> = path
         .iter()
         .map(|&p| vol.snap_world(p).unwrap_or(p))
         .collect();
     let mut dabs: Vec<Dab> = Vec::new();
-    let sym = params.symmetry_x;
 
     let push = |dabs: &mut Vec<Dab>, c_world: Vec3, n_world: Vec3, delta_world: Vec3| {
-        let center = vol.world_to_grid(c_world);
-        let normal = if n_world.length_squared() > 1e-10 {
-            n_world.normalize()
-        } else {
-            Vec3::Y
-        };
-        let delta = delta_world * vol.res;
-        dabs.push(Dab {
-            kind: params.kind,
-            center,
-            normal,
-            radius: grid_radius,
-            strength,
-            falloff: params.falloff,
-            delta,
-        });
-        if sym && c_world.x.abs() > 1e-6 {
-            let m_world = Vec3::new(-c_world.x, c_world.y, c_world.z);
-            let m_normal = Vec3::new(-normal.x, normal.y, normal.z);
+        for (c, n, d) in sym.transform(c_world, n_world, delta_world) {
+            let center = vol.world_to_grid(c);
+            let normal = if n.length_squared() > 1e-10 {
+                n.normalize()
+            } else {
+                Vec3::Y
+            };
+            let delta = d * vol.res;
             dabs.push(Dab {
                 kind: params.kind,
-                center: vol.world_to_grid(m_world),
-                normal: m_normal,
+                center,
+                normal,
                 radius: grid_radius,
                 strength,
                 falloff: params.falloff,
-                delta: Vec3::new(-delta.x, delta.y, delta.z),
+                delta,
             });
         }
     };
@@ -3024,6 +3099,55 @@ fn stroke_dabs_impl(
         push(&mut dabs, c, n, Vec3::ZERO);
     }
     Ok(dabs)
+}
+
+/// Lazy mouse path. The raw cursor polyline is walked in fine steps (`step` world units). A
+/// moving anchor stays `radius` behind the cursor: it only moves when the cursor leaves the
+/// circle of that radius around it, and then it slides to the circle edge. Small cursor jitter
+/// inside the circle therefore never reaches the brush. With `catch_up` (the finished stroke)
+/// the anchor walks straight to the last cursor point, so the stroke still ends where the
+/// cursor stopped. Deterministic for a fixed point list.
+fn lazy_path(points: &[Vec3], radius: f32, step: f32, catch_up: bool) -> Vec<Vec3> {
+    let mut out: Vec<Vec3> = vec![points[0]];
+    let mut anchor = points[0];
+    let mut prev = points[0];
+    let push_anchor = |anchor: &mut Vec3, out: &mut Vec<Vec3>, p: Vec3| {
+        let d = p - *anchor;
+        let len = d.length();
+        if len > radius {
+            *anchor = p - d * (radius / len);
+            if (*anchor - *out.last().unwrap()).length_squared() > 1e-12 {
+                out.push(*anchor);
+            }
+        }
+    };
+    for &p in &points[1..] {
+        let seg = p - prev;
+        let len = seg.length();
+        if len > 1e-9 {
+            let n = (len / step).ceil().max(1.0) as usize;
+            for i in 1..=n {
+                let q = prev + seg * (i as f32 / n as f32);
+                push_anchor(&mut anchor, &mut out, q);
+            }
+        }
+        prev = p;
+    }
+    if catch_up {
+        let last = *points.last().unwrap();
+        let d = last - anchor;
+        let len = d.length();
+        if len > 1e-6 {
+            let n = (len / step).ceil().max(1.0) as usize;
+            for i in 1..=n {
+                let q = anchor + d * (i as f32 / n as f32);
+                if (q - *out.last().unwrap()).length_squared() > 1e-12 {
+                    out.push(q);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Resample a volume onto a new voxel resolution by trilinear sampling of the old field.

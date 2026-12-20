@@ -14,7 +14,10 @@ pub use quads::{
     write_obj_quads, write_ply_faces, write_ply_quads,
 };
 pub use retopo::{retopo_volume, RetopoOptions, RetopoResult, RetopoStats};
-pub use topology::{extract_doc_mesh, merge_meshes, split_by_polygroup, SplitResult};
+pub use topology::{
+    extract_doc_mesh, extract_doc_mesh_materials, material_index, merge_meshes, split_by_polygroup,
+    SplitResult,
+};
 
 mod decimate;
 mod quads;

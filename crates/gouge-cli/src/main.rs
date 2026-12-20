@@ -49,6 +49,8 @@ enum Commands {
     SetLevel(SetLevelArgs),
     /// Delete every multires level above the active one
     DeleteHigher(LevelReadArgs),
+    /// Show or change mirror symmetry planes and radial symmetry copies
+    Symmetry(SymmetryArgs),
     /// List the morph layers of the active subtool
     Layers(JsonPathArgs),
     /// Add a morph layer on the active level and select it for stroke recording
@@ -71,6 +73,8 @@ enum Commands {
     SubtoolSelect(IndexArgs),
     /// Rename a subtool
     SubtoolRename(RenameArgs),
+    /// Set the material of a subtool
+    SubtoolMaterial(SubtoolMaterialArgs),
     /// Show or hide a subtool
     SubtoolVisible(VisibleArgs),
     /// Duplicate the active subtool
@@ -146,6 +150,15 @@ struct NewArgs {
     /// Enable X mirror symmetry
     #[arg(long)]
     symmetry_x: bool,
+    /// Enable Y mirror symmetry
+    #[arg(long)]
+    symmetry_y: bool,
+    /// Enable Z mirror symmetry
+    #[arg(long)]
+    symmetry_z: bool,
+    /// Radial symmetry copies around the Y axis (1 = off, 2 to 32)
+    #[arg(long, value_name = "N")]
+    radial: Option<u32>,
 }
 
 #[derive(Args, Debug)]
@@ -188,10 +201,41 @@ struct BrushArgs {
     /// Mirror the stroke across the X = 0 plane for this command
     #[arg(long)]
     symmetry_x: bool,
-    /// Disable the document symmetry for this command
+    /// Mirror the stroke across the Y = 0 plane for this command
+    #[arg(long)]
+    symmetry_y: bool,
+    /// Mirror the stroke across the Z = 0 plane for this command
+    #[arg(long)]
+    symmetry_z: bool,
+    /// Radial copies around the Y axis for this command (1 turns radial symmetry off)
+    #[arg(long, value_name = "N")]
+    radial: Option<u32>,
+    /// Lazy mouse radius in world units: the brush stays this far behind the cursor (0 = off)
+    #[arg(long, default_value_t = 0.0)]
+    lazy: f32,
+    /// Disable the document X symmetry for this command
     #[arg(long, conflicts_with = "symmetry_x")]
     no_symmetry_x: bool,
     /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SymmetryArgs {
+    path: PathBuf,
+    /// Mirror across the X = 0 plane (true or false)
+    #[arg(long, action = clap::ArgAction::Set)]
+    x: Option<bool>,
+    /// Mirror across the Y = 0 plane (true or false)
+    #[arg(long, action = clap::ArgAction::Set)]
+    y: Option<bool>,
+    /// Mirror across the Z = 0 plane (true or false)
+    #[arg(long, action = clap::ArgAction::Set)]
+    z: Option<bool>,
+    /// Radial copies around the Y axis (1 = off, 2 to 32)
+    #[arg(long, value_name = "N")]
+    radial: Option<u32>,
     #[arg(long)]
     json: bool,
 }
@@ -335,6 +379,18 @@ struct SubtoolAddArgs {
     /// Move the new subtool in world units: "x,y,z"
     #[arg(long, allow_hyphen_values = true)]
     offset: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SubtoolMaterialArgs {
+    path: PathBuf,
+    #[arg(long, value_name = "N")]
+    index: usize,
+    /// Material: clay, stone, terracotta or graphite
+    #[arg(long)]
+    material: String,
     #[arg(long)]
     json: bool,
 }
@@ -803,7 +859,11 @@ fn mesh_info_json(doc: &mut SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms:
         "bounds": bounds,
         "voxel_size_mm": gouge_core::doc::voxel_mm_for_res(stats.res),
         "mm_per_unit": gouge_core::MM_PER_UNIT,
+        "format_version": gouge_core::fileio::FORMAT_VERSION,
         "symmetry_x": doc.symmetry_x,
+        "symmetry_y": doc.symmetry_y,
+        "symmetry_z": doc.symmetry_z,
+        "radial": doc.radial_count(),
         "active_level": doc.active_level(),
         "level_count": doc.level_count(),
         "active_subtool": doc.active_subtool(),
@@ -853,7 +913,10 @@ fn print_info_text(info: &Value) {
             hi[2].as_f64().unwrap_or(0.0)
         );
     }
-    println!("symmetry_x: {}", info["symmetry_x"]);
+    println!(
+        "symmetry: x={} y={} z={} radial={}",
+        info["symmetry_x"], info["symmetry_y"], info["symmetry_z"], info["radial"]
+    );
     println!(
         "levels: {} (active {})",
         info["level_count"], info["active_level"]
@@ -939,6 +1002,14 @@ fn cmd_new(args: NewArgs) -> Result<(), String> {
     });
     let mut doc = SculptDoc::new(name, volume);
     doc.symmetry_x = args.symmetry_x;
+    doc.symmetry_y = args.symmetry_y;
+    doc.symmetry_z = args.symmetry_z;
+    if let Some(r) = args.radial {
+        if !(1..=32).contains(&r) {
+            return Err("radial must be 1 to 32 (1 turns radial symmetry off)".to_owned());
+        }
+        doc.radial = r;
+    }
     let bytes = save_doc(&doc, &args.path)?;
     let stats = doc.volume.stats();
     println!("Created {}", args.path.display());
@@ -985,17 +1056,35 @@ fn apply_stroke_args(doc: &mut SculptDoc, args: &Value) -> Result<Value, String>
         .unwrap_or("smooth");
     let falloff =
         Falloff::parse(falloff_name).ok_or_else(|| format!("unknown falloff '{falloff_name}'"))?;
-    let sym = match args.get("symmetry_x").and_then(Value::as_bool) {
-        Some(v) => v,
-        None => doc.symmetry_x,
-    };
+    let sym = doc.symmetry();
     let params = BrushParams {
         kind,
         radius: args.get("radius").and_then(Value::as_f64).unwrap_or(0.1) as f32,
         strength: args.get("strength").and_then(Value::as_f64).unwrap_or(0.5) as f32,
         falloff,
         spacing: args.get("spacing").and_then(Value::as_f64).unwrap_or(0.25) as f32,
-        symmetry_x: sym,
+        symmetry_x: args
+            .get("symmetry_x")
+            .and_then(Value::as_bool)
+            .unwrap_or(sym.x),
+        symmetry_y: args
+            .get("symmetry_y")
+            .and_then(Value::as_bool)
+            .unwrap_or(sym.y),
+        symmetry_z: args
+            .get("symmetry_z")
+            .and_then(Value::as_bool)
+            .unwrap_or(sym.z),
+        radial: args
+            .get("radial")
+            .and_then(Value::as_u64)
+            .map(|v| (v as u32).clamp(1, 32))
+            .unwrap_or(sym.radial),
+        lazy: args
+            .get("lazy")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as f32,
     };
     let t = Instant::now();
     let stats = doc.apply_stroke(&params, &pts)?;
@@ -1015,6 +1104,15 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
         if args.symmetry_x {
             doc.symmetry_x = true;
         }
+        if args.symmetry_y {
+            doc.symmetry_y = true;
+        }
+        if args.symmetry_z {
+            doc.symmetry_z = true;
+        }
+        if let Some(r) = args.radial {
+            doc.radial = r.clamp(1, 32);
+        }
         for stats in doc.apply_spec(&spec)? {
             results.push(serde_json::to_value(stats).map_err(|e| e.to_string())?);
         }
@@ -1027,18 +1125,22 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
             .ok_or_else(|| format!("unknown brush '{}'", args.brush))?;
         let falloff = Falloff::parse(&args.falloff)
             .ok_or_else(|| format!("unknown falloff '{}'", args.falloff))?;
-        let sym = if args.no_symmetry_x {
-            false
-        } else {
-            args.symmetry_x || doc.symmetry_x
-        };
+        let sym = doc.symmetry();
         let params = BrushParams {
             kind,
             radius: args.radius,
             strength: args.strength,
             falloff,
             spacing: args.spacing,
-            symmetry_x: sym,
+            symmetry_x: if args.no_symmetry_x {
+                false
+            } else {
+                args.symmetry_x || sym.x
+            },
+            symmetry_y: args.symmetry_y || sym.y,
+            symmetry_z: args.symmetry_z || sym.z,
+            radial: args.radial.map(|r| r.clamp(1, 32)).unwrap_or(sym.radial),
+            lazy: args.lazy.max(0.0),
         };
         let t = Instant::now();
         let stats = doc.apply_stroke(&params, &pts)?;
@@ -1170,6 +1272,52 @@ fn cmd_subdivide(args: LevelReadArgs) -> Result<(), String> {
         println!("Saved {}", args.path.display());
     }
     Ok(())
+}
+
+fn symmetry_value(doc: &SculptDoc) -> Value {
+    json!({
+        "symmetry_x": doc.symmetry_x,
+        "symmetry_y": doc.symmetry_y,
+        "symmetry_z": doc.symmetry_z,
+        "radial": doc.radial_count()
+    })
+}
+
+fn cmd_symmetry(args: SymmetryArgs) -> Result<(), String> {
+    if args.x.is_none() && args.y.is_none() && args.z.is_none() && args.radial.is_none() {
+        return Err("pass at least one of --x, --y, --z or --radial".to_owned());
+    }
+    if let Some(r) = args.radial {
+        if !(1..=32).contains(&r) {
+            return Err("radial must be 1 to 32 (1 turns radial symmetry off)".to_owned());
+        }
+    }
+    let mut doc = load_doc(&args.path)?;
+    if let Some(v) = args.x {
+        doc.symmetry_x = v;
+    }
+    if let Some(v) = args.y {
+        doc.symmetry_y = v;
+    }
+    if let Some(v) = args.z {
+        doc.symmetry_z = v;
+    }
+    if let Some(r) = args.radial {
+        doc.radial = r;
+    }
+    let bytes = save_after(&doc, &args.path)?;
+    let mut v = symmetry_value(&doc);
+    v["saved_bytes"] = json!(bytes);
+    json_out(&v, args.json, || {
+        println!(
+            "symmetry: x={} y={} z={} radial={}",
+            doc.symmetry_x,
+            doc.symmetry_y,
+            doc.symmetry_z,
+            doc.radial_count()
+        );
+        println!("Saved {}", args.path.display());
+    })
 }
 
 fn cmd_set_level(args: SetLevelArgs) -> Result<(), String> {
@@ -1512,6 +1660,14 @@ fn cmd_subtool_select(args: IndexArgs) -> Result<(), String> {
 fn cmd_subtool_rename(args: RenameArgs) -> Result<(), String> {
     let mut doc = load_doc(&args.path)?;
     let info = doc.rename_subtool(args.index, &args.name)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || print_subtools_text(&v))
+}
+
+fn cmd_subtool_material(args: SubtoolMaterialArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.set_subtool_material(args.index, &args.material)?;
     save_after(&doc, &args.path)?;
     let v = serde_json::to_value(info).map_err(|e| e.to_string())?;
     json_out(&v, args.json, || print_subtools_text(&v))
@@ -2340,8 +2496,8 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
     let material = Material::parse(&args.material)
         .ok_or_else(|| format!("unknown material '{}'", args.material))?;
     let t = Instant::now();
-    let mesh = if let Some(target) = args.retopo {
-        gouge_mesh::retopo_volume(
+    let (mesh, material_slots) = if let Some(target) = args.retopo {
+        let mesh = gouge_mesh::retopo_volume(
             &doc.volume,
             &RetopoOptions {
                 target_quads: target,
@@ -2350,9 +2506,11 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
                 loops: true,
             },
         )?
-        .mesh
+        .mesh;
+        (mesh, None)
     } else {
-        gouge_mesh::extract_doc_mesh(doc, true)
+        let (mesh, slots) = gouge_mesh::extract_doc_mesh_materials(doc);
+        (mesh, Some(slots))
     };
     let extraction_ms = t.elapsed().as_secs_f64() * 1000.0;
     let mut settings = RenderSettings {
@@ -2391,6 +2549,7 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
         positions: &mesh.positions,
         normals: &mesh.normals,
         colors: colors.as_deref(),
+        materials: material_slots.as_deref(),
         indices: &mesh.indices,
     };
     let rgba = renderer.render_rgba(Some(scene), &settings)?;
@@ -2408,6 +2567,7 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
             "material": material.name(),
             "view": view,
             "vertex_color": colors.is_some(),
+            "subtool_materials": material_slots.is_some(),
             "triangles": mesh.triangle_count(),
             "vertices": mesh.vertex_count(),
             "bytes": bytes,
@@ -2498,6 +2658,19 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     .get("symmetry_x")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                d.symmetry_y = step
+                    .get("symmetry_y")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                d.symmetry_z = step
+                    .get("symmetry_z")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                d.radial = step
+                    .get("radial")
+                    .and_then(Value::as_u64)
+                    .map(|v| (v as u32).clamp(1, 32))
+                    .unwrap_or(1);
                 if let Some(p) = step.get("path").and_then(Value::as_str) {
                     save_doc(&d, &resolve(p)).map_err(step_no)?;
                     path = Some(resolve(p));
@@ -2762,9 +2935,9 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                 );
             }
             "subtool_add" | "subtool_duplicate" | "subtool_remove" | "subtool_select"
-            | "subtool_rename" | "subtool_visible" | "subtool_merge" | "subtool_split"
-            | "group_paint" | "group_fill" | "group_clear" | "mask_group" | "mask_grow"
-            | "mask_shrink" | "mask_invert" | "mask_clear" | "retopo" => {
+            | "subtool_rename" | "subtool_visible" | "subtool_material" | "subtool_merge"
+            | "subtool_split" | "group_paint" | "group_fill" | "group_clear" | "mask_group"
+            | "mask_grow" | "mask_shrink" | "mask_invert" | "mask_clear" | "retopo" => {
                 let d = doc
                     .as_mut()
                     .ok_or_else(|| step_no("no document open".to_owned()))?;
@@ -2841,6 +3014,15 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         let v = step.get("visible").and_then(Value::as_bool).unwrap_or(true);
                         d.set_subtool_visible(idx, v).map_err(step_no)?;
                         println!("[{index}] subtool_visible index={idx} visible={v}");
+                    }
+                    "subtool_material" => {
+                        let idx = step.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let material = step
+                            .get("material")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| step_no("\"material\" is required".to_owned()))?;
+                        d.set_subtool_material(idx, material).map_err(step_no)?;
+                        println!("[{index}] subtool_material index={idx} material={material}");
                     }
                     "subtool_merge" => {
                         let idx = step.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -3232,15 +3414,41 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                 let d = doc
                     .as_mut()
                     .ok_or_else(|| step_no("no document open".to_owned()))?;
-                let x = step
-                    .get("x")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| step_no("\"x\" (boolean) is required".to_owned()))?;
-                d.symmetry_x = x;
+                let x = step.get("x").and_then(Value::as_bool);
+                let y = step.get("y").and_then(Value::as_bool);
+                let z = step.get("z").and_then(Value::as_bool);
+                let radial = step.get("radial").and_then(Value::as_u64).map(|v| v as u32);
+                if x.is_none() && y.is_none() && z.is_none() && radial.is_none() {
+                    return Err(step_no(
+                        "pass at least one of \"x\", \"y\", \"z\" (boolean) or \"radial\" (1 to 32)"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(r) = radial {
+                    if !(1..=32).contains(&r) {
+                        return Err(step_no("\"radial\" must be 1 to 32".to_owned()));
+                    }
+                    d.radial = r;
+                }
+                if let Some(v) = x {
+                    d.symmetry_x = v;
+                }
+                if let Some(v) = y {
+                    d.symmetry_y = v;
+                }
+                if let Some(v) = z {
+                    d.symmetry_z = v;
+                }
                 if let Some(p) = &path {
                     save_doc(d, p).map_err(step_no)?;
                 }
-                println!("[{index}] symmetry_x={x}");
+                println!(
+                    "[{index}] symmetry x={} y={} z={} radial={}",
+                    d.symmetry_x,
+                    d.symmetry_y,
+                    d.symmetry_z,
+                    d.radial_count()
+                );
             }
             "undo" | "redo" => {
                 let d = doc
@@ -3473,6 +3681,7 @@ fn main() {
         Commands::Subdivide(a) => cmd_subdivide(a),
         Commands::Levels(a) => cmd_levels(a),
         Commands::SetLevel(a) => cmd_set_level(a),
+        Commands::Symmetry(a) => cmd_symmetry(a),
         Commands::DeleteHigher(a) => cmd_delete_higher(a),
         Commands::Layers(a) => cmd_layers(a),
         Commands::LayerAdd(a) => cmd_layer_add(a),
@@ -3485,6 +3694,7 @@ fn main() {
         Commands::SubtoolAdd(a) => cmd_subtool_add(a),
         Commands::SubtoolSelect(a) => cmd_subtool_select(a),
         Commands::SubtoolRename(a) => cmd_subtool_rename(a),
+        Commands::SubtoolMaterial(a) => cmd_subtool_material(a),
         Commands::SubtoolVisible(a) => cmd_subtool_visible(a),
         Commands::SubtoolDuplicate(a) => cmd_subtool_duplicate(a),
         Commands::SubtoolRemove(a) => cmd_subtool_remove(a),

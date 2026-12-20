@@ -446,3 +446,43 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** Do not build it in v1.0.0. The sparse block format stores 9 x 9 x 9 samples per 8 x 8 x 8 cell block on a uniform grid per level. Extraction (dual contouring per block from one shared apron), the resampler (`resample_volume_opts`), multires propagation (fixed ratio per level), split (grid-level classification), retopology working resolution, and the `.gouge` v5 format all assume that one resolution per level. Local density would require a variable-resolution grid carried through all of those paths and a new file encoding, and every one of the five areas changed in this release would have to handle mixed-density blocks. That is a release-sized change with a real regression risk on the features shipped here, so it is left out and one resolution per level stays documented.
 
 **Consequences and honesty.** Adaptive density remains on the roadmap as an open item; no controls or flags for it exist. The reason is stated in the CHANGELOG, ROADMAP, README, SPEC and this record.
+
+## D-57: Full symmetry is one `Symmetry` transform with world-position dedupe
+
+**Context.** v1.1.0 adds Y and Z mirror planes and radial copies around Y to the single X mirror flag. Symmetry must reach sculpt strokes, polypaint and polygroup paint, and must not change results of existing X-symmetric documents or the v0.1.0 golden hashes.
+
+**Decision.** `Symmetry { x, y, z, radial }` in `gouge-core/src/brush.rs` produces the images of a dab (`transform(p, n, d)`): the mirror planes that are on, then `radial` rotations around the Y axis by `k * 360 / radial` degrees for `k = 1..radial`. Images whose world position is within 1e-6 units of an image already in the list are dropped. With only X on, this gives the same result as the old rule (mirror across X = 0 when `|center.x| > 1e-6`), which the golden test confirmed: an earlier 1e-4 threshold silently removed 8 dabs from the stone stroke near the centre line and failed the golden test, so the 1e-6 threshold was kept. `SculptDoc` stores `symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`; `symmetry()` joins them, `set_symmetry(Symmetry)` sets all four. `paint_color` and `paint_group` expand their points through `Symmetry::images`.
+
+**Consequences and honesty.** Radial is around Y only and capped at 32. A stroke on a mirror plane or on the Y axis is applied once, not doubled. Symmetry is a document flag and is not an undo step. The CLI `brush --radial` and MCP `apply_stroke.radial` override only that call; the document value changes only through `gouge symmetry` / `set_symmetry`.
+
+## D-58: Lazy mouse is an anchor path computed from the stroke prefix
+
+**Context.** Lazy mouse should keep the brush a set distance behind the cursor on a smoothed path and still reach the release point, and live editor strokes must commit the same result as one-shot CLI and MCP strokes.
+
+**Decision.** `BrushParams.lazy` is a radius in world units. `lazy_path(points, radius, step, with_tip)` resamples the stroke polyline at fine steps of `max(0.2 * lazy, voxel, 1e-4)`, walks an anchor `lazy` behind the cursor along the path and emits a dab every `step = max(spacing * radius, 0.5 * voxel)`; when the remaining distance to the cursor is less than `lazy` (always at the end of a one-shot stroke, i.e. `with_tip`), the anchor catches up to the cursor with intermediate steps. `StrokeSession::step_stroke` calls the same function over the whole stroke so far without the tip, and `finish_stroke` calls it with the tip, so a live session and one `apply_stroke` give the same dabs. Zero lazy returns the input points unchanged.
+
+**Consequences and honesty.** Lazy mouse smooths the dab path; it is not pen pressure and the editor draws no trailing anchor ring. A straight stroke gets no time saving, and on this VM lazy mouse made the saw-tooth benchmark faster only because it produced about 50 dabs instead of 278.
+
+## D-59: `.gouge` version 6 adds symmetry fields with defaults, old files rewrite as v6
+
+**Context.** Y mirror, Z mirror and radial must be saved with the document.
+
+**Decision.** Bump `FORMAT_VERSION` to 6. `HeaderV3` gains `symmetry_y`, `symmetry_z` and `radial` (serde defaults false, false, 1), written for version 6 and read only for version >= 6; `radial` is clamped to 1..=32 on load. The reader still accepts versions 1 to 5 and the writer always writes 6.
+
+**Consequences and honesty.** v1 to v5 files open with Y/Z mirror off and radial 1 and rewrite as v6. A file with symmetry off has the same size as in v5 apart from the version number. Binaries older than v1.1.0 reject v6 files with their supported-versions message instead of misreading them.
+
+## D-60: Per-subtool materials travel as a per-vertex slot into a fixed shader palette
+
+**Context.** Merged renders used one material for all visible subtools even though each subtool stores its own material.
+
+**Decision.** `gouge-mesh::extract_doc_mesh_materials(doc)` merges visible subtools as `extract_doc_mesh` does and returns one slot per vertex (`material_index`: clay 0, stone 1, terracotta 2, graphite 3, unknown 0). `gouge-render` adds a flat `mat` vertex attribute, a `SceneMesh.materials` slice, and the four palette colours and deep colours as shader constants; when slots are present the fragment shader picks the material colour by slot instead of the single material. Vertex colour, when supplied (`--view painted|mask|polygroup`), still overrides albedo, so the behaviour of the existing view modes does not change. `render_mesh_png` passes no slots.
+
+**Consequences and honesty.** Per-subtool materials affect renders only; OBJ/PLY export is unchanged (vertex colour carries polypaint only), the four materials have fixed colours, and the editor material swatch now also stores the material on the active subtool so the editor can produce multi-material documents. On the benchmark document a mixed three-material render took the same time as an all-clay render on llvmpipe.
+
+## D-61: Editor polish fits the 900 px layout by replacing Mirror X and using the viewport bottom-left
+
+**Context.** The Sculpt tab already fits at 1440 x 900 without scrolling. Adding Y/Z symmetry, radial copies, lazy mouse, camera presets and a wire toggle must keep every tab visible and clickable at that size.
+
+**Decision.** The single Mirror X checkbox becomes a **Symmetry** row of three toggle buttons (**X**, **Y**, **Z**) and a **Radial** drag value (1 to 16, so the row fits; the engine supports 1 to 32) followed by a **Lazy mouse** slider (0 to 0.20). The camera presets (**Front**, **3/4**, **Side**, **Back**, **Top**) and the **Wire** toggle sit on the viewport bottom-left as overlay buttons at `rect.bottom() - 14 - 24`, and the control hint line moved up to `rect.bottom() - 46` so they do not overlap. Quick keys `[` / `]` (radius x0.9 / x1.1) and `,` / `.` (strength -0.05 / +0.05, clamped) are handled only when no text field has focus and with plain modifiers. The material swatch keeps its viewport preview and also calls `set_subtool_material` on the active subtool.
+
+**Consequences and honesty.** The presets set fixed angles (not animated) and Wire toggles the existing line overlay. Radial above 16 is CLI/MCP only. The layout was checked with a headless screenshot at 1440 x 900 and a headless input test that clicks the new controls; no live window was opened on the build VM.

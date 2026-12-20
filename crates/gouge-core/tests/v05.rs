@@ -55,6 +55,7 @@ fn polypaint_paints_by_polygroup_and_round_trips_v4() {
         falloff: Falloff::Smooth,
         spacing: 0.25,
         symmetry_x: false,
+        ..Default::default()
     };
     doc.apply_stroke(&mask_params, &[right]).unwrap();
     assert!(
@@ -113,8 +114,9 @@ fn polypaint_paints_by_polygroup_and_round_trips_v4() {
     let (_, painted) = doc.pick_color(right).unwrap();
     assert!(painted, "red paint is back after undo");
 
-    // Save and load in format v5 keeps polypaint on the active level, across subtools and levels.
-    assert_eq!(fileio::FORMAT_VERSION, 5);
+    // Save and load in the current format keeps polypaint on the active level, across subtools
+    // and levels.
+    assert_eq!(fileio::FORMAT_VERSION, 6);
     doc.subdivide().unwrap();
     doc.set_level(0).unwrap();
     save_doc(&doc, &path).unwrap();

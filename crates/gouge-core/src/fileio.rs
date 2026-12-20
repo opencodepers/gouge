@@ -1,10 +1,10 @@
 //! `.gouge` document file format: a small JSON header followed by raw little-endian samples.
 //!
-//! Layout (format version 5, written by v1.0.0 and later):
-//! - magic `GOUGE\0` + format version `u16` (little endian) = 5
+//! Layout (format version 6, written by v1.1.0 and later):
+//! - magic `GOUGE\0` + format version `u16` (little endian) = 6
 //! - header length `u32` (little endian)
-//! - UTF-8 JSON header: format tag, version, writer version, name, symmetry flag,
-//!   `active_subtool`, and `subtools`: one entry per subtool with `name`, `visible`,
+//! - UTF-8 JSON header: format tag, version, writer version, name, the symmetry settings
+//!   (`symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`), `active_subtool`, and `subtools`: one entry per subtool with `name`, `visible`,
 //!   `material`, `active_level`, `levels` (one entry per multires level: `res`, `origin`,
 //!   `solid` columns, `blocks`, `masks`, `groups`, `colors`), `layers` (one entry per morph
 //!   layer: `name`, `level`, `strength`, `muted`, `deltas` block coordinates) and
@@ -14,7 +14,8 @@
 //!   (3 x `u8`) per colour block; then for each layer of the subtool in order: 729 `f32`
 //!   delta samples per listed delta block
 //!
-//! Format version 4 (v0.5.0, v0.6.0) has the same header without layers; version 3 (v0.4.0)
+//! Format version 5 (v1.0.0) has the same header without the Y/Z mirror and radial fields;
+//! format version 4 (v0.5.0, v0.6.0) has the same header without layers; version 3 (v0.4.0)
 //! has no colour blocks; version 2 (v0.3.0) has one level stack and no groups or colours;
 //! version 1 (v0.1.0, v0.2.0) has one flat level. All still load.
 
@@ -29,7 +30,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
 /// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 5;
+pub const FORMAT_VERSION: u16 = 6;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -107,6 +108,10 @@ struct SubToolHeader {
     active_layer: Option<usize>,
 }
 
+fn default_radial() -> u32 {
+    1
+}
+
 #[derive(Serialize, Deserialize)]
 struct HeaderV3 {
     format: String,
@@ -114,6 +119,12 @@ struct HeaderV3 {
     gouge_version: String,
     name: String,
     symmetry_x: bool,
+    #[serde(default)]
+    symmetry_y: bool,
+    #[serde(default)]
+    symmetry_z: bool,
+    #[serde(default = "default_radial")]
+    radial: u32,
     active_subtool: usize,
     subtools: Vec<SubToolHeader>,
 }
@@ -215,6 +226,9 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
         gouge_version: env!("CARGO_PKG_VERSION").to_owned(),
         name: doc.name.clone(),
         symmetry_x: doc.symmetry_x,
+        symmetry_y: doc.symmetry_y,
+        symmetry_z: doc.symmetry_z,
+        radial: doc.radial_count(),
         active_subtool: doc.active_subtool(),
         subtools: sub_headers,
     };
@@ -278,7 +292,7 @@ fn read_level(bytes: &[u8], cursor: &mut usize, lh: &LevelHeader) -> Result<Volu
     Ok(vol)
 }
 
-/// Parse a document from bytes. Reads format versions 1, 2, 3, 4 and 5.
+/// Parse a document from bytes. Reads format versions 1, 2, 3, 4, 5 and 6.
 pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
     if bytes.len() < 12 || &bytes[..6] != MAGIC {
         return Err("not a Gouge document (bad magic)".to_owned());
@@ -411,6 +425,13 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
     }
     let mut doc = SculptDoc::from_subtools(header.name, subtools, header.active_subtool)?;
     doc.symmetry_x = header.symmetry_x;
+    // Y and Z mirror and radial symmetry arrive with format version 6; older files default
+    // to off.
+    if version >= 6 {
+        doc.symmetry_y = header.symmetry_y;
+        doc.symmetry_z = header.symmetry_z;
+        doc.radial = header.radial.clamp(1, 32);
+    }
     Ok(doc)
 }
 

@@ -21,6 +21,7 @@ fn brush(kind: BrushKind, radius: f32, strength: f32) -> BrushParams {
         falloff: Falloff::Smooth,
         spacing: 0.25,
         symmetry_x: false,
+        ..Default::default()
     }
 }
 

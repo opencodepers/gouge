@@ -27,7 +27,9 @@ Commands:
   layer-mute  Mute or unmute a layer
   layer-remove  Remove a layer and take its effect out of the level
   layer-bake  Bake a layer's effect into the base field and remove the layer
+  symmetry  Set mirror symmetry (X, Y, Z) and radial copies around Y
   insert-mesh  Insert a starter shape or OBJ mesh into the active level
+  subtool-material  Set the material of a subtool (clay, stone, terracotta, graphite)
   import  Voxelize an OBJ mesh into a new .gouge document
   export  Export the extracted mesh as OBJ, PLY or STL
   blockout  Build a coarse base volume from a text prompt or sketch/image
@@ -43,7 +45,7 @@ Global options:
 
 Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. Errors go to stderr as `error: <message>`.
 
-`gouge --version` prints `gouge 0.6.0`.
+`gouge --version` prints `gouge 1.1.0`.
 
 ## World space and the `.gouge` format
 
@@ -52,7 +54,7 @@ Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. E
 - One world unit is 100 mm (`mm_per_unit: 100`). A voxel at resolution 224 is 100 / 224 = 0.446 mm; a 2 mm voxel target equals 50 voxels per unit.
 - Field edits, remesh resampling and mesh extraction run on several threads (`--threads N` or `GOUGE_THREADS=N`). The result never depends on the thread count: the same input gives byte-identical output with 1 or 8 threads.
 - Brush radius is in world units. Points passed to a stroke snap onto the nearest surface; points further than the active band from the surface are ignored.
-- A `.gouge` file (format version 5 since v1.0.0) stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask, polygroup and RGB colour blocks, solid z-ranges per block column, resolution and origin, plus the document name, symmetry flag, active subtool, and for each subtool its name, visibility, material, active level, selected morph layer and morph layers (name, level, strength, muted, delta block list and 729-float delta blocks after the subtool's level payloads; see [SPEC.md](SPEC.md)). Versions 1 to 4 still open and rewrite as version 5. Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh. A file without layers has the same layout and size as under version 4 apart from the version number.
+- A `.gouge` file (format version 6 since v1.1.0; version 5 in v1.0.0) stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask, polygroup and RGB colour blocks, solid z-ranges per block column, resolution and origin, plus the document name, symmetry (`symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`), active subtool, and for each subtool its name, visibility, material, active level, selected morph layer and morph layers (name, level, strength, muted, delta block list and 729-float delta blocks after the subtool's level payloads; see [SPEC.md](SPEC.md)). Versions 1 to 5 still open and rewrite as version 6 (old files load with Y/Z mirror off and radial 1). Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh. A file with symmetry off has the same layout and size as under version 5 apart from the version number.
 - Files are deterministic: the same shape and resolution produce byte-identical files.
 
 ## `gouge new`
@@ -65,6 +67,9 @@ gouge new [OPTIONS] <PATH>
   --name <NAME>    Document name [default: the shape name]
   --force          Overwrite an existing file
   --symmetry-x     Enable X mirror symmetry
+  --symmetry-y     Enable Y mirror symmetry
+  --symmetry-z     Enable Z mirror symmetry
+  --radial <N>     Radial copies around the Y axis, 1 to 32 (1 = off)
 ```
 
 Builds a starter shape and saves it. Without `--force`, an existing file is an error.
@@ -99,7 +104,7 @@ resolution: 224 voxels/unit (voxel size 0.004464 units, 0.446 mm)
 triangles: 579740
 vertices: 289901
 bounds: [-0.5000, -1.0000, -0.5000] .. [0.5000, 0.5000, 0.5000]
-symmetry_x: false
+symmetry: x=false y=false z=false radial=1
 levels: 1 (active 0)
 blocks: 7250 active, 123456 solid, 0 mask
 volume_memory_bytes: 21234567 (20.3 MiB)
@@ -119,7 +124,8 @@ JSON keys:
 | `threads` | Worker threads used by this process |
 | `triangles`, `vertices` | Counts from the extracted mesh |
 | `bounds` | `{"min": [x, y, z], "max": [x, y, z]}` of the mesh, or `null` for an empty surface |
-| `symmetry_x`, `undo_depth`, `redo_depth` | Document state. Undo depth is 0 after loading a file because history is in memory only |
+| `format_version`, `symmetry_x`, `symmetry_y`, `symmetry_z`, `radial` | Document state. `radial` is 1 to 32 (1 = off). Undo depth is 0 after loading a file because history is in memory only |
+| `undo_depth`, `redo_depth` | Undo and redo entries in memory |
 | `active_level`, `level_count` | Active multires level and number of levels |
 | `volume.active_blocks`, `volume.solid_blocks`, `volume.mask_blocks`, `volume.memory_bytes` | Sparse volume statistics |
 | `history_bytes`, `history_budget_bytes` | Bytes held by undo and redo entries, and the memory budget (1 GiB default) |
@@ -139,11 +145,17 @@ gouge brush [OPTIONS] <PATH>
   --falloff <FALLOFF>    smooth, linear, dome or sharp [default: smooth]
   --spacing <SPACING>    Dab spacing as a fraction of the radius [default: 0.25]
   --symmetry-x           Mirror the stroke across X = 0 for this command
-  --no-symmetry-x        Disable the document symmetry for this command
+  --no-symmetry-x        Disable the X mirror for this command
+  --symmetry-y           Mirror the stroke across Y = 0 for this command
+  --no-symmetry-y        Disable the Y mirror for this command
+  --symmetry-z           Mirror the stroke across Z = 0 for this command
+  --no-symmetry-z        Disable the Z mirror for this command
+  --radial <N>           Radial copies around the Y axis for this command, 1 to 32 (overrides the document radial only)
+  --lazy <R>             Lazy mouse radius in world units, 0 = off [default: 0]
   --json                 Print JSON instead of text
 ```
 
-Pass either `--points` (one stroke) or `--stroke` (a spec with one or more paths). `--symmetry-x` and `--no-symmetry-x` override the document flag for this command only.
+Pass either `--points` (one stroke) or `--stroke` (a spec with one or more paths). The symmetry flags override the document setting for this command only; `--radial` on `brush` is not saved back to the document (use `gouge symmetry` for that). `--lazy R` smooths the stroke: the brush anchor stays `R` world units behind the cursor on a smoothed path and catches up to the last point at the end. If `--points` starts with a negative number, pass it as `--points="-0.3,0.0,0.4;..."` so it is not read as an option.
 
 - `draw` adds material: a smooth union of the surface with a ball of radius `radius * (0.30 + 0.35 * strength)`.
 - `inflate` pushes the surface outward from the field. Positive strength grows, negative strength carves.
@@ -166,6 +178,10 @@ One stroke is one undo step in memory. The document is saved back to `<PATH>` af
   "falloff": "smooth",
   "spacing": 0.25,
   "symmetry_x": true,
+  "symmetry_y": false,
+  "symmetry_z": false,
+  "radial": 1,
+  "lazy": 0.0,
   "strokes": [
     {"points": [[0.30, 0.10, 0.25], [0.36, 0.10, 0.28]]},
     {"brush": "inflate", "radius": 0.09, "strength": -0.8, "points": [[0.17, 0.05, 0.43]]}
@@ -173,7 +189,7 @@ One stroke is one undo step in memory. The document is saved back to `<PATH>` af
 }
 ```
 
-- Every top-level field is optional. Defaults are shown above. `symmetry_x` defaults to the document setting; set `true` or `false` to override it for the spec.
+- Every top-level field is optional. Defaults are shown above. `symmetry_x`, `symmetry_y` and `symmetry_z` default to the document setting; set `true` or `false` to override them for the spec. `radial` and `lazy` override the document radial and the lazy radius for the spec when present; omit them to use the document radial and lazy off.
 - Each entry of `strokes` is one path and one undo step. `brush`, `radius` and `strength` on a path override the top-level value.
 - `points` is a non-empty array of `[x, y, z]` world points.
 
@@ -311,7 +327,9 @@ Extracts the mesh and renders it with the shared wgpu viewport renderer: dark st
 
 `--view clay` shades only the material; `painted` shows polypaint over the paint base colour; `mask` blends the protection mask toward blue; `polygroup` paints polygroup ids with an 8-colour palette. Views other than `clay` use the vertex colour path.
 
-JSON output: `{"output", "width", "height", "supersample", "material", "view", "vertex_color", "triangles", "vertices", "bytes", "adapter", "extraction_ms", "render_ms", "peak_memory_bytes"}`. `adapter` names the Vulkan adapter that ran the render, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
+All visible subtools are merged and, since v1.1.0, each keeps its own stored material in the render (`subtool_materials: true` in JSON; the `--material` flag sets the fallback for `--retopo` and single-mesh renders).
+
+JSON output: `{"output", "width", "height", "supersample", "material", "view", "vertex_color", "subtool_materials", "triangles", "vertices", "bytes", "adapter", "extraction_ms", "render_ms", "peak_memory_bytes"}`. `adapter` names the Vulkan adapter that ran the render, for example `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`.
 
 ## `gouge batch`
 
@@ -325,8 +343,8 @@ Runs steps in order inside one process, so undo history spans steps. Relative pa
 ```json
 {
   "steps": [
-    {"cmd": "new", "shape": "head", "res": 224, "path": "out/head.gouge", "name": "Head", "symmetry_x": false},
-    {"cmd": "brush", "brush": "draw", "points": [[0.1, 0.2, 0.4], [0.3, 0.1, 0.3]], "radius": 0.1, "strength": 0.8, "falloff": "smooth", "spacing": 0.25},
+    {"cmd": "new", "shape": "head", "res": 224, "path": "out/head.gouge", "name": "Head", "symmetry_x": false, "symmetry_y": false, "symmetry_z": false, "radial": 1},
+    {"cmd": "brush", "brush": "draw", "points": [[0.1, 0.2, 0.4], [0.3, 0.1, 0.3]], "radius": 0.1, "strength": 0.8, "falloff": "smooth", "spacing": 0.25, "lazy": 0.0},
     {"cmd": "stroke", "file": "../strokes/stone.json"},
     {"cmd": "stroke", "spec": {"brush": "smooth", "radius": 0.1, "strength": 0.6, "strokes": [{"points": [[0.0, 0.1, 0.45]]}]}},
     {"cmd": "symmetry", "x": true},
@@ -347,9 +365,9 @@ Runs steps in order inside one process, so undo history spans steps. Relative pa
 
 | `cmd` | Fields | Behaviour |
 | --- | --- | --- |
-| `new` | `shape`, `res`, `name`, `path` (optional), `symmetry_x` | Creates a document. Saves it when `path` is set; later steps that edit the document save back to that path |
+| `new` | `shape`, `res`, `name`, `path` (optional), `symmetry_x`, `symmetry_y`, `symmetry_z`, `radial` | Creates a document. Saves it when `path` is set; later steps that edit the document save back to that path |
 | `open` | `path` | Loads a document and makes it current |
-| `brush` | `points` (array of `[x,y,z]`), `brush`, `radius`, `strength`, `falloff`, `spacing`, `symmetry_x` | One stroke, one undo step |
+| `brush` | `points` (array of `[x,y,z]`), `brush`, `radius`, `strength`, `falloff`, `spacing`, `symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`, `lazy` | One stroke, one undo step. Symmetry and `radial` override the document for this step only; `lazy` is the lazy mouse radius |
 | `stroke` | `file` or `spec` | Applies a stroke spec. Each path is one undo step |
 | `remesh` | `res` or `voxel_size_mm`, `smooth` (default 0), `snap_grid`, `project`, `fill_holes`, `hole_limit_blocks` | Resamples the active level, carries masks, polygroups and colour to the new grid and keeps higher levels (propagated delta; since v1.0.0). Undoable in-process (one entry stores the levels before the remesh) |
 | `subdivide` | none | Adds a higher level at twice the top resolution and makes it active. Undoable |
@@ -357,7 +375,8 @@ Runs steps in order inside one process, so undo history spans steps. Relative pa
 | `delete_higher` (alias `delete_higher_levels`) | none | Deletes every level above the active one. Undoable |
 | `levels` | none | Prints `levels count=N active=M resolutions=[...]` |
 | `history_budget` | `bytes` (integer, at least 65536) | Sets the undo/redo memory budget and trims old entries at once |
-| `symmetry` | `x` (boolean) | Sets the document X symmetry flag |
+| `symmetry` | any subset of `x`, `y`, `z` (boolean), `radial` (1 to 32) | Sets the document symmetry flags (at least one field) |
+| `subtool_material` | `index`, `material` (`clay`, `stone`, `terracotta`, `graphite`) | Sets the material of subtool `index`. Undoable |
 | `undo`, `redo` | none | Steps the in-process history |
 | `save` | `path` (optional) | Saves to `path` or to the current path |
 | `import` | `path`, `res`, `out` (optional) | Voxelizes an OBJ into a new current document |
@@ -396,7 +415,8 @@ Each mutating command saves the document. Mask JSON: `action`, `protected_cells`
 ### Subtools
 
 - `gouge subtools <PATH> [--json]`: list subtools (`index`, `name`, `res`, `active_level`, `level_count`, `visible`, `material`, `active_blocks`, `memory_bytes`, `active`), plus `active` and `count`.
-- `gouge subtool-add <PATH> --shape sphere| cube|head|blob --res R [--name N] [--material clay|stone|terracotta|graphite] [--offset "x,y,z"] [--json]`: add from a built-in shape and make it active. `--offset` moves the new subtool in world units.
+- `gouge subtool-add <PATH> --shape sphere|cube|head|blob|torus|cylinder|cone --res R [--name N] [--material clay|stone|terracotta|graphite] [--offset "x,y,z"] [--json]`: add from a built-in shape and make it active. `--offset` shifts the new subtool's grid origin by the negative of the vector (the same convention as the MCP `add_subtool` offset since v0.3.0, so `--offset "1,0,0"` places the shape's centre at x = -1). `--material` is stored on the subtool and used by merged renders (v1.1.0).
+- `gouge subtool-material <PATH> --index N --material clay|stone|terracotta|graphite [--json]` (v1.1.0): set the material of subtool N (undoable in-process). The list shows the material per subtool.
 - `gouge subtool-select <PATH> --index N`, `subtool-rename <PATH> --index N --name NEW`, `subtool-visible <PATH> --index N --visible true|false`.
 - `gouge subtool-duplicate <PATH>` (copy named `<name> copy`, becomes active), `subtool-remove <PATH> --index N` (the last one cannot be removed).
 - `gouge subtool-merge <PATH> --index N [--json]`: merge subtool N into the active subtool (boolean union on the active level, pointwise minimum). The source is resampled when its resolution or origin differs; the active subtool's higher levels are dropped and its layers on the merged level are kept with a refreshed base. JSON adds `source`, `target`, `target_res`, `source_resampled`, `merged_active_blocks`, `memory_bytes`, `removed_subtool`.
@@ -405,7 +425,7 @@ Each mutating command saves the document. Mask JSON: `action`, `protected_cells`
 ### Export, render and batch changes
 
 - `export ... --all`: merge all visible subtools into one mesh instead of exporting only the active subtool. `--decimate` and `--quads` apply to the merged mesh. JSON adds `all_subtools`.
-- `render ... --wireframe`: overlay triangle edges as bright lines. `render ... --retopo N`: render a retopology mesh of the active level with target N instead of the voxel mesh. Render uses all visible subtools merged.
+- `render ... --wireframe`: overlay triangle edges as bright lines. `render ... --retopo N`: render a retopology mesh of the active level with target N instead of the voxel mesh. Render uses all visible subtools merged, each with its own stored material since v1.1.0.
 - `info` adds `active_subtool`, `subtools` (same shape as `subtools --json`), `groups`, and `volume.group_blocks`.
 - Batch steps: `retopo` (`target_quads`, `curvature`, `out`), `group_paint` (`points`, `radius`, `group`), `group_fill` (`seed`, `group`), `group_clear`, `mask_group` (`group`, `invert`), `mask_grow` / `mask_shrink` (`steps`), `mask_invert`, `mask_clear`, `subtool_add` (`shape`, `res`, `name`, `material`, `offset`), `subtool_select` (`index`), `subtool_rename` (`index`, `name`), `subtool_visible` (`index`, `visible`), `subtool_duplicate`, `subtool_remove` (`index`), `subtool_merge` (`index`), `subtool_split` (`group`), and `export` accepts `all`; `render` accepts `wireframe`.
 
@@ -437,6 +457,19 @@ Masks surface cells whose concave curvature exceeds `--threshold` in inverse wor
 
 Inserts a starter shape (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or a saved OBJ mesh into the active level at world position `--at` (default 0,0,0). `--size` scales the largest source dimension to that many world units (omit to keep the source size); `--rotation` is XYZ Euler in degrees; `--mirror-x` also inserts a copy mirrored across X = 0. The source is voxelized on the active grid and min-unioned into the level (undo step one). By default the level is then remeshed at the same resolution with detail projection (`--no-remesh` skips it; it is undo step two). Since v1.0.0 that join remesh keeps higher levels and carries masks, polygroups and colour to the new grid (`higher_levels_kept`, `masks_kept`, `groups_kept`, `colors_kept` in its stats object); in v0.5.0 it dropped them. JSON: `source`, `mirrored`, `scale`, `target_res`, `merged_active_blocks`, `remesh` (the join remesh stats object, or `null` with `--no-remesh`), `ms`, `triangles`, `active_blocks`. Undoable.
 
+## Symmetry, lazy mouse and subtool materials (v1.1.0)
+
+```
+gouge symmetry <PATH> [--x true|false] [--y true|false] [--z true|false] [--radial N] [--json]
+```
+
+- `symmetry` sets the document symmetry flags: at least one of `--x`, `--y`, `--z` and `--radial` is required; `--radial` is 1 to 32 (1 = off). It is not an undo step. JSON: `symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`. The flags are saved in the document (`.gouge` v6) and used by `brush` (sculpt strokes), `paint` (polypaint) and `group-paint` (polygroup paint). Mirror planes combine (up to 8 images) and radial copies rotate around the Y axis; images that land on the same world point within 1e-6 units are applied once.
+- `new --symmetry-x --symmetry-y --symmetry-z --radial N` stores the flags at creation; `brush --symmetry-x|--no-symmetry-x`, `--symmetry-y|--no-symmetry-y`, `--symmetry-z|--no-symmetry-z` and `--radial N` override them for that call only.
+- `brush --lazy R` (world units, 0 = off): lazy mouse smoothing. The stroke polyline is resampled at fine steps (`max(0.2 * R, voxel)`), the brush anchor follows the point `R` behind the cursor and dabs are spaced normally along that anchor path; at the end the anchor catches up to the final point so the stroke reaches the cursor. R = 0 is the plain path. One stroke is one undo step, as before.
+- `render --json` reports `subtool_materials: true` when visible subtools are shaded with their own materials (v1.1.0): each visible subtool contributes its stored material (`clay`, `stone`, `terracotta`, `graphite`); vertex colours from `--view painted|mask|polygroup` still win where supplied. `gouge render` text output is unchanged.
+- `info` adds `format_version` (6), `symmetry_y`, `symmetry_z` and `radial` to its JSON and prints `symmetry: x=.. y=.. z=.. radial=..` in text.
+- Batch steps: `new` and `brush` accept `symmetry_y`, `symmetry_z`, `radial` (`brush` also `lazy`); `symmetry` accepts any subset of `x`, `y`, `z`, `radial`; `subtool_material` takes `index` and `material`. `render` accepts `view` as before.
+
 ## Morph layers (v1.0.0)
 
 Morph layers store non-destructive field offsets on one multires level of the active subtool. The evaluated level is the clamped base plus every unmuted layer's strength times its delta. Layers are level-local: a recorded stroke is not propagated to higher levels. Strength, mute, remove and bake re-evaluate from the exact base and are undoable; selecting a layer is not an undo step. Every command loads and saves the document.
@@ -460,13 +493,13 @@ gouge layer-bake <PATH> --layer N [--json]
 - `layer-bake`: adds the layer's current visible effect to the base field and removes the layer.
 - Errors: unknown layer index (`layer N does not exist (layers 0..M)`), strength outside -1..1 (`layer strength must be between -1.0 and 1.0`).
 - Batch steps: `layers` (no fields), `layer_add` (`name`), `layer_select` (`layer`, optional; omit for none), `layer_strength` (`layer`, `strength`), `layer_mute` (`layer`, `muted`), `layer_remove` (`layer`), `layer_bake` (`layer`). Each prints the layer count and selected index.
-- Prune rules: `delete-higher` drops layers on removed levels; `remesh` drops layers on the remeshed level; `subtool-split` clears layers on both parts; `subtool-merge` keeps layers on the merged level with a refreshed base; undo and redo restore layers with their levels. Files are `.gouge` format version 5.
+- Prune rules: `delete-higher` drops layers on removed levels; `remesh` drops layers on the remeshed level; `subtool-split` clears layers on both parts; `subtool-merge` keeps layers on the merged level with a refreshed base; undo and redo restore layers with their levels. Files are `.gouge` format version 6 since v1.1.0 (version 5 in v1.0.0).
 
 ## Blockout (v0.6.0)
 
 ### `gouge blockout <PATH> (--prompt TEXT | --image FILE | --provider stability --prompt TEXT) [options]`
 
-Builds a coarse base volume from a text prompt or a sketch/image and writes a `.gouge` v5 document. Offline by default: the prompt grammar and the image inflater use no network and need no API key.
+Builds a coarse base volume from a text prompt or a sketch/image and writes a `.gouge` v6 document (v5 before v1.1.0). Offline by default: the prompt grammar and the image inflater use no network and need no API key.
 
 ```
 gouge blockout <PATH>
@@ -541,4 +574,4 @@ gouge-editor --version
 - `--smoke-test` opens the windowed editor, keeps it open for 8 seconds and closes it. CI runs it under Xvfb (`windowed-smoke` job) and checks that the window was mapped.
 - Without `--screenshot`, the app opens a native window with the wgpu backend. Open, Save, Import and Export use the native file dialogs (`rfd`; on Linux through the XDG desktop portal). Drop a `.gouge` document or an `.obj` mesh onto the window to open it.
 - Mesh extraction runs on a worker thread while the viewport keeps drawing. A spinner chip in the viewport and "Extracting mesh" in the status bar show when it is busy. Left-drag strokes only compute the dabs that are new. Until the new mesh arrives you see the mesh from before the stroke.
-- The **Subtools** tab starts with a **Blockout** section (v0.6.0: prompt, optional image path, seed, resolution, smooth passes, Mirror X, Hosted (Stability), Run blockout, preset hint, result line with bounds/blocks/cells/triangles) above the subtool list, and ends with the **Morph layers** section (v1.0.0): one row per layer (select button, mute checkbox, strength drag value, **B** bake, **x** remove), **Add layer** and **Base** buttons, and a hint line; the Add layer button sits at y = 714..730 at 1440 x 900, inside the viewport without scrolling. Run blockout starts a new document when none is open, or adds a new active subtool to the open document as one undo step. The inspector has a **Multires** section (active level readout `level / highest · v/unit`, Subdivide, Up, Down, Delete higher), a **Remesh** section (voxels per unit or millimetres, 0 to 3 smoothing passes, Snap to voxel grid, Project detail, Fill small holes, last-remesh summary) and an **Export** section (Decimate slider 5% to 100%, off at 100%, and a Quad-dominant toggle for OBJ and PLY). The PLY and Export buttons use these export settings. The document panel shows the level, voxel size in mm, undo memory and the last extraction time. Invalid level steps (Up at the top, Down at the base, Delete higher with no higher level) report in the status bar.
+- The **Subtools** tab starts with a **Blockout** section (v0.6.0: prompt, optional image path, seed, resolution, smooth passes, Mirror X, Hosted (Stability), Run blockout, preset hint, result line with bounds/blocks/cells/triangles) above the subtool list, and ends with the **Morph layers** section (v1.0.0): one row per layer (select button, mute checkbox, strength drag value, **B** bake, **x** remove), **Add layer** and **Base** buttons, and a hint line; the Add layer button sits at y = 714..730 at 1440 x 900, inside the viewport without scrolling. Run blockout starts a new document when none is open, or adds a new active subtool to the open document as one undo step. On the **Sculpt** tab, a **Symmetry** row (X, Y, Z toggle buttons and a Radial drag value 1 to 16) and a **Lazy mouse** slider (0 to 0.20) sit between Falloff and Multires, replacing the old Mirror X checkbox. Along the viewport bottom-left are camera preset buttons (**Front**, **3/4**, **Side**, **Back**, **Top**) and a **Wire** toggle for the wireframe overlay; the control hints sit one row above them. With no text field focused, `[` and `]` scale the brush radius by 0.9 and 1.1, and `,` and `.` change strength by -0.05 and +0.05. Choosing a material swatch also stores that material on the active subtool. The inspector has a **Multires** section (active level readout `level / highest · v/unit`, Subdivide, Up, Down, Delete higher), a **Remesh** section (voxels per unit or millimetres, 0 to 3 smoothing passes, Snap to voxel grid, Project detail, Fill small holes, last-remesh summary) and an **Export** section (Decimate slider 5% to 100%, off at 100%, and a Quad-dominant toggle for OBJ and PLY). The PLY and Export buttons use these export settings. The document panel shows the level, voxel size in mm, undo memory and the last extraction time. Invalid level steps (Up at the top, Down at the base, Delete higher with no higher level) report in the status bar.
