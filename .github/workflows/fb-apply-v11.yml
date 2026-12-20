@@ -17,11 +17,13 @@ jobs:
           fetch-depth: 0
       - name: Decode and apply patch
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/fb
           for i in $(seq 0 66); do
-            curl -fsSL -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/opencodepers/gouge/contents/.fbpush/v11-part${i}.b64?ref=fb-push-v11" -o "/tmp/fb/${i}.b64"
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" "https://api.github.com/repos/opencodepers/gouge/contents/.fbpush/v11-part${i}.b64?ref=fb-push-v11" -o "/tmp/fb/${i}.b64"
           done
           for i in $(seq 0 66); do cat "/tmp/fb/${i}.b64"; done | tr -d '\n' | base64 -d | xz -d > /tmp/v11.patch
           wc -c /tmp/v11.patch
