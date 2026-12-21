@@ -17,6 +17,12 @@ struct Args {
     tab: Option<String>,
     curve: bool,
     bake: Option<PathBuf>,
+    theme: String,
+    unwrap: bool,
+    bake_space: String,
+    bake_format: String,
+    bake_maps: Option<String>,
+    bake_res: Option<u32>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -32,6 +38,12 @@ fn parse_args() -> Result<Args, String> {
         tab: None,
         curve: false,
         bake: None,
+        theme: "dark".to_owned(),
+        unwrap: false,
+        bake_space: "world".to_owned(),
+        bake_format: "png".to_owned(),
+        bake_maps: None,
+        bake_res: None,
     };
     let mut items = std::env::args().skip(1);
     while let Some(item) = items.next() {
@@ -48,6 +60,18 @@ fn parse_args() -> Result<Args, String> {
             "--tab" => args.tab = Some(next("--tab")?),
             "--curve" => args.curve = true,
             "--bake" => args.bake = Some(PathBuf::from(next("--bake")?)),
+            "--theme" => args.theme = next("--theme")?,
+            "--unwrap" => args.unwrap = true,
+            "--bake-space" => args.bake_space = next("--bake-space")?,
+            "--bake-format" => args.bake_format = next("--bake-format")?,
+            "--bake-maps" => args.bake_maps = Some(next("--bake-maps")?),
+            "--bake-res" => {
+                args.bake_res = Some(
+                    next("--bake-res")?
+                        .parse()
+                        .map_err(|_| "--bake-res must be a positive integer".to_owned())?,
+                )
+            }
             "--social-card" => args.social_card = true,
             "--smoke-test" => args.smoke_test = true,
             "--width" => {
@@ -85,9 +109,15 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --screenshot PNG  Render the editor headlessly to a PNG and exit\n\
   --social-card     With --screenshot, render the brand social card\n\
   --view MODE       Initial viewport view: clay, painted, mask or polygroup\n\
-  --tab NAME        Initial inspector tab: sculpt, paint, topology, subtools or export\n\
+  --tab NAME        Initial inspector tab: sculpt, paint, uv, topology, subtools or export\n\
   --curve           With --screenshot, open the custom falloff curve editor (Sculpt tab)\n\
   --bake DIR        With --screenshot, bake the maps into DIR first (Export tab)\n\
+  --bake-space SP   Bake space with --bake: world (default) or uv\n\
+  --bake-format F   UV bake format: png (default), png16 or exr\n\
+  --bake-maps LIST  Comma list of UV bake maps (default: all six)\n\
+  --bake-res N      Bake resolution with --bake (default 512)\n\
+  --unwrap          With --screenshot, run the UV unwrap first (UV and UV-bake shots)\n\
+  --theme MODE      Editor theme: dark (default) or light (Primer tokens)\n\
   --smoke-test      Open the windowed editor, hold the window for 6 seconds, then close (for CI)\n\
   --width N         Screenshot width (default 1440)\n\
   --height N        Screenshot height (default 900)\n  --version         Print the version",
@@ -115,6 +145,12 @@ fn main() -> ExitCode {
             tab: args.tab.clone(),
             curve: args.curve,
             bake: args.bake.clone(),
+            theme: args.theme.clone(),
+            unwrap: args.unwrap,
+            bake_space: args.bake_space.clone(),
+            bake_format: args.bake_format.clone(),
+            bake_maps: args.bake_maps.clone(),
+            bake_res: args.bake_res,
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,
@@ -129,6 +165,17 @@ fn main() -> ExitCode {
     let smoke = args.smoke_test;
     let view = args.view.clone();
     let tab = args.tab.clone();
+    let theme_mode = match theme::ThemeMode::parse(&args.theme) {
+        Some(m) => m,
+        None => {
+            eprintln!(
+                "error: unknown theme '{}' (expected dark or light)",
+                args.theme
+            );
+            return ExitCode::from(2);
+        }
+    };
+    theme::set_mode(theme_mode);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])

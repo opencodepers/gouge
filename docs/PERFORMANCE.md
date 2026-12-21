@@ -1,6 +1,58 @@
 # Performance
 
-This page records what was measured for v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v1.3.0 on the build VM (measured 2026-12-21)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X (**2 vCPUs visible**), **3,910 MiB RAM (3.9 GiB)**, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)` (software Vulkan; every editor-app number below is a CPU / llvmpipe number), `gouge 1.3.0` and `gouge-editor 1.3.0` release binaries (`cargo build --release --locked -p gouge-cli -p gouge-app`). Script: `scripts/bench-v13.sh` (all times are best of 2 or 3 runs on the shared VM; CLI wall includes load, work and save).
+
+### UV unwrap (`gouge unwrap --json`, default options: seam angle 66, padding 2, atlas 1024, iteration cap 4000, 2 threads)
+
+| Mesh | Triangles | Islands | Fallback islands | Mean angular distortion | Max angular distortion | Texel density px/unit (min..max) | Atlas coverage | Unwrap ms (in-process) | Extract ms | CLI call ms (load + unwrap + save) | Saved bytes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| sphere res 64 | 38,460 | 20 | 0 | 0.0041 | 0.0104 | 419.5 (410.2..477.5) | 52.7% | 714.8 | 17.8 | 759.7 | 1,894,669 |
+| head res 64 | 46,660 | 45 | 0 | 0.0079 | 0.1970 | 364.5 (328.1..446.9) | 48.6% | 666.4 | 18.5 | 716.4 | 2,273,239 |
+| head res 128 | 186,660 | 42 | 0 | 0.0036 | 0.1167 | 417.4 (353.3..445.9) | 63.7% | 3,996.5 | 99.7 | 4,202.7 | 8,955,132 |
+
+The head res 64 row above is a fresh `gouge new --shape head --res 64` (46,660 triangles). The measured-pass table below uses the project's test scene of the same shape after two paint strokes and two sculpt layers (46,856 triangles), so its triangle count and island count differ slightly from the fresh row.
+
+### Measured pass: UV unwrap before and after (head res 64 test scene, 46,856 triangles, 1024 atlas, release binary, same VM)
+
+| Metric | Before (v1.3.0 pre-fix) | After (shipped v1.3.0) |
+| --- | --- | --- |
+| Islands | 23 | 56 |
+| Planar fallback islands | 4 (islands of 1,718 to 1,759 triangles) | 0 |
+| Mean angular distortion | 0.1188 | 0.0078 |
+| Max angular distortion | 654.2205 | 0.1959 |
+| Atlas coverage | 52.2% | 52.3% |
+| Unwrap ms (in-process, release) | 665 (one earlier run: 728) | 629 |
+
+What changed: a failed LSCM solve on a chart larger than 32 triangles is now cut with a plane and the halves are re-solved instead of keeping a planar projection; the chart-cut recursion limit went from 5 to 12 so large head charts split enough for the solves to succeed; triangles with world area at most 1e-10 or UV area at most 1e-12 are excluded from the distortion numbers because their angle distortion is undefined (the 654 maximum came from sub-pixel slivers in one curved planar-projected fallback chart). The time change (665 to 629 ms) is within run-to-run noise on the shared VM: this pass bought quality, not speed. The cost is a higher island count (more, smaller charts; 33 extra islands on this mesh) and small fragments on sharp details. Details in [DECISIONS.md](DECISIONS.md) D-74 and [BAKING.md](BAKING.md).
+
+### UV-space bake (head res 64, 46,660 triangles, UV layout from the table above with 48.6% coverage, 2 threads, release binary)
+
+| Run | Space | Maps | Format / normal space | Output size | Bake ms (in-process) | CLI call ms | Result bytes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `all6_png8_1024` | uv | 6 (normal, ao, cavity, curvature, thickness, color) | PNG 8-bit, tangent | 1024 x 1024 each | 8,507.5 | 8,543.3 | normal 138,015; ao 96,602; cavity 218,963; curvature 216,528; thickness 186,125; color 69,844 |
+| `all6_png16_1024` | uv | 6 | PNG 16-bit, tangent | 1024 x 1024 each | 8,938.6 | 8,979.6 | normal 195,798; ao 440,941; cavity 889,353; curvature 867,934; thickness 360,357; color 124,769 |
+| `all6_exr_1024` | uv | 6 | EXR half float RGB, tangent | 1024 x 1024 each | 8,804.3 | 8,901.7 | 6,308,153 B each (uncompressed) |
+| `normal_exr_2048` | uv | 1 (normal) | EXR, tangent, `--map-res normal=2048` | 2048 x 2048 | 1,841.2 | 1,884.2 | 25,198,905 |
+| `all6_png8_512` | uv | 6 | PNG 8-bit, tangent | 512 x 512 each | 2,459.8 | 2,525.4 | normal 42,871; ao 35,025; cavity 75,563; curvature 74,876; thickness 64,751; color 26,664 |
+| `normal_ao_cav_world` | world | 3 (v1.2.0 bake, front view) | PNG 8-bit, object (world) | 1024 x 1024 each | 4,063.3 | 4,071.7 | normal 316,497; ao 64,639; cavity 111,947 (coverage 27.5%) |
+
+The six-map UV bake costs about twice the three-map world bake at the same resolution and reads 48.6% of the atlas pixels against 27.5% view coverage. Cost scales with covered pixels and map count, not document complexity; in-process times vary by roughly +-10% between runs on the shared VM (an earlier run of the three world maps on the stone head took 6.7 s on this VM; the fresh head here takes 4.06 s). 16-bit PNG and half-float EXR cost about the same bake time as 8-bit PNG; the difference is file size (EXR is 6.3 MB per 1024 map because it is uncompressed half-float RGB).
+
+### Sculpting (head res 64, `examples/strokes/stone.json` through `gouge brush --json`, 2 threads)
+
+| Run | Strokes | Dabs | Blocks changed | CLI call ms (load + strokes + extract + save) | Extraction ms | Saved bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| fresh head res 64, stone stroke spec | 11 | 267 | 190 | 90.7 | 20.8 | 1,715,755 |
+
+Brush and stroke cost itself is unchanged from v1.2.0 (see the v1.2.0 brush table below: single dabs at 1.5 to 3.6 ms on sphere res 128); the CLI wall time is dominated by load, save and extraction. UV unwrap does not touch the sculpt field and is only run on demand or when the Unwrap button is pressed.
+
+### Showcase and editor screenshots (v1.3.0)
+
+`scripts/build-v13-showcase.sh` runs `gouge-editor --screenshot` through egui-wgpu on `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)` at 1440 x 900 in both themes (`--theme dark` and `--theme light`). The screenshots are software-rendered UI captures, not hardware-GPU timings. The time for one screenshot includes a warm-up UI pass, a real unwrap or bake when requested, and an offscreen read-back; it is not reported as an interactive frame rate because the VM has no display and no hardware GPU.
 
 ## v1.2.0 on the build VM (measured 2026-12-21)
 

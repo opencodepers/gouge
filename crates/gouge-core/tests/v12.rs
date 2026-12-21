@@ -649,16 +649,16 @@ fn bake_maps_are_deterministic_valid_pngs_with_expected_views() {
 
     // Decode every map: sizes, channels and byte counts match.
     for (f, gray) in res.files.iter().zip([false, true, true]) {
-        assert_eq!(f.bytes, f.png.len() as u64);
-        let (w, h, is_gray, data) = decode_png_map(&f.png).unwrap();
+        assert_eq!(f.bytes, f.data.len() as u64);
+        let (w, h, is_gray, data) = decode_png_map(&f.data).unwrap();
         assert_eq!((w, h), (64, 64));
         assert_eq!(is_gray, gray, "{}", f.map);
         let channels = if gray { 1 } else { 3 };
         assert_eq!(data.len(), 64 * 64 * channels);
     }
-    let (_w, _h, _, normal) = decode_png_map(&res.files[0].png).unwrap();
-    let (_w, _h, _, ao) = decode_png_map(&res.files[1].png).unwrap();
-    let (_w, _h, _, cavity) = decode_png_map(&res.files[2].png).unwrap();
+    let (_w, _h, _, normal) = decode_png_map(&res.files[0].data).unwrap();
+    let (_w, _h, _, ao) = decode_png_map(&res.files[1].data).unwrap();
+    let (_w, _h, _, cavity) = decode_png_map(&res.files[2].data).unwrap();
     let px = |x: usize, y: usize| (y * 64 + x) * 3;
     // Front view of a sphere: the centre normal points at +Z, encoded near (128, 128, 255).
     let c = px(32, 32);
@@ -734,8 +734,8 @@ fn bake_maps_are_deterministic_valid_pngs_with_expected_views() {
         &|_| {},
     )
     .unwrap();
-    let (_w, _h, _, dao) = decode_png_map(&dented.files[1].png).unwrap();
-    let (_w, _h, _, dcav) = decode_png_map(&dented.files[2].png).unwrap();
+    let (_w, _h, _, dao) = decode_png_map(&dented.files[1].data).unwrap();
+    let (_w, _h, _, dcav) = decode_png_map(&dented.files[2].data).unwrap();
     let pit_ao = dao[32 * 64 + 32] as f32 / 255.0;
     let pit_cav = dcav[32 * 64 + 32] as f32;
     let sphere_ao_centre = ao[32 * 64 + 32] as f32 / 255.0;
@@ -757,7 +757,7 @@ fn bake_maps_are_deterministic_valid_pngs_with_expected_views() {
     opts.view = BakeView::Back;
     let back = bake_maps(&doc.volume, &opts, &|_| {}).unwrap();
     assert_eq!(back.view, "back");
-    let (_w, _h, _, bn) = decode_png_map(&back.files[0].png).unwrap();
+    let (_w, _h, _, bn) = decode_png_map(&back.files[0].data).unwrap();
     let bc = px(32, 32);
     assert!(bn[bc + 2] < 20, "back view nz {}", bn[bc + 2]);
     assert!(bn[bc] > 100 && bn[bc] < 160);
@@ -772,7 +772,7 @@ fn bake_maps_are_deterministic_valid_pngs_with_expected_views() {
 
     // Deterministic: the same volume and options give byte-identical PNGs.
     let again = bake_maps(&doc.volume, &opts, &|_| {}).unwrap();
-    assert_eq!(only_cavity.files[0].png, again.files[0].png);
+    assert_eq!(only_cavity.files[0].data, again.files[0].data);
 
     // Every view parses and produces the requested size.
     for name in VIEW_NAMES {
@@ -793,7 +793,7 @@ fn bake_maps_are_deterministic_valid_pngs_with_expected_views() {
         &|_| {},
     )
     .unwrap();
-    let paths = write_bake_files(&out, &files).unwrap();
+    let paths = write_bake_files(&out, &files.files).unwrap();
     assert_eq!(paths.len(), 3);
     for (p, f) in paths.iter().zip(files.files.iter()) {
         assert!(p.exists());

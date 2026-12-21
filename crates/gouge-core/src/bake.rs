@@ -170,11 +170,13 @@ pub struct BakeFile {
     pub file_name: String,
     pub width: u32,
     pub height: u32,
-    /// PNG size in bytes.
+    /// File size in bytes.
     pub bytes: u64,
-    /// PNG file contents (not part of the JSON output).
+    /// Output format: `png8`, `png16` or `exr`.
+    pub format: String,
+    /// File contents (not part of the JSON output).
     #[serde(skip)]
-    pub png: Vec<u8>,
+    pub data: Vec<u8>,
 }
 
 /// Result of one bake.
@@ -191,15 +193,266 @@ pub struct BakeResult {
     pub ms: f64,
 }
 
-/// Write the baked PNG files into `out_dir`, creating the directory when needed. Returns the
+/// Map names of a UV-space bake, in output order.
+pub const UV_MAP_NAMES: [&str; 6] = ["normal", "ao", "cavity", "curvature", "thickness", "color"];
+
+/// Output format of baked maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BakeFormat {
+    /// 8-bit PNG (RGB for normal and colour, grey for the scalar maps).
+    Png8,
+    /// 16-bit PNG (RGB16 for normal and colour, grey16 for the scalar maps).
+    Png16,
+    /// Uncompressed half-float RGB OpenEXR.
+    Exr,
+}
+
+impl BakeFormat {
+    pub const NAMES: [&str; 3] = ["png", "png16", "exr"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BakeFormat::Png8 => "png8",
+            BakeFormat::Png16 => "png16",
+            BakeFormat::Exr => "exr",
+        }
+    }
+
+    /// Short selector label used by CLI and editor.
+    pub fn label(self) -> &'static str {
+        match self {
+            BakeFormat::Png8 => "png",
+            BakeFormat::Png16 => "png16",
+            BakeFormat::Exr => "exr",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<BakeFormat> {
+        match s.to_ascii_lowercase().as_str() {
+            "png" | "png8" | "png-8" | "8" => Some(BakeFormat::Png8),
+            "png16" | "png-16" | "16" => Some(BakeFormat::Png16),
+            "exr" | "openexr" | "half" => Some(BakeFormat::Exr),
+            _ => None,
+        }
+    }
+
+    /// File extension of this format.
+    pub fn ext(self) -> &'static str {
+        match self {
+            BakeFormat::Png8 | BakeFormat::Png16 => "png",
+            BakeFormat::Exr => "exr",
+        }
+    }
+}
+
+impl std::fmt::Display for BakeFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Tangent space of a normal map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormalSpace {
+    /// World-space normals (the existing world-space bake always uses this).
+    Object,
+    /// Tangent-space normals in the UV tangent frame (per-triangle tangent and bitangent).
+    Tangent,
+}
+
+impl NormalSpace {
+    pub const NAMES: [&str; 2] = ["object", "tangent"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NormalSpace::Object => "object",
+            NormalSpace::Tangent => "tangent",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<NormalSpace> {
+        match s.to_ascii_lowercase().as_str() {
+            "object" | "world" => Some(NormalSpace::Object),
+            "tangent" => Some(NormalSpace::Tangent),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for NormalSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Settings for a UV-space bake. Every map can be switched on or off and can have its own
+/// output resolution; a per-map resolution of 0 means "use `resolution`".
+#[derive(Clone, Debug)]
+pub struct UvBakeOptions {
+    /// Default square output size in pixels for maps without their own resolution.
+    pub resolution: u32,
+    /// Per-map resolution in `UV_MAP_NAMES` order; 0 uses `resolution`.
+    pub map_res: [u32; 6],
+    pub normal: bool,
+    pub ao: bool,
+    pub cavity: bool,
+    pub curvature: bool,
+    pub thickness: bool,
+    /// Per-vertex polypaint colour map (through the UV layout).
+    pub color: bool,
+    pub format: BakeFormat,
+    pub normal_space: NormalSpace,
+    /// Hemisphere directions sampled for ambient occlusion (1 to 64).
+    pub ao_directions: u32,
+    /// Distance samples along each AO direction (1 to 16).
+    pub ao_steps: u32,
+    /// AO trace length in voxels of the active level.
+    pub ao_radius_voxels: f32,
+    /// Sphere radius of the cavity and curvature Laplacian, in voxels.
+    pub cavity_radius_voxels: f32,
+    /// Steps of the inward thickness march (1 to 256).
+    pub thickness_steps: u32,
+    /// March length of the thickness map in voxels of the active level.
+    pub thickness_max_voxels: f32,
+    /// Edge bleed in pixels: uncovered pixels within this distance of an island copy the
+    /// nearest covered pixel so mip chains do not bleed background colour (0 to 32).
+    pub padding: u32,
+}
+
+impl Default for UvBakeOptions {
+    fn default() -> Self {
+        Self {
+            resolution: 1024,
+            map_res: [0; 6],
+            normal: true,
+            ao: true,
+            cavity: true,
+            curvature: false,
+            thickness: false,
+            color: false,
+            format: BakeFormat::Png8,
+            normal_space: NormalSpace::Tangent,
+            ao_directions: 12,
+            ao_steps: 6,
+            ao_radius_voxels: 16.0,
+            cavity_radius_voxels: 4.0,
+            thickness_steps: 64,
+            thickness_max_voxels: 48.0,
+            padding: 4,
+        }
+    }
+}
+
+impl UvBakeOptions {
+    /// Index of a map name in `UV_MAP_NAMES`.
+    pub fn map_index(name: &str) -> Option<usize> {
+        UV_MAP_NAMES.iter().position(|n| *n == name)
+    }
+
+    /// True when no map is selected.
+    pub fn no_maps(&self) -> bool {
+        !self.normal
+            && !self.ao
+            && !self.cavity
+            && !self.curvature
+            && !self.thickness
+            && !self.color
+    }
+
+    /// True when the named map is selected.
+    pub fn enabled(&self, name: &str) -> bool {
+        match name {
+            "normal" => self.normal,
+            "ao" => self.ao,
+            "cavity" => self.cavity,
+            "curvature" => self.curvature,
+            "thickness" => self.thickness,
+            "color" => self.color,
+            _ => false,
+        }
+    }
+
+    /// Output resolution of the named map.
+    pub fn res_for(&self, name: &str) -> u32 {
+        match Self::map_index(name) {
+            Some(i) if self.map_res[i] != 0 => self.map_res[i],
+            _ => self.resolution,
+        }
+    }
+
+    /// Validate the options against the supported ranges.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&self.resolution) {
+            return Err(format!(
+                "bake resolution {} is outside {MIN_RESOLUTION}..={MAX_RESOLUTION}",
+                self.resolution
+            ));
+        }
+        for (i, name) in UV_MAP_NAMES.iter().enumerate() {
+            let r = self.map_res[i];
+            if r != 0 && !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&r) {
+                return Err(format!(
+                    "{name} resolution {r} is outside {MIN_RESOLUTION}..={MAX_RESOLUTION}"
+                ));
+            }
+        }
+        if self.no_maps() {
+            return Err(
+                "no maps selected: enable at least one of normal, ao, cavity, curvature, thickness, color"
+                    .to_owned(),
+            );
+        }
+        if !(1..=64).contains(&self.ao_directions) {
+            return Err("ao_directions must be in 1..=64".to_owned());
+        }
+        if !(1..=16).contains(&self.ao_steps) {
+            return Err("ao_steps must be in 1..=16".to_owned());
+        }
+        if !(self.ao_radius_voxels.is_finite() && self.ao_radius_voxels > 0.0) {
+            return Err("ao_radius_voxels must be positive".to_owned());
+        }
+        if !(self.cavity_radius_voxels.is_finite() && self.cavity_radius_voxels > 0.0) {
+            return Err("cavity_radius_voxels must be positive".to_owned());
+        }
+        if !(1..=256).contains(&self.thickness_steps) {
+            return Err("thickness_steps must be in 1..=256".to_owned());
+        }
+        if !(self.thickness_max_voxels.is_finite() && self.thickness_max_voxels > 0.0) {
+            return Err("thickness_max_voxels must be positive".to_owned());
+        }
+        if self.padding > 32 {
+            return Err("padding must be in 0..=32 pixels".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Result of one UV-space bake.
+#[derive(Clone, Debug, Serialize)]
+pub struct UvBakeResult {
+    /// Always `uv` (distinguishes the result from the world-space projection bake).
+    pub space: String,
+    /// Default resolution of the bake.
+    pub resolution: u32,
+    pub normal_space: String,
+    pub format: String,
+    pub files: Vec<BakeFile>,
+    /// Pixels of the largest map that fall inside an island (0..1 coverage).
+    pub coverage: f32,
+    pub islands: usize,
+    /// Wall time of the bake in milliseconds (excluding file writes).
+    pub ms: f64,
+}
+
+/// Write baked map files into `out_dir`, creating the directory when needed. Returns the
 /// paths written, in map order.
-pub fn write_bake_files(out_dir: &Path, result: &BakeResult) -> Result<Vec<PathBuf>, String> {
+pub fn write_bake_files(out_dir: &Path, files: &[BakeFile]) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create output directory {}: {e}", out_dir.display()))?;
-    let mut out = Vec::with_capacity(result.files.len());
-    for f in &result.files {
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
         let path = out_dir.join(&f.file_name);
-        std::fs::write(&path, &f.png)
+        std::fs::write(&path, &f.data)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         out.push(path);
     }
@@ -207,36 +460,24 @@ pub fn write_bake_files(out_dir: &Path, result: &BakeResult) -> Result<Vec<PathB
 }
 
 fn encode_png(width: u32, height: u32, gray: bool, data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(Cursor::new(&mut out), width, height);
-        enc.set_color(if gray {
-            png::ColorType::Grayscale
-        } else {
-            png::ColorType::Rgb
-        });
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc
-            .write_header()
-            .map_err(|e| format!("PNG header error: {e}"))?;
-        writer
-            .write_image_data(data)
-            .map_err(|e| format!("PNG write error: {e}"))?;
+    if gray {
+        crate::imageio::encode_png_gray8(width, height, data)
+    } else {
+        crate::imageio::encode_png_rgb8(width, height, data)
     }
-    Ok(out)
 }
 
-/// Per-pixel cached field sampler: rays and AO directions touch the same few blocks many
-/// times, so a small direct cache of blocks removes most of the hash lookups.
-struct Sampler<'a> {
+/// Cached field sampler: rays, AO directions and UV-space shading touch the same few blocks
+/// many times, so a small direct cache of blocks removes most of the hash lookups.
+pub struct FieldSampler<'a> {
     vol: &'a Volume,
     cache: Vec<(BCoord, Block)>,
     voxel: f32,
     res: f32,
 }
 
-impl<'a> Sampler<'a> {
-    fn new(vol: &'a Volume) -> Self {
+impl<'a> FieldSampler<'a> {
+    pub fn new(vol: &'a Volume) -> Self {
         Self {
             vol,
             cache: Vec::with_capacity(16),
@@ -303,14 +544,21 @@ impl<'a> Sampler<'a> {
     }
 
     /// Signed distance at a world position, in world units.
+    /// Voxel size of the sampled volume in world units.
+    pub fn voxel(&self) -> f32 {
+        self.voxel
+    }
+
+    /// Signed distance at a world position, in world units.
     #[inline]
-    fn sample_world(&mut self, w: Vec3) -> f32 {
+    pub fn sample_world(&mut self, w: Vec3) -> f32 {
         self.sample_grid((w - self.vol.origin) * self.res) * self.voxel
     }
 
     /// Gradient at a world position in world units (central differences on the world grid).
+    /// Gradient at a world position in world units (central differences on the world grid).
     #[inline]
-    fn gradient_world(&mut self, w: Vec3) -> Vec3 {
+    pub fn gradient_world(&mut self, w: Vec3) -> Vec3 {
         let h = self.voxel;
         let dx = self.sample_world(w + Vec3::X * h) - self.sample_world(w - Vec3::X * h);
         let dy = self.sample_world(w + Vec3::Y * h) - self.sample_world(w - Vec3::Y * h);
@@ -456,7 +704,7 @@ pub fn bake_maps(
                 Vec::new()
             };
             let mut hits = 0u64;
-            let mut samp = Sampler::new(vol);
+            let mut samp = FieldSampler::new(vol);
             let v = 0.5 - (iy as f32 + 0.5) / res as f32;
             for ix in 0..res {
                 let u = (ix as f32 + 0.5) / res as f32 - 0.5;
@@ -609,7 +857,8 @@ pub fn bake_maps(
             width: res,
             height: res,
             bytes: png.len() as u64,
-            png,
+            format: "png8".to_owned(),
+            data: png,
         });
     }
     if want_a {
@@ -620,7 +869,8 @@ pub fn bake_maps(
             width: res,
             height: res,
             bytes: png.len() as u64,
-            png,
+            format: "png8".to_owned(),
+            data: png,
         });
     }
     if want_c {
@@ -631,7 +881,8 @@ pub fn bake_maps(
             width: res,
             height: res,
             bytes: png.len() as u64,
-            png,
+            format: "png8".to_owned(),
+            data: png,
         });
     }
     let ms = start.elapsed().as_secs_f64() * 1000.0;

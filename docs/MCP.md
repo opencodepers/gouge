@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `1.2.0` |
+| Server version | `1.3.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 60 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 63 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -203,8 +203,9 @@ Extract the surface and write OBJ, PLY or STL.
 | `normals` | boolean | true | Include vertex normals in OBJ output |
 | `decimate` | number | none | QEM decimation target triangle ratio, 0.01 to 1 (0.5 aims for half the triangles) |
 | `quads` | boolean | false | Write quad-dominant faces (OBJ and PLY only; STL returns an error). Measured 89% of faces became quads on the stone head undecimated and 73% after 0.25 decimation; the rest stay triangles |
+| `uvs` | boolean | true | v1.3.0: write the saved UV layout into OBJ output as `vt` lines and `f v/vt/vn` faces when the layout matches the mesh. Ignored for PLY/STL and when decimation, quads or `all` are used |
 
-Returns `{"exported", "format", "bytes", "triangles", "vertices", "triangles_before", "quads", "decimate", "color"}`. `color` is true when the mesh had polypaint and vertex colours were written (OBJ `v x y z r g b`, PLY vertex colours; STL has no colour and reports false). `triangles` and `vertices` describe the mesh written (after decimation); `triangles_before` is the extracted count; `quads` is the number of 4-sided faces written (0 when `quads` is off or STL).
+Returns `{"exported", "format", "bytes", "triangles", "vertices", "triangles_before", "quads", "uvs", "decimate", "color"}` plus `warning` when UVs were requested but skipped (out-of-date layout, decimation or quads). `color` is true when the mesh had polypaint and vertex colours were written (OBJ `v x y z r g b`, PLY vertex colours; STL has no colour and reports false). `triangles` and `vertices` describe the mesh written (after decimation); `triangles_before` is the extracted count; `quads` is the number of 4-sided faces written (0 when `quads` is off or STL); `uvs` is true when `vt` coordinates were written.
 
 ### `render_viewport`
 
@@ -267,7 +268,7 @@ All mutating tools autosave when the document has a path, are undoable where the
 - `set_layer_muted`: `layer`, `muted` (boolean). Re-evaluates the level; undoable.
 - `remove_layer`: `layer`. Removes the layer and takes its effect out of the level; undoable.
 - `bake_layer`: `layer`. Adds the visible effect to the base field and removes the layer; undoable.
-- `sculpt_info` adds `layer_count` and `layers`. `remesh` stats add `higher_levels_kept`, `masks_kept`, `groups_kept`, `colors_kept` (`removed_higher_levels` is always 0). `split_subtool` reports the new counters above. `.gouge` files are format version 6 since v1.1.0 (version 5 in v1.0.0); v1 to v5 files still open.
+- `sculpt_info` adds `layer_count` and `layers`. `remesh` stats add `higher_levels_kept`, `masks_kept`, `groups_kept`, `colors_kept` (`removed_higher_levels` is always 0). `split_subtool` reports the new counters above. `.gouge` files are format version 7 since v1.3.0 (version 6 in v1.1.0 and v1.2.0, version 5 in v1.0.0); v1 to v6 files still open.
 
 ### v1.1.0 symmetry, lazy mouse and subtool material
 
@@ -284,6 +285,21 @@ All mutating tools autosave when the document has a path, are undoable where the
 - `bake_maps {out, res?, view?, maps?, ao_directions?, ao_steps?, ao_radius_voxels?, cavity_radius_voxels?}`: bake `normal.png` (world-space RGB), `ao.png` and `cavity.png` (8-bit grey) from the active level in one orthographic view (`front` default) into `out` (created when missing). `res` 16..=4096 (default 1024); `maps` is an array of `"normal" | "ao" | "cavity"` (default all three; a comma string or `"all"` is also accepted); `ao_directions` 1..=64 (default 12); `ao_steps` 1..=16 (default 6); `ao_radius_voxels` >= 0 (default 16); `cavity_radius_voxels` >= 0 (default 4). Returns `resolution`, `view`, `files` (`map`, `file`, `path`, `width`, `height`, `bytes`, `ms`), `hits`, `coverage`, `bake_ms`. Does not edit the document. See [BAKING.md](BAKING.md).
 - `apply_stroke` and `apply_stroke_spec` accept `falloff: "curve"` with `falloff_curve: [[x, y], ...]` (2 to 16 points, x strictly increasing from 0 to 1 with endpoints at 0 and 1, y in 0..1; a `"x:y,x:y"` string is also accepted). The new brush names `clay`, `trim` and `polish` are valid for `brush`; `list_brushes` returns 11 brushes. Missing `falloff_curve` for `falloff: "curve"` is an error.
 - `sculpt_info` and the tool table are otherwise unchanged. **60 tools in total**; server version `1.2.0`.
+
+### v1.3.0 tools (UV unwrapping, UV baking, layer reorder)
+
+- `unwrap_uv {angle?, atlas?, padding?, iterations?, clear?}`: unwrap the active level's mesh into UV islands and save the layout in the document (saved with the project, undoable; `clear: true` removes it). `angle` is the seam angle in degrees (15..170, default 66); `atlas` the pixel size used for the texel-density readout (64..8192, default 1024); `padding` the island spacing in atlas pixels (0..32, default 2); `iterations` the conjugate-gradient cap (50..20000, default 4000). Returns `has_uv: true`, `island_count`, `islands` (`index`, `triangles`, `world_area`, `uv_area`, `bbox` `[u0,v0,u1,v1]`, `angle_distortion`, `texel_density`, `fallback`), `vertices`, `triangles`, `atlas_size`, `angle_deg`, `padding_px`, `angle_distortion` (mean), `max_angle_distortion`, `texel_density` (mean), `texel_density_min`, `texel_density_max` (pixels per world unit), `coverage` (0..1), `fallback_islands`, `ms` and `undo_depth`. Clearing returns `{cleared: true, has_uv: false, undo_depth}`. The layout is tied to the mesh: after a subdivide, remesh or other change to the triangle count, UV baking and UV export treat it as out of date until `unwrap_uv` runs again.
+- `uv_info {}`: the same layout statistics, or `{has_uv: false}` when there is none. The large per-corner coordinate array is never sent over MCP.
+- `move_layer {from, to}`: move a layer to a new position in the layer stack (0 = first layer). The selected layer follows its layer; the evaluated level is unchanged (layer effects are summed). Undoable; returns the `layers` object plus `undo_depth`.
+- `bake_maps` is extended. `space: "world"` (default) keeps the v1.2 orthographic projection bake (normal, ao, cavity; 8-bit PNG) and is now the explicit `"world"` branch of one tool. `space: "uv"` rasterizes the saved UV layout (call `unwrap_uv` first; without a layout it fails with `no UV layout: call unwrap_uv first`, with a stale layout it asks for `unwrap_uv` again) and bakes into the islands:
+  - `maps`: array or comma string from `normal`, `ao`, `cavity`, `curvature`, `thickness`, `color`, `all`. UV default is `normal,ao,cavity,curvature,thickness`; `color` is the polypaint vertex-colour map through the UV layout (unpainted surface uses the clay base colour). World space accepts only `normal`, `ao`, `cavity`, `all`.
+  - `format`: `png` (8-bit, default), `png16` (16-bit PNG) or `exr` (uncompressed half-float RGB OpenEXR). File names `{map}.png`, `{map}_16.png`, `{map}.exr`.
+  - `normal_space`: `tangent` (default; per-triangle UV tangent frame) or `object` (world-space normals).
+  - `map_res`: object of map to resolution, e.g. `{"normal": 2048, "ao": 1024}` (16..4096 each; a `"normal=2048"` string is also accepted). Omitted maps use `res`.
+  - `padding` (0..32, default 4) edge bleed pixels, `thickness_steps` (1..256, default 64), `thickness_max_voxels` (default 48). AO and cavity settings are shared with world space.
+  - Returns `space: "uv"`, `resolution`, `normal_space`, `format`, `islands`, `files` (`map`, `file`, `path`, `width`, `height`, `bytes`, `format`, `ms`), `coverage`, `bake_ms`. The world branch returns the v1.2 fields plus `space: "world"`, `format: "png8"`, `normal_space: "object"` and per-file `format`. `format`, `normal_space`, `map_res`, `curvature`, `thickness` and `color` are rejected in world space with clear errors.
+- `export_mesh` adds `uvs` (default true) and returns `uvs` plus an optional `warning`; see above.
+- **63 tools in total**; server version `1.3.0`. See [CLI.md](CLI.md) for the matching commands and [BAKING.md](BAKING.md) for the map definitions.
 
 ### Blockout tools (v0.6.0)
 
@@ -349,4 +365,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 60-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, v1.0.0 layer tools (add, select, strength, mute, remove, bake, errors), split counters that keep levels and attributes, remesh kept-attribute counters, retopo with and without loops, v1.1.0 symmetry subsets (X/Y/Z and radial), format v6 with lazy and radial stroke arguments, `set_subtool_material` and the merged material render, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 63-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, v1.0.0 layer tools (add, select, strength, mute, remove, bake, errors), split counters that keep levels and attributes, remesh kept-attribute counters, retopo with and without loops, v1.1.0 symmetry subsets (X/Y/Z and radial), format v6 with lazy and radial stroke arguments, `set_subtool_material` and the merged material render, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript. `crates/gouge-mcp/tests/v13.rs` covers `unwrap_uv`, `uv_info`, `move_layer`, UV-space `bake_maps` (EXR, 16-bit PNG, per-map resolutions, tangent/object normals, curvature/thickness/colour), UV-aware `export_mesh`, stale layouts and the world-space defaults; `crates/gouge-cli/tests/v13.rs` covers the same surface through the CLI and batch scripts.

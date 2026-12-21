@@ -501,7 +501,7 @@ fn v05_editor_paint_mask_insert_and_tabs_at_900_px() {
 
     // The inspector opens on Sculpt. A real pointer click on the Paint tab switches to it.
     assert_eq!(app.inspector_tab(), "sculpt");
-    let tab = Pos2::new(1236.0, 80.0);
+    let tab = Pos2::new(1296.0, 80.0);
     frame(&mut app, &ctx, vec![Event::PointerMoved(tab)]);
     frame(
         &mut app,
@@ -688,9 +688,9 @@ fn v06_editor_blockout_controls_and_run_at_900_px() {
     let mut app = EditorApp::new();
     frame(&mut app, &ctx, vec![]);
 
-    // Blockout lives in the Subtools tab so the five-tab layout stays unchanged at 900 px.
-    // A real pointer click on the Subtools tab (fourth of five) switches to it.
-    let tab = Pos2::new(1351.0, 80.0);
+    // Blockout lives in the Subtools tab (second row, middle column of the six-tab grid).
+    // A real pointer click on the Subtools tab switches to it.
+    let tab = Pos2::new(1296.0, 112.0);
     frame(&mut app, &ctx, vec![Event::PointerMoved(tab)]);
     for pressed in [true, false] {
         frame(
@@ -712,8 +712,13 @@ fn v06_editor_blockout_controls_and_run_at_900_px() {
     );
     frame(&mut app, &ctx, vec![]);
 
-    // Typing in the Prompt field with real key events updates the prompt.
-    let prompt_pos = Pos2::new(1290.0, 199.0);
+    // Typing in the Prompt field with real key events updates the prompt. The field is
+    // located from the rectangle the editor recorded for it on the last frame.
+    let prompt_pos = app
+        .control_rects
+        .get("blockout_prompt")
+        .expect("blockout prompt rect")
+        .center();
     frame(&mut app, &ctx, vec![Event::PointerMoved(prompt_pos)]);
     for pressed in [true, false] {
         frame(
@@ -741,7 +746,11 @@ fn v06_editor_blockout_controls_and_run_at_900_px() {
     app.set_blockout_smooth(1);
     app.set_blockout_mirror(false);
     app.set_blockout_hosted(false);
-    let run_pos = Pos2::new(1207.0, 356.0);
+    let run_pos = app
+        .control_rects
+        .get("blockout_run")
+        .expect("blockout run rect")
+        .center();
     frame(&mut app, &ctx, vec![Event::PointerMoved(run_pos)]);
     for pressed in [true, false] {
         frame(
@@ -865,12 +874,16 @@ fn v10_editor_layers_controls_work_at_900_px() {
     assert_eq!(app.layer_count(), 0);
     frame(&mut app, &ctx, vec![]);
 
-    // Morph layers live at the bottom of the Subtools tab. A real pointer click on
-    // "Add layer" adds a layer and selects it for recording. The button sits at y = 714..730,
-    // inside the 900 px viewport without scrolling.
+    // Sculpt layers sit in the middle of the Subtools tab, above Blockout. A real pointer
+    // click on "Add layer" (located from the recorded control rectangle) adds a layer and
+    // selects it for recording.
     assert!(app.set_inspector_tab("subtools"));
     frame(&mut app, &ctx, vec![]);
-    let add_pos = Pos2::new(1190.0, 722.0);
+    let add_pos = app
+        .control_rects
+        .get("add_layer")
+        .expect("add layer rect")
+        .center();
     frame(&mut app, &ctx, vec![Event::PointerMoved(add_pos)]);
     for pressed in [true, false] {
         frame(
@@ -1004,7 +1017,11 @@ fn v11_editor_symmetry_camera_wire_lazy_and_brush_keys_at_900_px() {
 
     // Symmetry row in the Sculpt tab at 1440 x 900: X, Y and Z toggle buttons and a radial value.
     assert_eq!(app.symmetry().unwrap(), gouge_core::Symmetry::default());
-    click_at(&mut app, &ctx, Pos2::new(1220.0, 466.0));
+    let sym_pos = |app: &EditorApp, key: &str| app.control_rects.get(key).expect(key).center();
+    let x_pos = sym_pos(&app, "sym_x");
+    let y_pos = sym_pos(&app, "sym_y");
+    let z_pos = sym_pos(&app, "sym_z");
+    click_at(&mut app, &ctx, y_pos);
     let sym = app.symmetry().expect("document");
     assert!(
         sym.y,
@@ -1012,14 +1029,14 @@ fn v11_editor_symmetry_camera_wire_lazy_and_brush_keys_at_900_px() {
         app.status_text()
     );
     assert!(!sym.x && !sym.z && sym.radial == 1, "{sym:?}");
-    click_at(&mut app, &ctx, Pos2::new(1264.0, 466.0));
+    click_at(&mut app, &ctx, z_pos);
     assert!(app.symmetry().unwrap().z, "Z mirror toggled");
-    click_at(&mut app, &ctx, Pos2::new(1176.0, 466.0));
+    click_at(&mut app, &ctx, x_pos);
     let sym = app.symmetry().unwrap();
     assert!(sym.x && sym.y && sym.z, "{sym:?}");
     // Toggle X, Y and Z off again with real clicks.
-    for x in [1176.0, 1220.0, 1264.0] {
-        click_at(&mut app, &ctx, Pos2::new(x, 466.0));
+    for p in [x_pos, y_pos, z_pos] {
+        click_at(&mut app, &ctx, p);
     }
     assert_eq!(app.symmetry().unwrap(), gouge_core::Symmetry::default());
 

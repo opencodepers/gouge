@@ -7,7 +7,7 @@ use gouge_core::BLOCK;
 
 pub use decimate::{decimate_mesh, decimate_mesh_weighted, DecimateStats};
 pub use mesh::{Mesh, MeshError};
-pub use obj::{load_obj, obj_string, parse_obj, write_obj};
+pub use obj::{load_obj, obj_string, obj_string_uv, parse_obj, write_obj, write_obj_uv};
 pub use ply::{write_ply, write_stl};
 pub use quads::{
     obj_string_faces, obj_string_quads, quad_faces, quad_faces_guided, write_obj_faces,
@@ -23,6 +23,11 @@ mod decimate;
 mod quads;
 mod retopo;
 mod topology;
+mod uv;
+mod uvbake;
+
+pub use uv::unwrap_mesh;
+pub use uvbake::bake_uv_maps;
 
 mod mesh {
     /// A triangle mesh with per-vertex normals and optional per-vertex colours.
@@ -132,14 +137,26 @@ mod obj {
 
     /// Serialize a mesh as Wavefront OBJ (positions, normals, triangles).
     pub fn obj_string(mesh: &Mesh, with_normals: bool) -> String {
-        let mut s = String::with_capacity(mesh.vertex_count() * 48 + mesh.triangle_count() * 24);
-        let _ = writeln!(s, "# Gouge v{} OBJ export", env!("CARGO_PKG_VERSION"));
-        let _ = writeln!(
-            s,
-            "# {} vertices, {} triangles",
-            mesh.vertex_count(),
-            mesh.triangle_count()
+        obj_string_uv(mesh, with_normals, None)
+    }
+
+    /// Serialize a mesh as Wavefront OBJ with one UV coordinate per triangle corner.
+    ///
+    /// When `uvs` holds three entries per triangle (the layout order of
+    /// `gouge_core::UvLayout::uvs`), the writer emits `vt u v` lines with the OBJ convention
+    /// `v = 1 - uv.y` and faces reference them as `f v/vt/vn` (or `f v/vt` when normals are
+    /// off). Without UV data the output is byte-identical to [`obj_string`].
+    pub fn obj_string_uv(mesh: &Mesh, with_normals: bool, uvs: Option<&[[f32; 2]]>) -> String {
+        let tris = mesh.triangle_count();
+        let uvs = uvs.filter(|u| u.len() == tris * 3);
+        let mut s = String::with_capacity(
+            mesh.vertex_count() * 48 + tris * 24 + uvs.map_or(0, |u| u.len() * 24),
         );
+        let _ = writeln!(s, "# Gouge v{} OBJ export", env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(s, "# {} vertices, {} triangles", mesh.vertex_count(), tris);
+        if uvs.is_some() {
+            let _ = writeln!(s, "# UV layout: {} corner coordinates", tris * 3);
+        }
         let _ = writeln!(s, "o gouge");
         let colors = mesh
             .colors
@@ -161,17 +178,34 @@ mod obj {
                 let _ = writeln!(s, "v {:.6} {:.6} {:.6}", p[0], p[1], p[2]);
             }
         }
-        if with_normals && mesh.normals.len() == mesh.positions.len() {
+        if let Some(uvs) = uvs {
+            for uv in uvs {
+                let _ = writeln!(s, "vt {:.6} {:.6}", uv[0], 1.0 - uv[1]);
+            }
+        }
+        let normals = with_normals && mesh.normals.len() == mesh.positions.len();
+        if normals {
             for n in &mesh.normals {
                 let _ = writeln!(s, "vn {:.5} {:.5} {:.5}", n[0], n[1], n[2]);
             }
         }
-        for tri in mesh.indices.as_chunks::<3>().0 {
+        for (ti, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
             let (a, b, c) = (tri[0] + 1, tri[1] + 1, tri[2] + 1);
-            if with_normals && mesh.normals.len() == mesh.positions.len() {
-                let _ = writeln!(s, "f {a}//{a} {b}//{b} {c}//{c}");
-            } else {
-                let _ = writeln!(s, "f {a} {b} {c}");
+            match (uvs.is_some(), normals) {
+                (true, true) => {
+                    let (ta, tb, tc) = (ti * 3 + 1, ti * 3 + 2, ti * 3 + 3);
+                    let _ = writeln!(s, "f {a}/{ta}/{a} {b}/{tb}/{b} {c}/{tc}/{c}");
+                }
+                (true, false) => {
+                    let (ta, tb, tc) = (ti * 3 + 1, ti * 3 + 2, ti * 3 + 3);
+                    let _ = writeln!(s, "f {a}/{ta} {b}/{tb} {c}/{tc}");
+                }
+                (false, true) => {
+                    let _ = writeln!(s, "f {a}//{a} {b}//{b} {c}//{c}");
+                }
+                (false, false) => {
+                    let _ = writeln!(s, "f {a} {b} {c}");
+                }
             }
         }
         s
@@ -179,7 +213,17 @@ mod obj {
 
     /// Write a mesh to a Wavefront OBJ file.
     pub fn write_obj(path: &Path, mesh: &Mesh, with_normals: bool) -> Result<u64, String> {
-        let text = obj_string(mesh, with_normals);
+        write_obj_uv(path, mesh, with_normals, None)
+    }
+
+    /// Write a mesh to a Wavefront OBJ file with optional per-corner UVs.
+    pub fn write_obj_uv(
+        path: &Path,
+        mesh: &Mesh,
+        with_normals: bool,
+        uvs: Option<&[[f32; 2]]>,
+    ) -> Result<u64, String> {
+        let text = obj_string_uv(mesh, with_normals, uvs);
         let mut w = std::io::BufWriter::new(
             std::fs::File::create(path)
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?,

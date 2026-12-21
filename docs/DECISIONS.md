@@ -527,3 +527,67 @@ Numbered records of design choices and why they were made. New decisions are app
 
 **Consequences and honesty.** The curve graph has no undo and no snap-to-grid. The five-button row does not use the standard `segment_button` width, so its hit targets are slightly narrower (40 to 50 px). The editor was checked with release-build screenshots at 1440 x 900 and a headless input test; no live window was opened on the build VM.
 
+## D-67: UV unwrap is seam-by-angle charts flattened with LSCM, and failed solves are cut
+
+**Context.** v1.3.0 needed a UV layout from extracted Gouge meshes: deterministic, without new heavy dependencies, measurable, and good enough that UV bakes and OBJ UVs are usable on sculpts.
+
+**Decision.** `gouge-mesh/src/uv.rs`. Interior manifold edges whose dihedral angle exceeds `UvOptions.angle_deg` become seams; charts grow over the remaining edges. Topology that cannot flatten (closed charts, handles, multi-hole charts), charts over 8,000 triangles and charts whose flatten fails are split with a plane through the centroid along the longest bounding-box axis and solved recursively up to 12 levels deep. Disk charts are flattened with Least Squares Conformal Maps: two linear equations per triangle, normal equations assembled as sparse symmetric rows, solved with IC(0)-preconditioned conjugate gradients (CGLS when the factorisation is not positive definite), warm-started from a planar projection, two farthest boundary vertices pinned. Islands are rotated to their minimum-area rectangle and shelf-packed into `[0,1]^2` with one binary-searched uniform scale and `padding_px` spacing. Stats are area-weighted: mean and maximum per-triangle angular distortion `s1/s2 - 1` from the singular values of the UV Jacobian (triangles with world area <= 1e-10 or UV area <= 1e-12 are left out), texel density `atlas_size * sqrt(uv_area/world_area)`, coverage, counts, ms.
+
+**Consequences and honesty.** The first version fell back to a planar projection whenever the solve failed; on the res-64 head (46,856 triangles) that left 4 fallback islands and a maximum distortion of 654.2, and the planar projection of curved chunks caused the worst islands. Cutting failed charts in two instead (and excluding sub-area slivers) gives 56 islands, 0 fallbacks, mean 0.0078 and max 0.1959 at the same scale of time (629 ms release vs 665 to 728 ms before; the extra 33 small islands cost nothing measurable). The cost is a higher island count and small fragments on sharp details. Unwrap is automatic only: no manual seams, no island editing, no UDIM, and LSCM is conformal rather than area-preserving (texel density 337.8 to 426.2 px/unit, 52.3% coverage on that mesh).
+
+## D-68: UV layouts live per subtool in `.gouge` format version 7 and are tied to the mesh
+
+**Context.** Unwrapping is expensive enough (0.6 s on 46k triangles) that the layout must survive save/open and be shared by the CLI, MCP, editor and export paths.
+
+**Decision.** `SubTool.uv: Option<UvLayout>`. Format 7 appends the layout per subtool after the layer payload as `u16` quantised `(u, v)` pairs in mesh corner order, and writes the statistics in the JSON header; files without UVs have the same layout as under v6 apart from the version. `set_uv_layout` and `clear_uv_layout` are undo entries (`Entry::Uv`). The layout is keyed to the mesh triangle count: when the active level's extracted mesh no longer has that triangle count, UV bake and UV export report the layout as out of date and refuse until it is unwrapped again; the stored layout itself is never deleted by sculpting.
+
+**Consequences and honesty.** One layout per subtool (active level's mesh); no per-level layouts. Quantising to `u16` gives 1/65535 atlas precision, far below a texel at any allowed atlas size. Exporters other than OBJ (PLY, STL) do not carry UVs; the OBJ writer emits `vt` and `f v/vt/vn` (no material or texture files).
+
+## D-69: UV-space baking rasterises the UV layout and shades the field; EXR/PNG16 are written in-house
+
+**Context.** The v1.2.0 bake projected six views in world space. A real texture pipeline needs maps through a UV atlas, tangent-space normals, curvature/thickness/colour and float outputs, without adding an image crate for EXR.
+
+**Decision.** `gouge-mesh/src/uvbake.rs` builds a uniform grid over UV space to find candidate triangles per pixel, rasterises each triangle with barycentrics and shades the interpolated surface point against the sparse field through the now-public `FieldSampler`: normal in the per-triangle UV tangent frame (tangent and bitangent from UV derivatives) or world space, AO with the v1.2.0 hemisphere sampling, cavity with the v1.2.0 Laplacian, curvature `kappa = lap / (2|grad|)` encoded `0.5 + 0.5*clamp(kappa*r*2,-1,1)` (convex brighter), thickness by an inward march along `-normal` with bisection at the exit, colour by barycentric polypaint. Uncovered pixels get `padding` 4-neighbour dilation passes. Rows are parallel and bit-identical for any thread count. `gouge-core/src/imageio.rs` writes PNG 8/16-bit through the existing `png` crate and uncompressed half-float RGB OpenEXR (`B`, `G`, `R` channel planes) by hand, and decodes EXR for tests and tools. `BakeFile` carries `data: Vec<u8>` and `format`; `write_bake_files` takes a slice. The world bake is untouched behind `--space world`.
+
+**Consequences and honesty.** Tangent normals use per-triangle tangents, so curved surfaces show some faceting compared with smoothed vertex tangents. There is no cage or high-to-low transfer: the bake shades the active level's own mesh. EXR is half-float, scanline, uncompressed RGB only (scalars replicated to RGB); there is no 32-bit float option, no alpha and no tiling. Curvature/AO are single-scale estimates and thickness is capped at the march length. Curvature, thickness and colour exist in UV space only; the world bake stays normal/AO/cavity.
+
+## D-70: One Bake maps panel for both spaces, with per-map resolution
+
+**Context.** The Export tab already had a working world-bake panel at 1440 x 900 (six views, three maps). UV baking adds a space, a format, a normal space, three more maps, a free resolution and per-map overrides.
+
+**Decision.** The panel gains Space (World / UV), Format (PNG 8 / PNG 16 / EXR), Normals (Object / Tangent; UV only), checkboxes for Normal, AO, Cavity, Curvature, Thickness, Colour, a drag value for resolution 16 to 4096 with 512 / 1024 / 2048 quick buttons, and a per-map resolution grid (0 = default, UV only). View buttons appear only in world space. The status line names the space and format, the map count, time and pixel coverage, and lists each file with its byte size. PNG 16 was named `PNG 16` in the UI and `png16`/`--format png16` on the CLI; EXR is `exr`. The last panel check on the res-64 head: six maps at 256 px in 679 ms (UV layout, PNG 8, release binary, llvmpipe VM).
+
+**Consequences and honesty.** The resolution row first used five segment buttons; 4096 clipped at the inspector width, so 4096 is reachable through the drag value and the row shows 256 [value] 512 1024 2048. UV bake refuses stale layouts and documents without UVs, both in the CLI/MCP and the editor (status message). Only the active level is baked.
+
+## D-71: Sculpt layers are cards; Subtools, Layers and Blockout share the Subtools tab
+
+**Context.** Layers existed since v1.0.0 as one-line rows (select, mute, bake, remove). v1.3.0 asked for named layers with mute, reorder, opacity and a full-quality UI, while the Subtools tab already held Subtools and Blockout and must still fit 1440 x 900.
+
+**Decision.** `SculptDoc::rename_layer(index, name)` (trimmed, non-empty, no-op when unchanged) and `move_layer(from, to)` (0-based, selection follows the layer, redo re-applies in order) are layer-list history entries (`Entry::Layers` snapshots), so undo restores the list and the level as one step. `set_layer_strength` remains the opacity setter (0..1 in the slider, -1..1 by API). The editor draws each layer as a card with selection badge, mute, up, down, bake and trash Octicon buttons, an inline rename field, an opacity slider and an actions row **Add layer** / **Base** / **Bake all**. Tab order: Subtools, Sculpt layers, Blockout. **Run blockout** moved to the right of the Blockout section header so it stays visible without scrolling.
+
+**Consequences and honesty.** The card list has no drag-and-drop reorder (buttons only) and no multi-select. Layer names are plain text. The existing pointer tests for Blockout, Add layer and symmetry now read rectangles the editor records (`EditorApp::control_rects`) instead of hard-coded pixels, because the six-tab grid and the cards moved those controls.
+
+## D-72: The editor uses GitHub Primer tokens for dark and light themes
+
+**Context.** The editor UI used a hand-written dark "Meridian" look. The brief asked for GitHub Primer light and dark at full quality.
+
+**Decision.** `theme.rs` is a set of token functions (`bg`, `surface`, `surface_2`, `surface_3`, `line`, `line_strong`, `text`, `muted`, `faint`, `brand`, `on_brand`, `success`, `warning`, `danger`, `info`, `primary`, `primary_hover`, `on_danger`, `alpha`) ported from `@primer/primitives` for `ThemeMode::Dark` and `ThemeMode::Light`; all former `theme::CONST` uses became function calls. `theme::setup/apply` install an egui `Visuals` built from those tokens (4 px spacing scale, Primer corner radii, button and input fills, focuses). A top-bar sun/moon button toggles and repaints; `gouge-editor --theme dark|light` selects the mode at start and for screenshots; the renderer takes `RenderSettings.light_background` for a light backdrop and floor, and the app render key includes it so toggling re-renders. The UV view and the screenshot background take the active tokens too.
+
+**Consequences and honesty.** The tokens are a curated port of the Primer scales (dark and light), not a generated file from the npm package. Fonts stay Inter and JetBrains Mono. The theme is session state, not saved in `.gouge`. Light-theme screenshots are checked at 1440 x 900 through the headless screenshot path; no live window was opened on the VM.
+
+## D-73: Octicons replace Lucide as tinted 64x64 masks, rasterized without native dependencies
+
+**Context.** The brief requires Octicons only, never typed glyphs or emoji. The sandbox has no system cairo usable from Python, so an SVG rasterizer that shells out to cairosvg was not possible.
+
+**Decision.** 44 unmodified 16 px Octicons SVGs are committed under `crates/gouge-app/assets/octicons/svg/` with their MIT licence. `scripts/gen-octicons.py` is a small pure-Python rasterizer (paths with lines, cubics, arcs and even-odd/nonzero fill rules, supersampled coverage) that writes white straight-alpha 64x64 RGBA PNGs to `assets/octicons/png/`; `--check` verifies the PNGs match the SVGs. `icons.rs` embeds the PNGs, decodes one per name on first use, caches an egui texture and draws it tinted with `Color32` (Octicons are filled shapes; `stroke_px` is accepted and ignored). Legacy names used by older call sites (`brush`, `eraser`, `layers`, `folder-open`, `trash-2`, `crop`, `palette`, ...) map to Octicons through `ALIASES`; `names`, `has_icon` and `icon_image` expose the set.
+
+**Consequences and honesty.** Rasterization is done at build-commit time, not at runtime; icons are not vector-perfect at arbitrary scale beyond 2x but are crisp at the 64 px source for 16 to 24 px UI use. 44 icons cover the UI roles; some Lucide names were aliased to the closest Octicon rather than a semantic equivalent. The `--check` script needs only Python 3 and zlib/struct.
+
+## D-74: Measured pass on unwrap quality; tests use recorded control rectangles
+
+**Context.** A measured pass was asked for (profile, fix the biggest cost, before/after table, machine named). Profiling the res-64 head unwrap showed the visible defect was quality, not speed: 4 planar fallback islands with distortion up to 654.
+
+**Decision.** Three changes in `gouge-mesh/src/uv.rs`: (1) a failed LSCM solve on a chart larger than 32 triangles is cut with a plane and the halves are re-solved instead of keeping a planar projection; (2) the chart-cut recursion limit went from 5 to 12 so large head charts are split enough for the solves to succeed; (3) triangles with world area <= 1e-10 or UV area <= 1e-12 are excluded from the distortion mean/max (their angle distortion is undefined). Before/after on the res-64 head (46,856 triangles, 1024 atlas, release binary): islands 23 -> 56, fallback islands 4 -> 0, mean angular distortion 0.1188 -> 0.0078, max angular distortion 654.2205 -> 0.1959, coverage 52.2% -> 52.3%, unwrap time 665 ms -> 629 ms. Both measurements are from the same VM (Linux 7.0.0-38-generic x86_64, 2 vCPUs of AMD Ryzen 7 3800X, 3,910 MiB RAM, llvmpipe LLVM 20.1.2, no display).
+
+**Consequences and honesty.** The time change is within run-to-run noise on the shared VM; the pass bought quality, not speed. Island count rose (more, smaller charts), which slightly increases draw calls in UV views and the number of entries in island lists. For deterministic pointer tests the editor records a few control rectangles each frame (`control_rects`); tests click the centre of the recorded rectangle, so layout spacing changes no longer break the Blockout, Add layer and symmetry click tests.
+

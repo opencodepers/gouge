@@ -2,6 +2,7 @@
 
 use crate::icons::draw_icon;
 use crate::theme;
+use crate::uv_view::UvCanvas;
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId, Layout,
     Margin, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle,
@@ -11,10 +12,11 @@ use glam::Vec3;
 use gouge_core::brush::{BrushKind, CURVE_MAX_POINTS};
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::{
-    bake_maps, build_shape, load_doc, save_doc, voxelize_mesh, write_bake_files, BakeOptions,
-    BakeResult, BakeView, BrushParams, Falloff, FalloffCurve, SHAPE_NAMES,
+    bake_maps, build_shape, load_doc, save_doc, voxelize_mesh, write_bake_files, BakeFormat,
+    BakeOptions, BakeView, BrushParams, Falloff, FalloffCurve, NormalSpace, UvBakeOptions,
+    UvLayout, UvOptions, SHAPE_NAMES, UV_MAP_NAMES,
 };
-use gouge_mesh::Mesh;
+use gouge_mesh::{bake_uv_maps, extract_doc_mesh, unwrap_mesh, write_obj_uv, Mesh};
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -117,15 +119,17 @@ pub enum Dialog {
 pub enum InspectorTab {
     Sculpt,
     Paint,
+    Uv,
     Topology,
     Subtools,
     Export,
 }
 
 impl InspectorTab {
-    pub const ALL: [InspectorTab; 5] = [
+    pub const ALL: [InspectorTab; 6] = [
         InspectorTab::Sculpt,
         InspectorTab::Paint,
+        InspectorTab::Uv,
         InspectorTab::Topology,
         InspectorTab::Subtools,
         InspectorTab::Export,
@@ -135,6 +139,7 @@ impl InspectorTab {
         match self {
             InspectorTab::Sculpt => "Sculpt",
             InspectorTab::Paint => "Paint",
+            InspectorTab::Uv => "UV",
             InspectorTab::Topology => "Topology",
             InspectorTab::Subtools => "Subtools",
             InspectorTab::Export => "Export",
@@ -145,6 +150,7 @@ impl InspectorTab {
         match self {
             InspectorTab::Sculpt => "sculpt",
             InspectorTab::Paint => "paint",
+            InspectorTab::Uv => "uv",
             InspectorTab::Topology => "topology",
             InspectorTab::Subtools => "subtools",
             InspectorTab::Export => "export",
@@ -227,9 +233,25 @@ impl Extractor {
     }
 }
 
+/// Which projection a bake uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BakeSpace {
+    World,
+    Uv,
+}
+
+/// Summary of one background bake or colour-map export.
+struct BakeSummary {
+    files: Vec<(String, u64)>,
+    ms: f64,
+    status: String,
+    dir: String,
+    color_only: bool,
+}
+
 /// Result of one background map bake.
 struct BakeDone {
-    result: Result<(BakeResult, Vec<PathBuf>), String>,
+    result: Result<BakeSummary, String>,
 }
 
 pub struct EditorApp {
@@ -259,6 +281,8 @@ pub struct EditorApp {
     bake_button_rect: Option<Rect>,
     /// Screen rectangles of the brush rail buttons from the last frame.
     brush_rects: Vec<(BrushKind, Rect)>,
+    /// Screen rectangles of a few named controls from the last frame (for pointer tests).
+    pub control_rects: std::collections::HashMap<&'static str, Rect>,
     spacing: f32,
     /// Lazy mouse radius in world units (0 = off).
     lazy: f32,
@@ -286,9 +310,31 @@ pub struct EditorApp {
     /// Map bake settings and state (Export tab).
     bake_res: u32,
     bake_view: BakeView,
+    bake_space: BakeSpace,
     bake_normal: bool,
     bake_ao: bool,
     bake_cavity: bool,
+    bake_curvature: bool,
+    bake_thickness: bool,
+    bake_color: bool,
+    bake_format: BakeFormat,
+    bake_normal_space: NormalSpace,
+    bake_map_res: [u32; 6],
+    bake_padding: u32,
+    /// Colour map export from the Paint tab.
+    color_res: u32,
+    color_dir: String,
+    /// UV unwrap settings and state (UV tab).
+    uv_angle: f32,
+    uv_padding: f32,
+    uv_atlas: u32,
+    unwrap_running: bool,
+    unwrap_tx: Sender<Result<UvLayout, String>>,
+    unwrap_rx: Receiver<Result<UvLayout, String>>,
+    unwrap_status: String,
+    unwrap_status_kind: StatusKind,
+    unwrap_ms: Option<f64>,
+    uv_canvas: UvCanvas,
     bake_dir: String,
     bake_running: bool,
     bake_progress: Arc<AtomicU32>,
@@ -347,6 +393,7 @@ impl Default for EditorApp {
 impl EditorApp {
     pub fn new() -> Self {
         let (bake_tx, bake_rx) = mpsc::channel::<BakeDone>();
+        let (unwrap_tx, unwrap_rx) = mpsc::channel::<Result<UvLayout, String>>();
         Self {
             doc: None,
             mesh: None,
@@ -369,6 +416,7 @@ impl EditorApp {
             curve_canvas_rect: None,
             bake_button_rect: None,
             brush_rects: Vec::new(),
+            control_rects: std::collections::HashMap::new(),
             spacing: 0.25,
             lazy: 0.0,
             material: Material::Clay,
@@ -391,9 +439,29 @@ impl EditorApp {
             export_quads: false,
             bake_res: 1024,
             bake_view: BakeView::Front,
+            bake_space: BakeSpace::World,
             bake_normal: true,
             bake_ao: true,
             bake_cavity: true,
+            bake_curvature: false,
+            bake_thickness: false,
+            bake_color: false,
+            bake_format: BakeFormat::Png8,
+            bake_normal_space: NormalSpace::Tangent,
+            bake_map_res: [0; 6],
+            bake_padding: 4,
+            color_res: 1024,
+            color_dir: "bake".to_owned(),
+            uv_angle: gouge_core::uv::DEFAULT_ANGLE_DEG,
+            uv_padding: gouge_core::uv::DEFAULT_PADDING,
+            uv_atlas: gouge_core::uv::DEFAULT_ATLAS,
+            unwrap_running: false,
+            unwrap_tx,
+            unwrap_rx,
+            unwrap_status: String::new(),
+            unwrap_status_kind: StatusKind::Info,
+            unwrap_ms: None,
+            uv_canvas: UvCanvas::new(),
             bake_dir: "bake".to_owned(),
             bake_running: false,
             bake_progress: Arc::new(AtomicU32::new(0)),
@@ -483,40 +551,37 @@ impl EditorApp {
         }
     }
 
-    fn poll_bake(&mut self, ctx: &egui::Context) {
-        while let Ok(done) = self.bake_rx.try_recv() {
-            self.bake_running = false;
-            match done.result {
-                Ok((res, paths)) => {
-                    self.bake_files = res
-                        .files
-                        .iter()
-                        .map(|f| (f.file_name.clone(), f.bytes))
-                        .collect();
-                    self.bake_last_ms = Some(res.ms);
-                    let dir = paths
-                        .first()
-                        .and_then(|p| p.parent())
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| self.bake_dir.clone());
-                    self.bake_status = format!(
-                        "Baked {} map(s) in {:.0} ms: {} hits ({:.1}% coverage) -> {}",
-                        res.files.len(),
-                        res.ms,
-                        res.hits,
-                        res.coverage * 100.0,
-                        dir
+    fn apply_bake(&mut self, done: BakeDone) {
+        self.bake_running = false;
+        match done.result {
+            Ok(sum) => {
+                self.bake_files = sum.files.clone();
+                self.bake_last_ms = Some(sum.ms);
+                self.bake_status = sum.status;
+                self.bake_status_kind = StatusKind::Good;
+                if sum.color_only {
+                    self.set_status(
+                        StatusKind::Good,
+                        format!("Exported colour map to {}.", sum.dir),
                     );
-                    self.bake_status_kind = StatusKind::Good;
-                    let msg = format!("Baked {} map(s) to {dir}.", res.files.len());
-                    self.set_status(StatusKind::Good, msg);
-                }
-                Err(e) => {
-                    self.bake_status = e.clone();
-                    self.bake_status_kind = StatusKind::Error;
-                    self.set_status(StatusKind::Error, format!("Bake failed: {e}"));
+                } else {
+                    self.set_status(
+                        StatusKind::Good,
+                        format!("Baked {} map(s) to {}.", sum.files.len(), sum.dir),
+                    );
                 }
             }
+            Err(e) => {
+                self.bake_status = e.clone();
+                self.bake_status_kind = StatusKind::Error;
+                self.set_status(StatusKind::Error, format!("Bake failed: {e}"));
+            }
+        }
+    }
+
+    fn poll_bake(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.bake_rx.try_recv() {
+            self.apply_bake(done);
         }
         if self.bake_running {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -528,44 +593,11 @@ impl EditorApp {
         self.bake_running
     }
 
-    /// Block until the current bake finishes (used by tests).
+    /// Block until the current bake finishes (used by tests and screenshots).
     pub fn wait_for_bake(&mut self) {
         while self.bake_running {
             match self.bake_rx.recv() {
-                Ok(done) => {
-                    self.bake_running = false;
-                    match done.result {
-                        Ok((res, paths)) => {
-                            self.bake_files = res
-                                .files
-                                .iter()
-                                .map(|f| (f.file_name.clone(), f.bytes))
-                                .collect();
-                            self.bake_last_ms = Some(res.ms);
-                            let dir = paths
-                                .first()
-                                .and_then(|p| p.parent())
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| self.bake_dir.clone());
-                            self.bake_status = format!(
-                                "Baked {} map(s) in {:.0} ms: {} hits ({:.1}% coverage) -> {}",
-                                res.files.len(),
-                                res.ms,
-                                res.hits,
-                                res.coverage * 100.0,
-                                dir
-                            );
-                            self.bake_status_kind = StatusKind::Good;
-                            let msg = format!("Baked {} map(s) to {dir}.", res.files.len());
-                            self.set_status(StatusKind::Good, msg);
-                        }
-                        Err(e) => {
-                            self.bake_status = e.clone();
-                            self.bake_status_kind = StatusKind::Error;
-                            self.set_status(StatusKind::Error, format!("Bake failed: {e}"));
-                        }
-                    }
-                }
+                Ok(done) => self.apply_bake(done),
                 Err(_) => {
                     self.bake_running = false;
                     break;
@@ -577,6 +609,15 @@ impl EditorApp {
     /// Map bake status text (for tests).
     pub fn bake_status(&self) -> &str {
         &self.bake_status
+    }
+
+    /// The last bake error, when the last bake failed.
+    pub fn bake_error(&self) -> Result<(), String> {
+        if self.bake_status_kind == StatusKind::Error {
+            Err(self.bake_status.clone())
+        } else {
+            Ok(())
+        }
     }
 
     /// Names and sizes of the maps from the last bake.
@@ -595,6 +636,194 @@ impl EditorApp {
         self.bake_view = view;
     }
 
+    /// Select the world-space or UV-space bake (for tests and screenshots).
+    pub fn set_bake_space(&mut self, space: BakeSpace) {
+        self.bake_space = space;
+    }
+
+    /// Set the UV bake options (for tests and screenshots).
+    pub fn set_uv_bake_options(&mut self, res: u32, format: BakeFormat, normal_space: NormalSpace) {
+        self.bake_res = res;
+        self.bake_format = format;
+        self.bake_normal_space = normal_space;
+    }
+
+    /// Select the UV bake maps (for tests and screenshots).
+    pub fn set_uv_bake_maps(
+        &mut self,
+        normal: bool,
+        ao: bool,
+        cavity: bool,
+        curvature: bool,
+        thickness: bool,
+        color: bool,
+    ) {
+        self.bake_normal = normal;
+        self.bake_ao = ao;
+        self.bake_cavity = cavity;
+        self.bake_curvature = curvature;
+        self.bake_thickness = thickness;
+        self.bake_color = color;
+    }
+
+    /// Set per-map resolution overrides in `UV_MAP_NAMES` order (0 = use the default).
+    pub fn set_bake_map_res(&mut self, map_res: [u32; 6]) {
+        self.bake_map_res = map_res;
+    }
+
+    /// Set the UV unwrap settings (for tests and screenshots).
+    pub fn set_uv_options(&mut self, angle_deg: f32, padding_px: f32, atlas_size: u32) {
+        self.uv_angle = angle_deg;
+        self.uv_padding = padding_px;
+        self.uv_atlas = atlas_size;
+    }
+
+    /// Start an automatic UV unwrap of the active level in the background.
+    pub fn do_unwrap(&mut self) {
+        if self.unwrap_running {
+            return;
+        }
+        let Some(doc) = &self.doc else {
+            self.unwrap_status = "Create a sculpt first.".to_owned();
+            self.unwrap_status_kind = StatusKind::Warn;
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        let opts = UvOptions {
+            angle_deg: self.uv_angle,
+            atlas_size: self.uv_atlas,
+            padding_px: self.uv_padding,
+            iterations: gouge_core::uv::DEFAULT_ITERATIONS,
+        };
+        if let Err(e) = opts.validate() {
+            self.unwrap_status = e.clone();
+            self.unwrap_status_kind = StatusKind::Warn;
+            self.set_status(StatusKind::Warn, e);
+            return;
+        }
+        let snapshot = doc.clone();
+        let tx = self.unwrap_tx.clone();
+        self.unwrap_running = true;
+        self.unwrap_status = "Unwrapping...".to_owned();
+        self.unwrap_status_kind = StatusKind::Info;
+        let spawned = thread::Builder::new()
+            .name("gouge-unwrap".to_owned())
+            .spawn(move || {
+                let mesh = extract_doc_mesh(&snapshot, false);
+                let _ = tx.send(unwrap_mesh(&mesh, &opts));
+            });
+        if let Err(e) = spawned {
+            self.unwrap_running = false;
+            self.unwrap_status = format!("Cannot start unwrap worker: {e}");
+            self.unwrap_status_kind = StatusKind::Error;
+            self.set_status(StatusKind::Error, self.unwrap_status.clone());
+        }
+    }
+
+    fn apply_unwrap(&mut self, result: Result<UvLayout, String>) {
+        self.unwrap_running = false;
+        match result {
+            Ok(layout) => {
+                let islands = layout.islands.len();
+                let tris = layout.triangles;
+                let distortion = layout.angle_distortion;
+                let density = layout.texel_density;
+                let ms = layout.ms;
+                let fallback = layout.fallback_islands;
+                if let Some(doc) = &mut self.doc {
+                    if let Err(e) = doc.set_uv_layout(layout) {
+                        self.unwrap_status = e.clone();
+                        self.unwrap_status_kind = StatusKind::Error;
+                        self.set_status(StatusKind::Error, e);
+                        return;
+                    }
+                }
+                self.unwrap_ms = Some(ms);
+                self.uv_canvas.invalidate();
+                self.bake_status.clear();
+                self.unwrap_status = format!(
+                    "Unwrapped {tris} triangles into {islands} islands in {ms:.0} ms: mean distortion {distortion:.3}, {density:.1} px/unit at {} px.",
+                    self.uv_atlas
+                );
+                self.unwrap_status_kind = StatusKind::Good;
+                let mut msg =
+                    format!("Unwrapped {tris} triangles into {islands} islands in {ms:.0} ms.");
+                if fallback > 0 {
+                    msg.push_str(&format!(" {fallback} island(s) used planar fallback."));
+                }
+                self.set_status(StatusKind::Good, msg);
+            }
+            Err(e) => {
+                self.unwrap_status = e.clone();
+                self.unwrap_status_kind = StatusKind::Error;
+                self.set_status(StatusKind::Error, format!("Unwrap failed: {e}"));
+            }
+        }
+    }
+
+    /// Block until the background unwrap finishes (used by tests and screenshots).
+    pub fn wait_for_unwrap(&mut self) {
+        while self.unwrap_running {
+            match self.unwrap_rx.recv() {
+                Ok(result) => self.apply_unwrap(result),
+                Err(_) => {
+                    self.unwrap_running = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn poll_unwrap(&mut self, ctx: &egui::Context) {
+        while let Ok(result) = self.unwrap_rx.try_recv() {
+            self.apply_unwrap(result);
+        }
+        if self.unwrap_running {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// True while the background unwrap worker is running.
+    pub fn is_unwrapping(&self) -> bool {
+        self.unwrap_running
+    }
+
+    /// Unwrap status text (for tests).
+    pub fn unwrap_status(&self) -> &str {
+        &self.unwrap_status
+    }
+
+    /// True when the active subtool has a saved UV layout.
+    pub fn has_uv(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.uv_layout().is_some())
+    }
+
+    /// UV layout of the active subtool, when present.
+    pub fn uv_layout(&self) -> Option<&UvLayout> {
+        self.doc.as_ref().and_then(|d| d.uv_layout())
+    }
+
+    /// Remove the UV layout of the active subtool (undoable).
+    pub fn clear_uvs(&mut self) {
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        match doc.clear_uv_layout() {
+            Ok(()) => {
+                self.uv_canvas.invalidate();
+                self.unwrap_ms = None;
+                self.unwrap_status = "UV layout cleared.".to_owned();
+                self.unwrap_status_kind = StatusKind::Info;
+                self.set_status(StatusKind::Info, "Cleared the UV layout.");
+            }
+            Err(e) => {
+                self.unwrap_status = e.clone();
+                self.unwrap_status_kind = StatusKind::Error;
+                self.set_status(StatusKind::Error, e);
+            }
+        }
+    }
+
     /// Start a background bake of the selected maps from the active level.
     pub fn do_bake(&mut self) {
         if self.bake_running {
@@ -604,6 +833,108 @@ impl EditorApp {
             self.set_status(StatusKind::Warn, "Create a sculpt first.");
             return;
         };
+        let dir_text = self.bake_dir.trim().to_owned();
+        if dir_text.is_empty() {
+            self.set_status(
+                StatusKind::Warn,
+                "Pass an output folder for the baked maps.",
+            );
+            return;
+        }
+        let dir = PathBuf::from(&dir_text);
+        let tx = self.bake_tx.clone();
+        let progress = Arc::clone(&self.bake_progress);
+        progress.store(0, Ordering::Relaxed);
+        self.bake_running = true;
+        self.bake_files.clear();
+        self.bake_last_ms = None;
+        self.bake_status_kind = StatusKind::Info;
+
+        if self.bake_space == BakeSpace::Uv {
+            let opts = UvBakeOptions {
+                resolution: self.bake_res,
+                map_res: self.bake_map_res,
+                normal: self.bake_normal,
+                ao: self.bake_ao,
+                cavity: self.bake_cavity,
+                curvature: self.bake_curvature,
+                thickness: self.bake_thickness,
+                color: self.bake_color,
+                format: self.bake_format,
+                normal_space: self.bake_normal_space,
+                ao_directions: 12,
+                ao_steps: 6,
+                ao_radius_voxels: 16.0,
+                cavity_radius_voxels: 4.0,
+                thickness_steps: 64,
+                thickness_max_voxels: 48.0,
+                padding: self.bake_padding,
+            };
+            if let Err(e) = opts.validate() {
+                self.bake_running = false;
+                self.bake_status = e.clone();
+                self.bake_status_kind = StatusKind::Warn;
+                self.set_status(StatusKind::Warn, e);
+                return;
+            }
+            let doc = doc.clone();
+            if doc.uv_layout().is_none() {
+                self.bake_running = false;
+                let msg = "No UV layout. Run Unwrap in the UV tab first.".to_owned();
+                self.bake_status = msg.clone();
+                self.bake_status_kind = StatusKind::Warn;
+                self.set_status(StatusKind::Warn, msg);
+                return;
+            }
+            self.bake_status = format!(
+                "Baking UV maps at {} px ({})...",
+                opts.resolution, opts.format
+            );
+            let spawned = thread::Builder::new()
+                .name("gouge-uv-bake".to_owned())
+                .spawn(move || {
+                    let cb = |p: f32| {
+                        progress.store((p * 1000.0).round() as u32, Ordering::Relaxed);
+                    };
+                    let result = (|| -> Result<BakeSummary, String> {
+                        let uv = doc
+                            .uv_layout()
+                            .ok_or_else(|| {
+                                "no UV layout: run Unwrap in the UV tab first".to_owned()
+                            })?
+                            .clone();
+                        let mesh = extract_doc_mesh(&doc, false);
+                        let res = bake_uv_maps(&doc.volume, &mesh, &uv, &opts, &cb)?;
+                        write_bake_files(&dir, &res.files)?;
+                        let status = format!(
+                            "Baked {} map(s) in {:.0} ms: UV layout, {} coverage {:.1}% -> {}",
+                            res.files.len(),
+                            res.ms,
+                            res.format,
+                            res.coverage * 100.0,
+                            dir.display()
+                        );
+                        Ok(BakeSummary {
+                            files: res
+                                .files
+                                .iter()
+                                .map(|f| (f.file_name.clone(), f.bytes))
+                                .collect(),
+                            ms: res.ms,
+                            status,
+                            dir: dir.display().to_string(),
+                            color_only: false,
+                        })
+                    })();
+                    let _ = tx.send(BakeDone { result });
+                });
+            if let Err(e) = spawned {
+                self.bake_running = false;
+                self.set_status(StatusKind::Error, format!("Cannot start bake worker: {e}"));
+            }
+            return;
+        }
+
         let opts = BakeOptions {
             resolution: self.bake_res,
             view: self.bake_view,
@@ -613,28 +944,13 @@ impl EditorApp {
             ..BakeOptions::default()
         };
         if let Err(e) = opts.validate() {
+            self.bake_running = false;
             self.bake_status = e.clone();
             self.bake_status_kind = StatusKind::Warn;
             self.set_status(StatusKind::Warn, e);
             return;
         }
-        let dir_text = self.bake_dir.trim().to_owned();
-        if dir_text.is_empty() {
-            self.set_status(
-                StatusKind::Warn,
-                "Pass an output folder for the baked maps.",
-            );
-            return;
-        }
         let volume = doc.volume.clone();
-        let dir = PathBuf::from(&dir_text);
-        let tx = self.bake_tx.clone();
-        let progress = Arc::clone(&self.bake_progress);
-        progress.store(0, Ordering::Relaxed);
-        self.bake_running = true;
-        self.bake_files.clear();
-        self.bake_last_ms = None;
-        self.bake_status_kind = StatusKind::Info;
         self.bake_status = format!(
             "Baking {}x{} from {}...",
             opts.resolution,
@@ -648,14 +964,123 @@ impl EditorApp {
                     progress.store((p * 1000.0).round() as u32, Ordering::Relaxed);
                 };
                 let result = bake_maps(&volume, &opts, &cb).and_then(|res| {
-                    let paths = write_bake_files(&dir, &res)?;
-                    Ok((res, paths))
+                    write_bake_files(&dir, &res.files)?;
+                    let status = format!(
+                        "Baked {} map(s) in {:.0} ms: {} hits ({:.1}% coverage) -> {}",
+                        res.files.len(),
+                        res.ms,
+                        res.hits,
+                        res.coverage * 100.0,
+                        dir.display()
+                    );
+                    Ok(BakeSummary {
+                        files: res
+                            .files
+                            .iter()
+                            .map(|f| (f.file_name.clone(), f.bytes))
+                            .collect(),
+                        ms: res.ms,
+                        status,
+                        dir: dir.display().to_string(),
+                        color_only: false,
+                    })
                 });
                 let _ = tx.send(BakeDone { result });
             });
         if let Err(e) = spawned {
             self.bake_running = false;
             self.set_status(StatusKind::Error, format!("Cannot start bake worker: {e}"));
+        }
+    }
+
+    /// Start exporting the polypaint colour map through the UV layout to `dir/color.png`.
+    pub fn export_color_map(&mut self, dir: &str, res: u32) {
+        if self.bake_running {
+            return;
+        }
+        let Some(doc) = &self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        if doc.uv_layout().is_none() {
+            self.set_status(
+                StatusKind::Warn,
+                "No UV layout. Run Unwrap in the UV tab first.",
+            );
+            return;
+        }
+        let out_dir = PathBuf::from(dir.trim());
+        if dir.trim().is_empty() {
+            self.set_status(
+                StatusKind::Warn,
+                "Pass an output folder for the colour map.",
+            );
+            return;
+        }
+        let opts = UvBakeOptions {
+            resolution: res,
+            normal: false,
+            ao: false,
+            cavity: false,
+            curvature: false,
+            thickness: false,
+            color: true,
+            format: BakeFormat::Png8,
+            ..UvBakeOptions::default()
+        };
+        if let Err(e) = opts.validate() {
+            self.set_status(StatusKind::Warn, e);
+            return;
+        }
+        let doc = doc.clone();
+        let tx = self.bake_tx.clone();
+        let progress = Arc::clone(&self.bake_progress);
+        progress.store(0, Ordering::Relaxed);
+        self.bake_running = true;
+        self.bake_files.clear();
+        self.bake_last_ms = None;
+        self.bake_status_kind = StatusKind::Info;
+        self.bake_status = format!("Exporting colour map at {res} px...");
+        let spawned = thread::Builder::new()
+            .name("gouge-color-map".to_owned())
+            .spawn(move || {
+                let cb = |p: f32| {
+                    progress.store((p * 1000.0).round() as u32, Ordering::Relaxed);
+                };
+                let result = (|| -> Result<BakeSummary, String> {
+                    let uv = doc
+                        .uv_layout()
+                        .ok_or_else(|| "no UV layout: run Unwrap in the UV tab first".to_owned())?
+                        .clone();
+                    let mesh = extract_doc_mesh(&doc, false);
+                    let res = bake_uv_maps(&doc.volume, &mesh, &uv, &opts, &cb)?;
+                    write_bake_files(&out_dir, &res.files)?;
+                    Ok(BakeSummary {
+                        status: format!(
+                            "Exported colour map ({}x{}) in {:.0} ms -> {}",
+                            res.files.first().map_or(0, |f| f.width),
+                            res.files.first().map_or(0, |f| f.height),
+                            res.ms,
+                            out_dir.display()
+                        ),
+                        files: res
+                            .files
+                            .iter()
+                            .map(|f| (f.file_name.clone(), f.bytes))
+                            .collect(),
+                        ms: res.ms,
+                        dir: out_dir.display().to_string(),
+                        color_only: true,
+                    })
+                })();
+                let _ = tx.send(BakeDone { result });
+            });
+        if let Err(e) = spawned {
+            self.bake_running = false;
+            self.set_status(
+                StatusKind::Error,
+                format!("Cannot start colour map worker: {e}"),
+            );
         }
     }
 
@@ -841,11 +1266,22 @@ impl EditorApp {
         } else {
             0
         };
+        let uv_for_export = if format == "obj" && !quads && stats.is_none() {
+            self.doc
+                .as_ref()
+                .and_then(|d| d.uv_layout())
+                .filter(|u| u.matches_mesh(out_mesh.positions.len(), out_mesh.triangle_count()))
+                .map(|u| u.uvs.clone())
+        } else {
+            None
+        };
         let result = if quads {
             match format {
                 "ply" => gouge_mesh::write_ply_quads(p, &out_mesh, true),
                 _ => gouge_mesh::write_obj_quads(p, &out_mesh, true, true),
             }
+        } else if let Some(uvs) = &uv_for_export {
+            write_obj_uv(p, &out_mesh, true, Some(uvs))
         } else {
             match format {
                 "ply" => gouge_mesh::write_ply(p, &out_mesh),
@@ -865,6 +1301,9 @@ impl EditorApp {
                 }
                 if quads_count > 0 {
                     msg.push_str(&format!(", {quads_count} quads"));
+                }
+                if uv_for_export.is_some() {
+                    msg.push_str(", with UVs");
                 }
                 let _ = before;
                 msg.push('.');
@@ -1328,6 +1767,7 @@ impl EditorApp {
             show_floor: self.show_floor,
             supersample: 1,
             wireframe: self.wireframe,
+            light_background: theme::mode() == theme::ThemeMode::Light,
         };
         if self.renderer.is_none() {
             let created = Renderer::new();
@@ -1342,6 +1782,10 @@ impl EditorApp {
             "mask" => 2,
             "polygroup" => 3,
             _ => 0,
+        } + if theme::mode() == theme::ThemeMode::Light {
+            4
+        } else {
+            0
         };
         let key = self.mesh_key.wrapping_mul(8).wrapping_add(mode_tag);
         let colours: Option<Vec<[f32; 3]>> =
@@ -1490,6 +1934,7 @@ impl EditorApp {
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.poll_mesh();
         self.poll_bake(ctx);
+        self.poll_unwrap(ctx);
         self.curve_canvas_rect = None;
         self.bake_button_rect = None;
         if let Some(deadline) = self.smoke_deadline {
@@ -1600,7 +2045,7 @@ impl EditorApp {
             .exact_height(52.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::SURFACE)
+                    .fill(theme::surface())
                     .inner_margin(Margin::symmetric(14, 0)),
             )
             .show(ctx, |ui| {
@@ -1612,34 +2057,54 @@ impl EditorApp {
                         ui.painter(),
                         mark_rect.center(),
                         10.5,
-                        theme::BRAND,
-                        theme::SURFACE,
+                        theme::brand(),
+                        theme::surface(),
                     );
                     ui.label(
                         RichText::new("Gouge")
                             .size(15.0)
                             .strong()
-                            .color(theme::TEXT),
+                            .color(theme::text()),
                     );
                     ui.add_space(6.0);
                     let (divider, _) = ui.allocate_exact_size(Vec2::new(1.0, 20.0), Sense::hover());
-                    ui.painter().rect_filled(divider, 0.0, theme::LINE);
+                    ui.painter().rect_filled(divider, 0.0, theme::line());
                     ui.add_space(4.0);
                     let doc_title = self
                         .doc
                         .as_ref()
                         .map(|d| d.name.clone())
                         .unwrap_or_else(|| "No sculpt".to_owned());
-                    ui.label(RichText::new(doc_title).size(13.0).color(theme::MUTED));
+                    ui.label(RichText::new(doc_title).size(13.0).color(theme::muted()));
                     if let Some(path) = &self.path {
                         ui.label(
                             RichText::new(format!("·  {}", path.display()))
                                 .size(11.5)
-                                .color(theme::FAINT),
+                                .color(theme::faint()),
                         );
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let dark = theme::mode() == theme::ThemeMode::Dark;
+                        let theme_resp = theme::icon_button(
+                            ui,
+                            if dark { "sun" } else { "moon" },
+                            if dark {
+                                "Switch to the light Primer theme"
+                            } else {
+                                "Switch to the dark Primer theme"
+                            },
+                            false,
+                            true,
+                        );
+                        self.control_rects.insert("theme_toggle", theme_resp.rect);
+                        if theme_resp.clicked() {
+                            theme::toggle();
+                            theme::apply(ctx);
+                            self.uv_canvas.invalidate();
+                            self.viewport_dirty = true;
+                        }
+                        ui.add_space(4.0);
                         let can_redo = self.doc.as_ref().map(|d| d.can_redo()).unwrap_or(false);
                         let can_undo = self.doc.as_ref().map(|d| d.can_undo()).unwrap_or(false);
                         if theme::icon_button(ui, "redo-2", "Redo (Ctrl+Shift+Z)", false, can_redo)
@@ -1706,16 +2171,16 @@ impl EditorApp {
             .exact_height(28.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::SURFACE)
+                    .fill(theme::surface())
                     .inner_margin(Margin::symmetric(14, 0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let color = match self.status_kind {
-                        StatusKind::Info => theme::INFO,
-                        StatusKind::Good => theme::SUCCESS,
-                        StatusKind::Warn => theme::WARNING,
-                        StatusKind::Error => theme::DANGER,
+                        StatusKind::Info => theme::info(),
+                        StatusKind::Good => theme::success(),
+                        StatusKind::Warn => theme::warning(),
+                        StatusKind::Error => theme::danger(),
                     };
                     let (dot, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 3.0, color);
@@ -1725,15 +2190,15 @@ impl EditorApp {
                         ui.label(
                             RichText::new(format!("Extracting mesh{dots}"))
                                 .size(11.5)
-                                .color(theme::INFO),
+                                .color(theme::info()),
                         );
                     } else {
-                        ui.label(RichText::new(&self.status).size(11.5).color(theme::MUTED));
+                        ui.label(RichText::new(&self.status).size(11.5).color(theme::muted()));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(adapter) = &self.adapter_desc {
                             let short = adapter.split(" (").next().unwrap_or(adapter);
-                            ui.label(RichText::new(short).size(11.0).color(theme::FAINT));
+                            ui.label(RichText::new(short).size(11.0).color(theme::faint()));
                         }
                         if let Some(doc) = &self.doc {
                             let stats = doc.volume.stats();
@@ -1748,7 +2213,7 @@ impl EditorApp {
                             ui.label(
                                 RichText::new(text)
                                     .size(11.0)
-                                    .color(theme::MUTED)
+                                    .color(theme::muted())
                                     .family(FontFamily::Monospace),
                             );
                         }
@@ -1763,7 +2228,7 @@ impl EditorApp {
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::SURFACE)
+                    .fill(theme::surface())
                     .inner_margin(Margin::symmetric(0, 12)),
             )
             .show(ctx, |ui| {
@@ -1792,7 +2257,7 @@ impl EditorApp {
             .resizable(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::SURFACE)
+                    .fill(theme::surface())
                     .inner_margin(Margin::symmetric(16, 14)),
             )
             .show(ctx, |ui| {
@@ -1810,7 +2275,7 @@ impl EditorApp {
                             ui.painter(),
                             icon_rect,
                             brush_icon(self.brush),
-                            theme::TEXT,
+                            theme::text(),
                             1.6,
                         );
                         ui.label(
@@ -1822,24 +2287,24 @@ impl EditorApp {
                             ui.label(
                                 RichText::new(format!("{} dabs/R", self.spacing * 1.0 / 0.25))
                                     .size(11.0)
-                                    .color(theme::FAINT),
+                                    .color(theme::faint()),
                             );
                         });
                     });
                     ui.label(
                         RichText::new(brush_hint(self.brush))
                             .size(11.5)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     ui.add_space(6.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Radius").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Radius").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{:.3}", self.radius))
                                     .size(12.0)
-                                    .color(theme::TEXT)
+                                    .color(theme::text())
                                     .family(FontFamily::Monospace),
                             );
                         });
@@ -1851,12 +2316,12 @@ impl EditorApp {
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Strength").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Strength").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{:.2}", self.strength))
                                     .size(12.0)
-                                    .color(theme::TEXT)
+                                    .color(theme::text())
                                     .family(FontFamily::Monospace),
                             );
                         });
@@ -1868,12 +2333,12 @@ impl EditorApp {
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Spacing").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Spacing").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{:.2} R", self.spacing))
                                     .size(12.0)
-                                    .color(theme::TEXT)
+                                    .color(theme::text())
                                     .family(FontFamily::Monospace),
                             );
                         });
@@ -1886,7 +2351,7 @@ impl EditorApp {
                     ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Falloff").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Falloff").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let name = match self.falloff {
                                 Falloff::Smooth => "Smooth",
@@ -1895,7 +2360,7 @@ impl EditorApp {
                                 Falloff::Sharp => "Sharp",
                                 Falloff::Curve => "Custom curve",
                             };
-                            ui.label(RichText::new(name).size(12.0).color(theme::TEXT));
+                            ui.label(RichText::new(name).size(12.0).color(theme::text()));
                         });
                     });
                     ui.horizontal(|ui| {
@@ -1932,7 +2397,7 @@ impl EditorApp {
                     ui.label(
                         RichText::new("Symmetry")
                             .size(12.5)
-                            .color(if enabled { theme::TEXT } else { theme::FAINT }),
+                            .color(if enabled { theme::text() } else { theme::faint() }),
                     );
                     ui.horizontal(|ui| {
                         for (axis, on) in [
@@ -1940,12 +2405,19 @@ impl EditorApp {
                             ("Y", &mut sym.y),
                             ("Z", &mut sym.z),
                         ] {
-                            if segment_button(ui, axis, *on).clicked() && enabled {
+                            let resp = segment_button(ui, axis, *on);
+                            let key = match axis {
+                                "X" => "sym_x",
+                                "Y" => "sym_y",
+                                _ => "sym_z",
+                            };
+                            self.control_rects.insert(key, resp.rect);
+                            if resp.clicked() && enabled {
                                 *on = !*on;
                                 sym_changed = true;
                             }
                         }
-                        ui.label(RichText::new("Radial").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Radial").size(12.0).color(theme::muted()));
                         let mut radial = sym.radial;
                         if ui
                             .add_enabled(
@@ -1966,7 +2438,7 @@ impl EditorApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Lazy mouse").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Lazy mouse").size(12.0).color(theme::muted()));
                         ui.add(
                             egui::Slider::new(&mut self.lazy, 0.0..=0.2)
                                 .fixed_decimals(2)
@@ -1979,7 +2451,7 @@ impl EditorApp {
                     ui.label(
                         RichText::new("Mirror across X, Y or Z = 0; radial repeats around Y. Lazy mouse smooths the stroke.")
                             .size(11.0)
-                            .color(theme::FAINT),
+                            .color(theme::faint()),
                     );
                     ui.add_space(8.0);
                     ui.separator();
@@ -1995,7 +2467,7 @@ impl EditorApp {
                         .map(|d| (d.active_level(), d.level_count(), d.volume.res))
                         .unwrap_or((0, 1, 0.0));
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Level").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Level").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let text = if has_doc {
                                 format!(
@@ -2010,7 +2482,7 @@ impl EditorApp {
                             ui.label(
                                 RichText::new(text)
                                     .size(12.0)
-                                    .color(theme::TEXT)
+                                    .color(theme::text())
                                     .family(FontFamily::Monospace),
                             );
                         });
@@ -2056,7 +2528,7 @@ impl EditorApp {
                             "Sculpt at each level; edits on a lower level move the higher levels with it and keep their detail.",
                         )
                         .size(11.0)
-                        .color(theme::FAINT),
+                        .color(theme::faint()),
                     );
                     ui.add_space(10.0);
                     ui.separator();
@@ -2066,7 +2538,7 @@ impl EditorApp {
                     theme::section_label(ui, "Remesh");
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Unit").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Unit").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if segment_button(ui, "v / unit", !self.remesh_unit_mm).clicked() {
                                 self.remesh_unit_mm = false;
@@ -2081,12 +2553,12 @@ impl EditorApp {
                     if self.remesh_unit_mm {
                         let mut mm = self.remesh_mm.clamp(0.2, 5.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Voxel size").size(12.0).color(theme::MUTED));
+                            ui.label(RichText::new("Voxel size").size(12.0).color(theme::muted()));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format!("{:.3} mm", mm))
                                         .size(12.0)
-                                        .color(theme::TEXT)
+                                        .color(theme::text())
                                         .family(FontFamily::Monospace),
                                 );
                             });
@@ -2109,17 +2581,17 @@ impl EditorApp {
                                 self.remesh_res
                             ))
                             .size(11.0)
-                            .color(theme::FAINT),
+                            .color(theme::faint()),
                         );
                     } else {
                         let mut res = self.remesh_res.clamp(20.0, 1024.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Resolution").size(12.0).color(theme::MUTED));
+                            ui.label(RichText::new("Resolution").size(12.0).color(theme::muted()));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(format!("{:.0} v/unit", res))
                                         .size(12.0)
-                                        .color(theme::TEXT)
+                                        .color(theme::text())
                                         .family(FontFamily::Monospace),
                                 );
                             });
@@ -2142,17 +2614,17 @@ impl EditorApp {
                                 gouge_core::doc::voxel_mm_for_res(self.remesh_res)
                             ))
                             .size(11.0)
-                            .color(theme::FAINT),
+                            .color(theme::faint()),
                         );
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Smooth seams").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Smooth seams").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{} passes", self.remesh_smooth))
                                     .size(12.0)
-                                    .color(theme::TEXT)
+                                    .color(theme::text())
                                     .family(FontFamily::Monospace),
                             );
                         });
@@ -2196,14 +2668,14 @@ impl EditorApp {
                             "Re-samples the active level and removes higher levels. Detail below the new voxel size is lost.",
                         )
                         .size(11.0)
-                        .color(theme::FAINT),
+                        .color(theme::faint()),
                     );
                     if let Some(summary) = &self.last_remesh {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(summary)
                                 .size(11.0)
-                                .color(theme::MUTED)
+                                .color(theme::muted())
                                 .family(FontFamily::Monospace),
                         );
                     }
@@ -2251,6 +2723,9 @@ impl EditorApp {
                         ui.add_space(6.0);
                         self.ui_mask(ui);
                     }
+                    InspectorTab::Uv => {
+                        self.ui_uv(ui);
+                    }
                     InspectorTab::Topology => {
                         self.ui_retopo(ui);
                         ui.add_space(10.0);
@@ -2259,15 +2734,15 @@ impl EditorApp {
                         self.ui_polygroups(ui);
                     }
                     InspectorTab::Subtools => {
-                        self.ui_blockout(ui);
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(6.0);
                         self.ui_subtools(ui);
                         ui.add_space(10.0);
                         ui.separator();
                         ui.add_space(6.0);
                         self.ui_layers(ui);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        self.ui_blockout(ui);
                     }
                     InspectorTab::Export => {
                     // ---- Bake maps
@@ -2279,7 +2754,7 @@ impl EditorApp {
                     theme::section_label(ui, "Export");
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Decimate").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Decimate").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let text = if self.export_decimate >= 0.999 {
                                 "off".to_owned()
@@ -2289,7 +2764,7 @@ impl EditorApp {
                             ui.label(
                                 RichText::new(text)
                                     .size(12.0)
-                                    .color(theme::TEXT)
+                                    .color(theme::text())
                                     .family(FontFamily::Monospace),
                             );
                         });
@@ -2308,7 +2783,7 @@ impl EditorApp {
                     ui.label(
                         RichText::new("Applied to the PLY and Export buttons; STL uses no quads.")
                             .size(11.0)
-                            .color(theme::FAINT),
+                            .color(theme::faint()),
                     );
                     ui.add_space(10.0);
                     ui.separator();
@@ -2358,7 +2833,7 @@ impl EditorApp {
                         ui.label(
                             RichText::new("No sculpt open.")
                                 .size(12.0)
-                                .color(theme::FAINT),
+                                .color(theme::faint()),
                         );
                     }
                     }
@@ -2370,37 +2845,58 @@ impl EditorApp {
     /// reachable at 900 px height and headless tests can click them at known positions.
     fn ui_tabs(&mut self, ui: &mut Ui) {
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
-        let cell_w = width / InspectorTab::ALL.len() as f32;
+        let cols = 3usize;
+        let rows = InspectorTab::ALL.len().div_ceil(cols);
+        let row_h = 28.0f32;
+        let gap = 4.0f32;
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(width, rows as f32 * row_h + (rows as f32 - 1.0) * gap),
+            Sense::hover(),
+        );
+        let cell_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
         for (i, tab) in InspectorTab::ALL.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
             let cell = Rect::from_min_size(
-                Pos2::new(rect.left() + cell_w * i as f32, rect.top()),
-                Vec2::new(cell_w, rect.height()),
+                Pos2::new(
+                    rect.left() + (cell_w + gap) * col as f32,
+                    rect.top() + (row_h + gap) * row as f32,
+                ),
+                Vec2::new(cell_w, row_h),
             );
             let resp = ui.interact(cell, ui.id().with(("tab", tab.name())), Sense::click());
             let selected = self.inspector_tab == *tab;
             let fill = if selected {
-                theme::SURFACE_3
+                theme::surface_3()
             } else if resp.hovered() {
-                theme::SURFACE_2
+                theme::surface_2()
             } else {
-                theme::SURFACE
+                theme::surface()
             };
             ui.painter().rect_filled(cell, CornerRadius::same(6), fill);
-            if selected {
-                ui.painter().rect_stroke(
-                    cell,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0_f32, theme::LINE_STRONG),
-                    StrokeKind::Inside,
-                );
-            }
+            ui.painter().rect_stroke(
+                cell,
+                CornerRadius::same(6),
+                Stroke::new(
+                    1.0_f32,
+                    if selected {
+                        theme::brand()
+                    } else {
+                        theme::line()
+                    },
+                ),
+                StrokeKind::Inside,
+            );
             ui.painter().text(
                 cell.center(),
                 Align2::CENTER_CENTER,
                 tab.label(),
-                FontId::new(11.0, FontFamily::Proportional),
-                if selected { theme::TEXT } else { theme::MUTED },
+                FontId::new(12.0, FontFamily::Proportional),
+                if selected {
+                    theme::text()
+                } else {
+                    theme::muted()
+                },
             );
             if resp.clicked() {
                 self.inspector_tab = *tab;
@@ -2815,6 +3311,33 @@ impl EditorApp {
     }
 
     /// Layer summary of the active subtool (for tests and status).
+    /// Move a sculpt layer to a new position in the stack (undoable).
+    pub fn move_layer(&mut self, from: usize, to: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.move_layer(from, to) {
+            Ok(_) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Moved layer {from} to position {to}."),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Rename a sculpt layer (undoable).
+    pub fn rename_layer(&mut self, index: usize, name: &str) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.rename_layer(index, name) {
+            Ok(_) => self.set_status(
+                StatusKind::Info,
+                format!("Renamed layer {index} to '{name}'."),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
     pub fn layers_info(&self) -> Option<gouge_core::doc::LayersInfo> {
         self.doc.as_ref().map(|d| d.layers_info())
     }
@@ -3478,7 +4001,7 @@ impl EditorApp {
     fn ui_paint(&mut self, ui: &mut Ui) {
         theme::section_label(ui, "Paint");
         ui.add_space(2.0);
-        ui.label(RichText::new("View").size(12.0).color(theme::MUTED));
+        ui.label(RichText::new("View").size(12.0).color(theme::muted()));
         ui.horizontal(|ui| {
             for (mode, label) in [
                 ("clay", "Clay"),
@@ -3492,7 +4015,7 @@ impl EditorApp {
             }
         });
         ui.add_space(6.0);
-        ui.label(RichText::new("Colour").size(12.0).color(theme::MUTED));
+        ui.label(RichText::new("Colour").size(12.0).color(theme::muted()));
         ui.horizontal(|ui| {
             for swatch in PAINT_PALETTE {
                 let selected = self.paint_color == swatch;
@@ -3513,9 +4036,9 @@ impl EditorApp {
                         Stroke::new(
                             if selected { 2.0_f32 } else { 1.0_f32 },
                             if selected {
-                                theme::TEXT
+                                theme::text()
                             } else {
-                                theme::LINE_STRONG
+                                theme::line_strong()
                             },
                         ),
                         StrokeKind::Inside,
@@ -3531,7 +4054,7 @@ impl EditorApp {
             ui.label(
                 RichText::new(Self::hex(self.paint_color))
                     .size(12.0)
-                    .color(theme::TEXT)
+                    .color(theme::text())
                     .family(FontFamily::Monospace),
             );
             if ui
@@ -3577,30 +4100,107 @@ impl EditorApp {
         ui.label(
             RichText::new("Colour is stored per grid cell and saved in the .gouge file. OBJ and PLY export carry it; STL has no colour.")
                 .size(10.5)
-                .color(theme::FAINT),
+                .color(theme::faint()),
+        );
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        theme::section_label(ui, "Colour map");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Resolution").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (res, label) in [(2048u32, "2048"), (1024, "1024"), (512, "512")] {
+                    if segment_button(ui, label, self.color_res == res).clicked() {
+                        self.color_res = res;
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Folder").size(12.0).color(theme::muted()));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.color_dir)
+                    .desired_width(200.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if theme::icon_button(
+                ui,
+                "folder-open",
+                "Pick the output folder for color.png",
+                false,
+                true,
+            )
+            .clicked()
+            {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Colour map output folder")
+                    .pick_folder()
+                {
+                    self.color_dir = dir.display().to_string();
+                }
+            }
+        });
+        let has_uv = self.has_uv();
+        let can_export = self.doc.is_some() && has_uv && !self.bake_running;
+        ui.horizontal(|ui| {
+            if theme::action_button(ui, "download", "Export colour map", false, can_export)
+                .on_hover_text("Bake the polypaint through the UV layout to color.png")
+                .clicked()
+            {
+                let dir = self.color_dir.clone();
+                let res = self.color_res;
+                self.export_color_map(&dir, res);
+            }
+        });
+        if !has_uv {
+            ui.label(
+                RichText::new("Unwrap first in the UV tab to bake a colour map.")
+                    .size(11.0)
+                    .color(theme::warning()),
+            );
+        } else if self.bake_running {
+            let p = self.bake_progress.load(Ordering::Relaxed) as f32 / 1000.0;
+            ui.add(egui::ProgressBar::new(p).desired_height(10.0));
+        }
+        ui.label(
+            RichText::new("Writes the painted surface colour as color.png (sRGB, 8-bit) through the UV layout.")
+                .size(10.5)
+                .color(theme::faint()),
         );
     }
 
     fn ui_blockout(&mut self, ui: &mut Ui) {
-        theme::section_label(ui, "Blockout");
+        ui.horizontal(|ui| {
+            theme::section_label(ui, "Blockout");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let run = ui.button("Run blockout");
+                self.control_rects.insert("blockout_run", run.rect);
+                if run.clicked() {
+                    self.run_blockout();
+                }
+            });
+        });
         ui.add_space(2.0);
         ui.label(
             RichText::new(
                 "Offline prompt to coarse base volume. Shape grammar; deterministic for a seed.",
             )
             .size(10.5)
-            .color(theme::FAINT),
+            .color(theme::faint()),
         );
-        ui.label(RichText::new("Prompt").size(11.0).color(theme::MUTED));
-        ui.add(
+        ui.label(RichText::new("Prompt").size(11.0).color(theme::muted()));
+        let prompt_resp = ui.add(
             egui::TextEdit::singleline(&mut self.blockout_prompt)
                 .desired_width(f32::INFINITY)
                 .hint_text("mushroom house"),
         );
+        self.control_rects
+            .insert("blockout_prompt", prompt_resp.rect);
         ui.label(
             RichText::new("Image file (optional; PNG, PGM or BMP; overrides prompt)")
                 .size(11.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
         ui.add(
             egui::TextEdit::singleline(&mut self.blockout_image)
@@ -3608,16 +4208,16 @@ impl EditorApp {
                 .hint_text("path/to/sketch.png"),
         );
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Seed").size(11.0).color(theme::MUTED));
+            ui.label(RichText::new("Seed").size(11.0).color(theme::muted()));
             ui.add(egui::DragValue::new(&mut self.blockout_seed).speed(1.0));
-            ui.label(RichText::new("Res").size(11.0).color(theme::MUTED));
+            ui.label(RichText::new("Res").size(11.0).color(theme::muted()));
             ui.add(
                 egui::DragValue::new(&mut self.blockout_res)
                     .range(8.0..=256.0)
                     .speed(1.0)
                     .fixed_decimals(0),
             );
-            ui.label(RichText::new("Smooth").size(11.0).color(theme::MUTED));
+            ui.label(RichText::new("Smooth").size(11.0).color(theme::muted()));
             ui.add(
                 egui::DragValue::new(&mut self.blockout_smooth)
                     .range(0..=4)
@@ -3636,9 +4236,6 @@ impl EditorApp {
             )
             .on_hover_text("Optional hosted provider for text prompts; needs GOUGE_STABILITY_KEY. Off = offline.");
         });
-        if ui.button("Run blockout").clicked() {
-            self.run_blockout();
-        }
         ui.label(
             RichText::new(format!(
                 "Presets: {}",
@@ -3649,16 +4246,16 @@ impl EditorApp {
                     .join(", ")
             ))
             .size(10.5)
-            .color(theme::FAINT),
+            .color(theme::faint()),
         );
         ui.label(
             RichText::new("Adds a new active subtool when a document is open (one undo step), or starts a new document.")
                 .size(10.5)
-                .color(theme::FAINT),
+                .color(theme::faint()),
         );
         if let Some(result) = &self.blockout_result {
             ui.add_space(4.0);
-            ui.label(RichText::new(result).size(11.0).color(theme::TEXT));
+            ui.label(RichText::new(result).size(11.0).color(theme::text()));
         }
     }
 
@@ -3677,7 +4274,7 @@ impl EditorApp {
         ui.label(
             RichText::new("Inserts at the viewport cursor, or at (0.7, 0, 0) when the cursor is off the surface.")
                 .size(10.5)
-                .color(theme::FAINT),
+                .color(theme::faint()),
         );
         ui.checkbox(
             &mut self.insert_use_size,
@@ -3699,7 +4296,7 @@ impl EditorApp {
                 ui.label(
                     RichText::new(format!("{label} deg"))
                         .size(11.0)
-                        .color(theme::MUTED),
+                        .color(theme::muted()),
                 );
                 ui.add(
                     egui::DragValue::new(&mut rot[i])
@@ -3772,11 +4369,11 @@ impl EditorApp {
             ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
         self.curve_canvas_rect = Some(rect);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(6), theme::SURFACE_2);
+        painter.rect_filled(rect, CornerRadius::same(6), theme::surface_2());
         painter.rect_stroke(
             rect,
             CornerRadius::same(6),
-            Stroke::new(1.0_f32, theme::LINE),
+            Stroke::new(1.0_f32, theme::line()),
             StrokeKind::Inside,
         );
         let pad = 9.0;
@@ -3785,7 +4382,7 @@ impl EditorApp {
             let x = plot.left() + plot.width() * i as f32 / 4.0;
             painter.line_segment(
                 [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
-                Stroke::new(1.0_f32, theme::LINE),
+                Stroke::new(1.0_f32, theme::line()),
             );
         }
         painter.line_segment(
@@ -3793,7 +4390,7 @@ impl EditorApp {
                 Pos2::new(plot.left(), plot.center().y),
                 Pos2::new(plot.right(), plot.center().y),
             ],
-            Stroke::new(1.0_f32, theme::LINE),
+            Stroke::new(1.0_f32, theme::line()),
         );
         let to_screen = |x: f32, y: f32| {
             Pos2::new(
@@ -3815,10 +4412,10 @@ impl EditorApp {
             painter.rect_filled(
                 Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x1 + 0.5, plot.bottom())),
                 0,
-                theme::alpha(theme::INFO, 38),
+                theme::alpha(theme::info(), 38),
             );
         }
-        painter.add(egui::Shape::line(pts, Stroke::new(1.75_f32, theme::INFO)));
+        painter.add(egui::Shape::line(pts, Stroke::new(1.75_f32, theme::info())));
 
         let from_screen = |pos: Pos2| -> (f32, f32) {
             (
@@ -3893,12 +4490,12 @@ impl EditorApp {
                 sp,
                 r,
                 if self.curve_drag == Some(i) {
-                    theme::TEXT
+                    theme::text()
                 } else {
-                    theme::INFO
+                    theme::info()
                 },
             );
-            painter.circle_stroke(sp, r, Stroke::new(1.5_f32, theme::SURFACE_2));
+            painter.circle_stroke(sp, r, Stroke::new(1.5_f32, theme::surface_2()));
         }
         if response.hovered() && hover_idx.is_some() || response.dragged() {
             ui.ctx().set_cursor_icon(if response.dragged() {
@@ -3913,7 +4510,7 @@ impl EditorApp {
                 self.curve_points.len()
             ))
             .size(10.5)
-            .color(theme::FAINT),
+            .color(theme::faint()),
         );
     }
 
@@ -3923,48 +4520,169 @@ impl EditorApp {
         theme::section_label(ui, "Bake maps");
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Resolution").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("Space").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (space, label) in [(BakeSpace::Uv, "UV"), (BakeSpace::World, "World")] {
+                    if segment_button(ui, label, self.bake_space == space).clicked() {
+                        self.bake_space = space;
+                    }
+                }
+            });
+        });
+        let uv = self.bake_space == BakeSpace::Uv;
+        let has_uv = self.has_uv();
+        if uv {
+            if !has_uv {
+                ui.label(
+                    RichText::new("No UV layout yet. Run Unwrap in the UV tab first.")
+                        .size(11.0)
+                        .color(theme::warning()),
+                );
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Format").size(12.0).color(theme::muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (fmt, label) in [
+                        (BakeFormat::Exr, "EXR"),
+                        (BakeFormat::Png16, "PNG 16"),
+                        (BakeFormat::Png8, "PNG 8"),
+                    ] {
+                        if segment_button(ui, label, self.bake_format == fmt).clicked() {
+                            self.bake_format = fmt;
+                        }
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Normals").size(12.0).color(theme::muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (space, label) in [
+                        (NormalSpace::Tangent, "Tangent"),
+                        (NormalSpace::Object, "Object"),
+                    ] {
+                        if segment_button(ui, label, self.bake_normal_space == space).clicked() {
+                            self.bake_normal_space = space;
+                        }
+                    }
+                });
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("View").size(12.0).color(theme::muted()));
+                for view in [
+                    BakeView::Front,
+                    BakeView::Back,
+                    BakeView::Right,
+                    BakeView::Left,
+                    BakeView::Top,
+                    BakeView::Bottom,
+                ] {
+                    let label = match view {
+                        BakeView::Front => "Front",
+                        BakeView::Back => "Back",
+                        BakeView::Right => "Right",
+                        BakeView::Left => "Left",
+                        BakeView::Top => "Top",
+                        BakeView::Bottom => "Bottom",
+                    };
+                    if segment_button(ui, label, self.bake_view == view).clicked() {
+                        self.bake_view = view;
+                    }
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.bake_normal, RichText::new("Normal").size(12.0));
+            ui.checkbox(&mut self.bake_ao, RichText::new("AO").size(12.0));
+            ui.checkbox(&mut self.bake_cavity, RichText::new("Cavity").size(12.0));
+        });
+        if uv {
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.bake_curvature,
+                    RichText::new("Curvature").size(12.0),
+                )
+                .on_hover_text("Signed mean curvature from the field Laplacian (0.5 = flat)");
+                ui.checkbox(
+                    &mut self.bake_thickness,
+                    RichText::new("Thickness").size(12.0),
+                )
+                .on_hover_text("Distance through the solid inward along the normal");
+                ui.checkbox(&mut self.bake_color, RichText::new("Colour").size(12.0))
+                    .on_hover_text("Polypaint colour through the UV layout");
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Resolution").size(12.0).color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (res, label) in [(2048u32, "2048"), (1024, "1024"), (512, "512")] {
                     if segment_button(ui, label, self.bake_res == res).clicked() {
                         self.bake_res = res;
                     }
                 }
+                ui.add(
+                    egui::DragValue::new(&mut self.bake_res)
+                        .range(16..=4096)
+                        .speed(16)
+                        .max_decimals(0),
+                )
+                .on_hover_text("Output size in pixels per side (16 to 4096)");
             });
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("View").size(12.0).color(theme::MUTED));
-            for view in [
-                BakeView::Front,
-                BakeView::Back,
-                BakeView::Right,
-                BakeView::Left,
-                BakeView::Top,
-                BakeView::Bottom,
-            ] {
-                let label = match view {
-                    BakeView::Front => "Front",
-                    BakeView::Back => "Back",
-                    BakeView::Right => "Right",
-                    BakeView::Left => "Left",
-                    BakeView::Top => "Top",
-                    BakeView::Bottom => "Bottom",
-                };
-                if segment_button(ui, label, self.bake_view == view).clicked() {
-                    self.bake_view = view;
-                }
+        if uv {
+            let enabled: Vec<&str> = UV_MAP_NAMES
+                .iter()
+                .copied()
+                .filter(|m| match *m {
+                    "normal" => self.bake_normal,
+                    "ao" => self.bake_ao,
+                    "cavity" => self.bake_cavity,
+                    "curvature" => self.bake_curvature,
+                    "thickness" => self.bake_thickness,
+                    "color" => self.bake_color,
+                    _ => false,
+                })
+                .collect();
+            if !enabled.is_empty() {
+                ui.label(
+                    RichText::new("Per-map resolution (0 = default)")
+                        .size(12.0)
+                        .color(theme::muted()),
+                );
+                let mut map_res = self.bake_map_res;
+                egui::Grid::new("uv-map-res")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for name in &enabled {
+                            let i = UV_MAP_NAMES.iter().position(|m| m == name).unwrap_or(0);
+                            let label = match *name {
+                                "normal" => "Normal",
+                                "ao" => "AO",
+                                "cavity" => "Cavity",
+                                "curvature" => "Curvature",
+                                "thickness" => "Thickness",
+                                "color" => "Colour",
+                                _ => name,
+                            };
+                            ui.label(RichText::new(label).size(12.0).color(theme::muted()));
+                            ui.add(
+                                egui::DragValue::new(&mut map_res[i])
+                                    .range(0..=4096)
+                                    .speed(16)
+                                    .max_decimals(0),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                self.bake_map_res = map_res;
             }
-        });
+        }
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.bake_normal, RichText::new("Normal").size(12.0));
-            ui.checkbox(&mut self.bake_ao, RichText::new("AO").size(12.0));
-            ui.checkbox(&mut self.bake_cavity, RichText::new("Cavity").size(12.0));
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Folder").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("Folder").size(12.0).color(theme::muted()));
             ui.add(
                 egui::TextEdit::singleline(&mut self.bake_dir)
-                    .desired_width(140.0)
+                    .desired_width(200.0)
                     .font(egui::TextStyle::Monospace),
             );
             if theme::icon_button(
@@ -3985,9 +4703,11 @@ impl EditorApp {
             }
         });
         ui.add_space(2.0);
-        let can_bake = self.doc.is_some()
-            && !self.bake_running
-            && (self.bake_normal || self.bake_ao || self.bake_cavity);
+        let any_map = self.bake_normal
+            || self.bake_ao
+            || self.bake_cavity
+            || (uv && (self.bake_curvature || self.bake_thickness || self.bake_color));
+        let can_bake = self.doc.is_some() && !self.bake_running && any_map && (!uv || has_uv);
         ui.horizontal(|ui| {
             let bake_button = theme::action_button(ui, "download", "Bake maps", true, can_bake);
             self.bake_button_rect = Some(bake_button.rect);
@@ -3999,7 +4719,7 @@ impl EditorApp {
                 ui.label(
                     RichText::new(format!("{:.0}%", p * 100.0))
                         .size(12.0)
-                        .color(theme::TEXT)
+                        .color(theme::text())
                         .family(FontFamily::Monospace),
                 );
             }
@@ -4010,13 +4730,13 @@ impl EditorApp {
             ui.label(
                 RichText::new(&self.bake_status)
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         } else if !self.bake_status.is_empty() {
             let color = match self.bake_status_kind {
-                StatusKind::Good => theme::SUCCESS,
-                StatusKind::Warn | StatusKind::Error => theme::DANGER,
-                StatusKind::Info => theme::MUTED,
+                StatusKind::Good => theme::success(),
+                StatusKind::Warn | StatusKind::Error => theme::danger(),
+                StatusKind::Info => theme::muted(),
             };
             ui.label(RichText::new(&self.bake_status).size(11.0).color(color));
         }
@@ -4027,12 +4747,180 @@ impl EditorApp {
             }
         }
         ui.label(
-            RichText::new(
-                "Normal, AO and cavity PNG maps from the active level in one orthographic view. World-space normals; AO and cavity are 8-bit grey.",
-            )
+            RichText::new(if uv {
+                "Normal, AO, cavity, curvature, thickness and colour maps through the UV layout. PNG 8/16-bit or half-float EXR. Tangent-space or object-space normals; each map can have its own resolution."
+            } else {
+                "Normal, AO and cavity PNG maps from the active level in one orthographic view. World-space normals; AO and cavity are 8-bit grey."
+            })
             .size(11.0)
-            .color(theme::FAINT),
+            .color(theme::faint()),
         );
+    }
+
+    fn ui_uv(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "UV unwrap");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Seam angle").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.uv_angle)
+                        .range(15.0..=170.0)
+                        .speed(1.0)
+                        .suffix(" deg")
+                        .max_decimals(0),
+                )
+                .on_hover_text("Edges with a dihedral angle above this become seams");
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Padding").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.uv_padding)
+                        .range(0.0..=32.0)
+                        .speed(0.5)
+                        .suffix(" px")
+                        .max_decimals(1),
+                )
+                .on_hover_text("Gap between islands in atlas pixels");
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Atlas").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (a, label) in [(2048u32, "2048"), (1024, "1024"), (512, "512")] {
+                    if segment_button(ui, label, self.uv_atlas == a).clicked() {
+                        self.uv_atlas = a;
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+        let has_doc = self.doc.is_some();
+        let has_uv = self.has_uv();
+        ui.horizontal(|ui| {
+            let can_unwrap = has_doc && !self.unwrap_running;
+            if theme::action_button(ui, "unwrap", "Unwrap", true, can_unwrap)
+                .on_hover_text("Automatic: angle-based seams, conformal islands and a packed atlas")
+                .clicked()
+            {
+                self.do_unwrap();
+            }
+            let can_clear = has_uv && !self.unwrap_running;
+            if theme::action_button(ui, "trash", "Clear", false, can_clear)
+                .on_hover_text("Remove the saved UV layout")
+                .clicked()
+            {
+                self.clear_uvs();
+            }
+            if self.unwrap_running {
+                ui.add(egui::Spinner::new());
+            }
+        });
+        if self.unwrap_running {
+            ui.add(
+                egui::ProgressBar::new(0.0)
+                    .animate(true)
+                    .desired_height(8.0),
+            );
+            ui.label(
+                RichText::new("Unwrapping on the worker thread...")
+                    .size(11.0)
+                    .color(theme::muted()),
+            );
+        } else if !self.unwrap_status.is_empty() {
+            let color = match self.unwrap_status_kind {
+                StatusKind::Good => theme::success(),
+                StatusKind::Warn | StatusKind::Error => theme::danger(),
+                StatusKind::Info => theme::muted(),
+            };
+            ui.label(RichText::new(&self.unwrap_status).size(11.0).color(color));
+        }
+        if let Some(layout) = self.uv_layout().cloned() {
+            ui.add_space(4.0);
+            theme::kv_row(
+                ui,
+                "Islands",
+                &format!(
+                    "{} ({} fallback)",
+                    layout.islands.len(),
+                    layout.fallback_islands
+                ),
+            );
+            theme::kv_row(ui, "Triangles", &theme::fmt_count(layout.triangles));
+            theme::kv_row(
+                ui,
+                "Angle distortion",
+                &format!(
+                    "{:.3} mean / {:.3} max",
+                    layout.angle_distortion, layout.max_angle_distortion
+                ),
+            );
+            theme::kv_row(
+                ui,
+                "Texel density",
+                &format!("{:.1} px/unit", layout.texel_density),
+            );
+            theme::kv_row(
+                ui,
+                "Density range",
+                &format!(
+                    "{:.1} - {:.1}",
+                    layout.texel_density_min, layout.texel_density_max
+                ),
+            );
+            theme::kv_row(
+                ui,
+                "Atlas coverage",
+                &format!("{:.1}%", layout.coverage * 100.0),
+            );
+            theme::kv_row(ui, "Unwrap time", &format!("{:.0} ms", layout.ms));
+            ui.add_space(6.0);
+            theme::section_label(ui, "UV view");
+            ui.label(
+                RichText::new("Islands are tinted; blue lines are seams.")
+                    .size(10.5)
+                    .color(theme::faint()),
+            );
+            ui.add_space(2.0);
+            let tex = self.uv_canvas.texture(ui.ctx(), &layout);
+            let side = ui.available_width().clamp(160.0, 420.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+            ui.painter().rect_filled(
+                rect.expand(1.0),
+                CornerRadius::same(6),
+                theme::line_strong(),
+            );
+            ui.painter().image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.add_space(6.0);
+            if theme::action_button(
+                ui,
+                "download",
+                "Export OBJ + UVs",
+                false,
+                has_doc && !self.unwrap_running,
+            )
+            .on_hover_text("Write the mesh with UVs in OBJ (vt and f v/vt/vn)")
+            .clicked()
+            {
+                self.native_export_dialog("obj");
+            }
+        } else {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "No UV layout yet. Unwrap builds seams by dihedral angle, flattens each island with a conformal solve, packs the atlas and stores the UVs in the .gouge project.",
+                )
+                .size(11.0)
+                .color(theme::faint()),
+            );
+        }
     }
 
     fn ui_mask(&mut self, ui: &mut Ui) {
@@ -4042,7 +4930,7 @@ impl EditorApp {
             ui.label(
                 RichText::new("Cavity threshold")
                     .size(12.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
             ui.add(
                 egui::DragValue::new(&mut self.cavity_threshold)
@@ -4054,7 +4942,7 @@ impl EditorApp {
         ui.label(
             RichText::new("Higher values protect only sharper concave creases. The Mask brush in the left rail paints a mask by hand; masked areas resist sculpt and colour brushes.")
                 .size(10.5)
-                .color(theme::FAINT),
+                .color(theme::faint()),
         );
         ui.horizontal(|ui| {
             if ui.small_button("Mask cavity").clicked() {
@@ -4104,7 +4992,7 @@ impl EditorApp {
                 ui.label(
                     RichText::new("No sculpt open.")
                         .size(12.0)
-                        .color(theme::FAINT),
+                        .color(theme::faint()),
                 );
                 return;
             }
@@ -4198,7 +5086,7 @@ impl EditorApp {
         ui.label(
             RichText::new("Viewport shows the active subtool. Merge is a boolean union on the active level; split keeps only the active level.")
                 .size(10.5)
-                .color(theme::FAINT),
+                .color(theme::faint()),
         );
         if let Some(i) = select {
             self.subtool_name.clear();
@@ -4218,7 +5106,7 @@ impl EditorApp {
     /// Morph layer controls: one row per layer (select, mute, strength, bake, remove) and an
     /// Add layer button. Compact enough to stay inside the Subtools tab at 900 px height.
     fn ui_layers(&mut self, ui: &mut Ui) {
-        theme::section_label(ui, "Morph layers");
+        theme::section_label(ui, "Sculpt layers");
         ui.add_space(2.0);
         let info = match &self.doc {
             Some(d) => d.layers_info(),
@@ -4226,7 +5114,7 @@ impl EditorApp {
                 ui.label(
                     RichText::new("No sculpt open.")
                         .size(12.0)
-                        .color(theme::FAINT),
+                        .color(theme::faint()),
                 );
                 return;
             }
@@ -4236,64 +5124,145 @@ impl EditorApp {
         let mut strength: Option<(usize, f32)> = None;
         let mut bake: Option<usize> = None;
         let mut remove: Option<usize> = None;
+        let mut rename: Option<(usize, String)> = None;
+        let mut mov: Option<(usize, usize)> = None;
+        let n = info.layers.len();
         for l in &info.layers {
-            ui.horizontal(|ui| {
-                let title = format!(
-                    "{}{}{}",
-                    l.name,
-                    if l.on_active_level { "" } else { " *lvl" },
-                    if l.muted { " (muted)" } else { "" }
-                );
-                let btn = ui
-                    .add(
-                        egui::Button::new(RichText::new(title).size(11.5))
-                            .selected(l.selected)
-                            .min_size(Vec2::new(96.0, 20.0)),
-                    )
-                    .on_hover_text("Select this layer to record strokes into it (click again to edit the base field)");
-                if btn.clicked() {
-                    select = Some(if l.selected { None } else { Some(l.index) });
-                }
-                let mut muted = l.muted;
-                if ui
-                    .checkbox(&mut muted, "")
-                    .on_hover_text("Mute or unmute this layer")
-                    .changed()
-                {
-                    mute = Some((l.index, muted));
-                }
-                let mut s = l.strength;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut s)
-                            .range(-1.0..=1.0)
-                            .speed(0.01)
-                            .max_decimals(2),
-                    )
-                    .on_hover_text("Layer strength, -1 to 1. Drag to change")
-                    .changed()
-                {
-                    strength = Some((l.index, s));
-                }
-                if ui
-                    .small_button("B")
-                    .on_hover_text("Bake this layer into the base field")
-                    .clicked()
-                {
-                    bake = Some(l.index);
-                }
-                if ui
-                    .small_button("x")
-                    .on_hover_text("Remove this layer and its effect")
-                    .clicked()
-                {
-                    remove = Some(l.index);
-                }
-            });
+            let border = if l.selected {
+                theme::brand()
+            } else {
+                theme::line()
+            };
+            egui::Frame::NONE
+                .fill(theme::surface_2())
+                .corner_radius(CornerRadius::same(6))
+                .stroke(Stroke::new(1.0_f32, border))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let sel = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("#{}", l.index + 1)).size(11.0),
+                                )
+                                .selected(l.selected)
+                                .min_size(Vec2::new(30.0, 20.0)),
+                            )
+                            .on_hover_text("Select this layer to record strokes into it (click again to edit the base field)");
+                        if sel.clicked() {
+                            select = Some(if l.selected { None } else { Some(l.index) });
+                        }
+                        if theme::icon_button(
+                            ui,
+                            if l.muted { "circle-slash" } else { "circle" },
+                            if l.muted {
+                                "Unmute this layer"
+                            } else {
+                                "Mute this layer"
+                            },
+                            l.muted,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            mute = Some((l.index, !l.muted));
+                        }
+                        if theme::icon_button(
+                            ui,
+                            "arrow-up",
+                            "Move this layer up",
+                            false,
+                            l.index > 0,
+                        )
+                        .clicked()
+                        {
+                            mov = Some((l.index, l.index - 1));
+                        }
+                        if theme::icon_button(
+                            ui,
+                            "arrow-down",
+                            "Move this layer down",
+                            false,
+                            l.index + 1 < n,
+                        )
+                        .clicked()
+                        {
+                            mov = Some((l.index, l.index + 1));
+                        }
+                        if theme::icon_button(
+                            ui,
+                            "download",
+                            "Bake this layer into the base field",
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            bake = Some(l.index);
+                        }
+                        if theme::icon_button(
+                            ui,
+                            "trash",
+                            "Remove this layer and its effect",
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            remove = Some(l.index);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut name = l.name.clone();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut name)
+                                .desired_width(120.0)
+                                .font(egui::TextStyle::Small),
+                        );
+                        if resp.lost_focus() && name.trim() != l.name {
+                            rename = Some((l.index, name));
+                        }
+                        if !l.on_active_level {
+                            ui.label(
+                                RichText::new("*lvl")
+                                    .size(10.5)
+                                    .color(theme::warning()),
+                            );
+                        }
+                        if l.muted {
+                            ui.label(
+                                RichText::new("muted")
+                                    .size(10.5)
+                                    .color(theme::faint()),
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Opacity")
+                                .size(11.5)
+                                .color(theme::muted()),
+                        );
+                        let mut s = l.strength.clamp(0.0, 1.0);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut s, 0.0..=1.0)
+                                    .show_value(true)
+                                    .fixed_decimals(2),
+                            )
+                            .on_hover_text("Layer opacity: dial the sculpted detail down and up")
+                            .changed()
+                        {
+                            strength = Some((l.index, s));
+                        }
+                    });
+                });
+            ui.add_space(4.0);
         }
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.small_button("Add layer").clicked() {
+            let add = theme::action_button(ui, "stack-add", "Add layer", false, true);
+            self.control_rects.insert("add_layer", add.rect);
+            if add.clicked() {
                 self.add_layer("");
             }
             if ui
@@ -4303,11 +5272,21 @@ impl EditorApp {
             {
                 self.select_layer(None);
             }
+            if ui
+                .small_button("Bake all")
+                .on_hover_text("Bake every layer into the base field")
+                .clicked()
+            {
+                let ids: Vec<usize> = (0..n).rev().collect();
+                for i in ids {
+                    self.bake_layer(i);
+                }
+            }
         });
         ui.label(
-            RichText::new("Select a layer, then sculpt on its level: strokes are recorded into the layer (at full strength 1.0). Other levels stay unchanged.")
+            RichText::new("Select a layer, then sculpt on its level: strokes are recorded into the layer at full opacity. Dial the opacity slider or mute it to compare with the base. Layers are saved in the .gouge project.")
                 .size(10.5)
-                .color(theme::FAINT),
+                .color(theme::faint()),
         );
         if let Some(i) = select {
             self.select_layer(i);
@@ -4317,6 +5296,12 @@ impl EditorApp {
         }
         if let Some((i, s)) = strength {
             self.set_layer_strength(i, s);
+        }
+        if let Some((i, name)) = rename {
+            self.rename_layer(i, &name);
+        }
+        if let Some((from, to)) = mov {
+            self.move_layer(from, to);
         }
         if let Some(i) = bake {
             self.bake_layer(i);
@@ -4330,13 +5315,13 @@ impl EditorApp {
         theme::section_label(ui, "Polygroup & mask");
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Group").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("Group").size(12.0).color(theme::muted()));
             ui.add(
                 egui::DragValue::new(&mut self.group_id)
                     .range(1..=255)
                     .speed(0.1),
             );
-            ui.label(RichText::new("Radius").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("Radius").size(12.0).color(theme::muted()));
             ui.add(
                 egui::DragValue::new(&mut self.group_radius)
                     .range(0.02..=0.5)
@@ -4353,7 +5338,7 @@ impl EditorApp {
             ui.label(
                 RichText::new("No polygroups on the active level.")
                     .size(11.0)
-                    .color(theme::FAINT),
+                    .color(theme::faint()),
             );
         } else {
             let text = groups
@@ -4361,7 +5346,7 @@ impl EditorApp {
                 .map(|g| format!("{}:{} cells", g.group, g.cells))
                 .collect::<Vec<_>>()
                 .join("  ");
-            ui.label(RichText::new(text).size(11.0).color(theme::MUTED));
+            ui.label(RichText::new(text).size(11.0).color(theme::muted()));
         }
         ui.horizontal(|ui| {
             if ui
@@ -4438,12 +5423,16 @@ impl EditorApp {
         theme::section_label(ui, "Retopology");
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Target quads").size(12.0).color(theme::MUTED));
+            ui.label(
+                RichText::new("Target quads")
+                    .size(12.0)
+                    .color(theme::muted()),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{}", self.retopo_target))
                         .size(12.0)
-                        .color(theme::TEXT)
+                        .color(theme::text())
                         .family(FontFamily::Monospace),
                 );
             });
@@ -4455,12 +5444,12 @@ impl EditorApp {
                 .trailing_fill(true),
         );
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Curvature").size(12.0).color(theme::MUTED));
+            ui.label(RichText::new("Curvature").size(12.0).color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{:.2}", self.retopo_curvature))
                         .size(12.0)
-                        .color(theme::TEXT)
+                        .color(theme::text())
                         .family(FontFamily::Monospace),
                 );
             });
@@ -4480,7 +5469,7 @@ impl EditorApp {
         ui.label(
             RichText::new(format!("{} guide(s) drawn", self.guides.len()))
                 .size(11.0)
-                .color(theme::FAINT),
+                .color(theme::faint()),
         );
         ui.horizontal(|ui| {
             if ui.button("Run retopo").clicked() {
@@ -4533,14 +5522,14 @@ impl EditorApp {
             ui.label(
                 RichText::new("No retopology mesh yet. Quad-dominant output; edge-loop flow is partial (density is steered by curvature and guides).")
                     .size(10.5)
-                    .color(theme::FAINT),
+                    .color(theme::faint()),
             );
         }
     }
 
     fn viewport_panel(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG).inner_margin(Margin::same(12)))
+            .frame(egui::Frame::NONE.fill(theme::bg()).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
                 let avail = ui.available_size();
                 let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
@@ -4551,12 +5540,12 @@ impl EditorApp {
                     painter.rect_filled(
                         rect,
                         CornerRadius::same(12),
-                        theme::alpha(theme::SURFACE, 225),
+                        theme::alpha(theme::surface(), 225),
                     );
                     painter.rect_stroke(
                         rect,
                         CornerRadius::same(12),
-                        Stroke::new(1.5_f32, theme::BRAND),
+                        Stroke::new(1.5_f32, theme::brand()),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -4564,7 +5553,7 @@ impl EditorApp {
                         Align2::CENTER_CENTER,
                         "Drop a .gouge document or an .obj mesh to open it",
                         FontId::new(15.0, FontFamily::Proportional),
-                        theme::TEXT,
+                        theme::text(),
                     );
                 }
 
@@ -4666,7 +5655,7 @@ impl EditorApp {
                         let dist = (world - eye).length().max(0.05);
                         let px_per_unit = rect.height() * 0.5 / ((self.camera.fov_y * 0.5).tan() * dist);
                         let r = (self.radius * px_per_unit).clamp(3.0, rect.width().max(rect.height()));
-                        let col = if dragging { theme::BRAND } else { theme::alpha(theme::TEXT, 150) };
+                        let col = if dragging { theme::brand() } else { theme::alpha(theme::text(), 150) };
                         painter.circle_stroke(pos, r, Stroke::new(1.25_f32, col));
                         painter.circle_filled(pos, 1.6, col);
                     }
@@ -4680,20 +5669,20 @@ impl EditorApp {
                     Align2::LEFT_BOTTOM,
                     hint,
                     FontId::new(11.0, FontFamily::Proportional),
-                    theme::alpha(theme::MUTED, 190),
+                    theme::alpha(theme::muted(), 190),
                 );
                 // Top-left chip.
                 let chip_rect = Rect::from_min_size(Pos2::new(rect.left() + 14.0, rect.top() + 14.0), Vec2::new(118.0, 24.0));
-                painter.rect_filled(chip_rect, CornerRadius::same(12), theme::alpha(theme::SURFACE, 200));
-                painter.rect_stroke(chip_rect, CornerRadius::same(12), Stroke::new(1.0_f32, theme::alpha(theme::LINE_STRONG, 200)), StrokeKind::Inside);
+                painter.rect_filled(chip_rect, CornerRadius::same(12), theme::alpha(theme::surface(), 200));
+                painter.rect_stroke(chip_rect, CornerRadius::same(12), Stroke::new(1.0_f32, theme::alpha(theme::line_strong(), 200)), StrokeKind::Inside);
                 let (ico, _) = (Pos2::new(chip_rect.left() + 14.0, chip_rect.center().y), 0);
-                draw_icon(&painter, Rect::from_center_size(ico, Vec2::splat(13.0)), brush_icon(self.brush), theme::TEXT, 1.5);
+                draw_icon(&painter, Rect::from_center_size(ico, Vec2::splat(13.0)), brush_icon(self.brush), theme::text(), 1.5);
                 painter.text(
                     Pos2::new(chip_rect.left() + 27.0, chip_rect.center().y),
                     Align2::LEFT_CENTER,
                     format!("{}  {:.2}", self.brush.name(), self.radius),
                     FontId::new(11.0, FontFamily::Proportional),
-                    theme::TEXT,
+                    theme::text(),
                 );
 
                 // Busy state: extraction runs on a worker thread while the last mesh stays visible.
@@ -4703,11 +5692,11 @@ impl EditorApp {
                         Pos2::new(rect.right() - 14.0 - 172.0, rect.top() + 14.0),
                         Vec2::new(172.0, 24.0),
                     );
-                    painter.rect_filled(chip, CornerRadius::same(12), theme::alpha(theme::SURFACE, 215));
+                    painter.rect_filled(chip, CornerRadius::same(12), theme::alpha(theme::surface(), 215));
                     painter.rect_stroke(
                         chip,
                         CornerRadius::same(12),
-                        Stroke::new(1.0_f32, theme::alpha(theme::INFO, 170)),
+                        Stroke::new(1.0_f32, theme::alpha(theme::info(), 170)),
                         StrokeKind::Inside,
                     );
                     let center = Pos2::new(chip.left() + 15.0, chip.center().y);
@@ -4718,13 +5707,13 @@ impl EditorApp {
                             center + Vec2::new(a.cos(), a.sin()) * 5.0
                         })
                         .collect();
-                    painter.add(egui::Shape::line(arc, Stroke::new(1.6_f32, theme::INFO)));
+                    painter.add(egui::Shape::line(arc, Stroke::new(1.6_f32, theme::info())));
                     painter.text(
                         Pos2::new(chip.left() + 27.0, chip.center().y),
                         Align2::LEFT_CENTER,
                         "Extracting mesh",
                         FontId::new(11.0, FontFamily::Proportional),
-                        theme::TEXT,
+                        theme::text(),
                     );
                 }
 
@@ -4748,17 +5737,17 @@ impl EditorApp {
                         egui::Button::new(
                             RichText::new(label)
                                 .size(11.0)
-                                .color(if active { theme::TEXT } else { theme::MUTED }),
+                                .color(if active { theme::text() } else { theme::muted() }),
                         )
-                        .fill(theme::alpha(theme::SURFACE, 205))
+                        .fill(theme::alpha(theme::surface(), 205))
                         .corner_radius(CornerRadius::same(12))
                         .stroke(Stroke::new(
                             1.0_f32,
                             theme::alpha(
                                 if active {
-                                    theme::BRAND
+                                    theme::brand()
                                 } else {
-                                    theme::LINE_STRONG
+                                    theme::line_strong()
                                 },
                                 200,
                             ),
@@ -4780,17 +5769,17 @@ impl EditorApp {
                         egui::Button::new(
                             RichText::new("Wire")
                                 .size(11.0)
-                                .color(if active { theme::TEXT } else { theme::MUTED }),
+                                .color(if active { theme::text() } else { theme::muted() }),
                         )
-                        .fill(theme::alpha(theme::SURFACE, 205))
+                        .fill(theme::alpha(theme::surface(), 205))
                         .corner_radius(CornerRadius::same(12))
                         .stroke(Stroke::new(
                             1.0_f32,
                             theme::alpha(
                                 if active {
-                                    theme::BRAND
+                                    theme::brand()
                                 } else {
-                                    theme::LINE_STRONG
+                                    theme::line_strong()
                                 },
                                 200,
                             ),
@@ -4842,22 +5831,22 @@ impl EditorApp {
             painter,
             mark,
             30.0,
-            theme::alpha(theme::TEXT, 220),
-            theme::BG,
+            theme::alpha(theme::text(), 220),
+            theme::bg(),
         );
         painter.text(
             center + Vec2::new(0.0, -48.0),
             Align2::CENTER_CENTER,
             "Start a sculpt",
             FontId::new(20.0, FontFamily::Proportional),
-            theme::TEXT,
+            theme::text(),
         );
         painter.text(
             center + Vec2::new(0.0, -22.0),
             Align2::CENTER_CENTER,
             "Pick a starter shape, or open a .gouge document.",
             FontId::new(13.0, FontFamily::Proportional),
-            theme::MUTED,
+            theme::muted(),
         );
         let btn_size = Vec2::new(120.0, 36.0);
         let gap = 10.0;
@@ -4877,9 +5866,9 @@ impl EditorApp {
                 r,
                 CornerRadius::same(8),
                 if hovered {
-                    theme::SURFACE_3
+                    theme::surface_3()
                 } else {
-                    theme::SURFACE
+                    theme::surface()
                 },
             );
             painter.rect_stroke(
@@ -4888,9 +5877,9 @@ impl EditorApp {
                 Stroke::new(
                     1.0_f32,
                     if hovered {
-                        theme::LINE_STRONG
+                        theme::line_strong()
                     } else {
-                        theme::LINE
+                        theme::line()
                     },
                 ),
                 StrokeKind::Inside,
@@ -4899,7 +5888,7 @@ impl EditorApp {
                 painter,
                 Rect::from_center_size(Pos2::new(r.left() + 22.0, r.center().y), Vec2::splat(15.0)),
                 icon,
-                theme::TEXT,
+                theme::text(),
                 1.5,
             );
             painter.text(
@@ -4907,7 +5896,7 @@ impl EditorApp {
                 Align2::LEFT_CENTER,
                 label,
                 FontId::new(13.0, FontFamily::Proportional),
-                theme::TEXT,
+                theme::text(),
             );
             if response.clicked() {
                 self.create_document(shape, self.new_res);
@@ -4920,9 +5909,9 @@ impl EditorApp {
         );
         let response = ui.interact(r, ui.id().with("empty-open"), Sense::click());
         let col = if response.hovered() {
-            theme::TEXT
+            theme::text()
         } else {
-            theme::MUTED
+            theme::muted()
         };
         painter.text(
             r.center(),
@@ -4948,8 +5937,8 @@ impl EditorApp {
             .max_width(420.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0_f32, theme::LINE_STRONG))
+                    .fill(theme::surface())
+                    .stroke(Stroke::new(1.0_f32, theme::line_strong()))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(18)),
             )
@@ -4958,7 +5947,7 @@ impl EditorApp {
                     ui.label(
                         RichText::new("Starter shape")
                             .size(12.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     ui.horizontal_wrapped(|ui| {
                         for (i, shape) in SHAPE_NAMES.iter().enumerate() {
@@ -4970,12 +5959,12 @@ impl EditorApp {
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Resolution").size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new("Resolution").size(12.0).color(theme::muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{:.0} voxels per unit", self.new_res))
                                     .size(12.0)
-                                    .color(theme::TEXT)
+                                    .color(theme::text())
                                     .family(FontFamily::Monospace),
                             );
                         });
@@ -4991,7 +5980,7 @@ impl EditorApp {
                             "Higher resolution gives more polygons and uses more memory.",
                         )
                         .size(11.0)
-                        .color(theme::FAINT),
+                        .color(theme::faint()),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -5062,19 +6051,19 @@ fn compact_segment_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Res
     let font = FontId::new(11.5, FontFamily::Proportional);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT);
+        .layout_no_wrap(label.to_owned(), font.clone(), theme::text());
     let width = (galley.size().x + 12.0).max(40.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let fill = if selected || response.hovered() {
-        theme::SURFACE_3
+        theme::surface_3()
     } else {
-        theme::SURFACE_2
+        theme::surface_2()
     };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     let stroke_col = if selected {
-        theme::LINE_STRONG
+        theme::line_strong()
     } else {
-        theme::LINE
+        theme::line()
     };
     ui.painter().rect_stroke(
         rect,
@@ -5087,7 +6076,11 @@ fn compact_segment_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Res
         Align2::CENTER_CENTER,
         label,
         font,
-        if selected { theme::TEXT } else { theme::MUTED },
+        if selected {
+            theme::text()
+        } else {
+            theme::muted()
+        },
     );
     response
 }
@@ -5096,19 +6089,19 @@ fn segment_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let font = FontId::new(12.0, FontFamily::Proportional);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT);
+        .layout_no_wrap(label.to_owned(), font.clone(), theme::text());
     let width = (galley.size().x + 20.0).max(44.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
     let fill = if selected || response.hovered() {
-        theme::SURFACE_3
+        theme::surface_3()
     } else {
-        theme::SURFACE_2
+        theme::surface_2()
     };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     let stroke_col = if selected {
-        theme::LINE_STRONG
+        theme::line_strong()
     } else {
-        theme::LINE
+        theme::line()
     };
     ui.painter().rect_stroke(
         rect,
@@ -5121,7 +6114,11 @@ fn segment_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
         Align2::CENTER_CENTER,
         label,
         font,
-        if selected { theme::TEXT } else { theme::MUTED },
+        if selected {
+            theme::text()
+        } else {
+            theme::muted()
+        },
     );
     response
 }

@@ -16,6 +16,7 @@ use crate::remesh::{
     resample_volume_opts,
 };
 use crate::threads;
+use crate::uv::UvLayout;
 use crate::volume::{li, BCoord, Block, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -268,6 +269,8 @@ pub struct SubTool {
     pub layers: Vec<Layer>,
     /// Selected layer index (the layer that receives recorded strokes on its level).
     pub active_layer: Option<usize>,
+    /// UV layout of this subtool's active-level mesh, saved in the project (format v7).
+    pub uv: Option<UvLayout>,
     /// For each level with layers: the base field with every layer contribution removed.
     /// Evaluated level = `clamp(base + sum(effective * delta))`, so strength, mute, add,
     /// remove and bake re-evaluate from the exact base and never accumulate clamp errors.
@@ -397,6 +400,13 @@ enum Entry {
         before: BlockSnapshot,
         after: BlockSnapshot,
     },
+    /// UV layout of a subtool changed (unwrap or clear). Low memory: the layout is small.
+    Uv {
+        label: String,
+        subtool: usize,
+        before: Option<UvLayout>,
+        after: Option<UvLayout>,
+    },
     /// Subtool list changed: add, duplicate, remove, split, merge or geometry replace.
     Subtools {
         label: String,
@@ -417,6 +427,7 @@ impl Entry {
             Entry::Snapshots { label, .. } => label,
             Entry::Subtools { label, .. } => label,
             Entry::Layers { label, .. } => label,
+            Entry::Uv { label, .. } => label,
         }
     }
 
@@ -447,6 +458,15 @@ impl Entry {
             Entry::Levels { memory, .. } => *memory,
             Entry::Snapshots { before, after, .. } => before.memory_bytes() + after.memory_bytes(),
             Entry::Subtools { memory, .. } => *memory,
+            Entry::Uv { before, after, .. } => {
+                let size = |u: &Option<UvLayout>| {
+                    u.as_ref().map_or(0, |l| {
+                        l.uvs.len() * std::mem::size_of::<[f32; 2]>()
+                            + l.islands.len() * std::mem::size_of::<crate::uv::UvIsland>()
+                    })
+                };
+                size(before) + size(after)
+            }
             Entry::Layers {
                 before_layers,
                 before_volume,
@@ -582,6 +602,7 @@ impl SculptDoc {
                 material: "clay".to_owned(),
                 layers: Vec::new(),
                 active_layer: None,
+                uv: None,
                 layer_bases: BTreeMap::new(),
             }],
             levels: vec![volume.clone()],
@@ -621,6 +642,7 @@ impl SculptDoc {
                 material: "clay".to_owned(),
                 layers: Vec::new(),
                 active_layer: None,
+                uv: None,
                 layer_bases: BTreeMap::new(),
             }],
             levels,
@@ -1205,6 +1227,11 @@ impl SculptDoc {
                     self.sync_active();
                 }
             }
+            Entry::Uv {
+                subtool, before, ..
+            } => {
+                self.subtools[*subtool].uv = before.clone();
+            }
             Entry::Subtools {
                 before,
                 before_active,
@@ -1313,6 +1340,9 @@ impl SculptDoc {
                 if *level == self.active_level {
                     self.sync_active();
                 }
+            }
+            Entry::Uv { subtool, after, .. } => {
+                self.subtools[*subtool].uv = after.clone();
             }
             Entry::Subtools {
                 after,
@@ -1809,6 +1839,7 @@ impl SculptDoc {
             material: material.to_owned(),
             layers: Vec::new(),
             active_layer: None,
+            uv: None,
             layer_bases: BTreeMap::new(),
         });
         let idx = self.subtools.len() - 1;
@@ -1834,6 +1865,7 @@ impl SculptDoc {
             material: src.material.clone(),
             layers: src.layers.clone(),
             active_layer: src.active_layer,
+            uv: src.uv.clone(),
             layer_bases: src.layer_bases.clone(),
         };
         let memory: usize = copy.levels.iter().map(|v| v.stats().memory_bytes).sum();
@@ -2023,6 +2055,7 @@ impl SculptDoc {
         self.subtools[active].active_level = kept_active;
         self.subtools[active].layers.clear();
         self.subtools[active].active_layer = None;
+        self.subtools[active].uv = None;
         self.subtools[active].layer_bases.clear();
         self.subtools.push(SubTool {
             name: new_name.to_owned(),
@@ -2032,6 +2065,7 @@ impl SculptDoc {
             material: material.to_owned(),
             layers: Vec::new(),
             active_layer: None,
+            uv: None,
             layer_bases: BTreeMap::new(),
         });
         self.load_active(active);
@@ -2352,6 +2386,94 @@ impl SculptDoc {
         Ok(self.layers_info())
     }
 
+    /// Rename layer `index` (empty names are rejected). Not an edit of the field, so this is
+    /// recorded in history for the layer list only. Undoable.
+    pub fn rename_layer(&mut self, index: usize, name: &str) -> Result<LayersInfo, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("layer name must not be empty".to_owned());
+        }
+        let n = self.subtools[self.active_subtool].layers.len();
+        if index >= n {
+            return Err(format!(
+                "layer {index} does not exist (layers 0..{})",
+                n.saturating_sub(1)
+            ));
+        }
+        if self.subtools[self.active_subtool].layers[index].name == trimmed {
+            return Ok(self.layers_info());
+        }
+        let level = self.subtools[self.active_subtool].layers[index].level;
+        if level >= self.levels.len() {
+            return Err(format!("layer {index} is on a level that no longer exists"));
+        }
+        let before_layers = self.subtools[self.active_subtool].layers.clone();
+        let before_active_layer = self.subtools[self.active_subtool].active_layer;
+        let before_volume = self.levels[level].clone();
+        self.subtools[self.active_subtool].layers[index].name = trimmed.to_owned();
+        self.push_layers_entry(
+            &format!("rename layer {index} to {trimmed}"),
+            before_layers,
+            before_active_layer,
+            before_volume,
+            level,
+        );
+        Ok(self.layers_info())
+    }
+
+    /// Move layer `from` to position `to` in the layer stack (0-based, `to` within the
+    /// current layer count). The selected layer follows its layer when it moves. Undoable.
+    pub fn move_layer(&mut self, from: usize, to: usize) -> Result<LayersInfo, String> {
+        let n = self.subtools[self.active_subtool].layers.len();
+        if from >= n {
+            return Err(format!(
+                "layer {from} does not exist (layers 0..{})",
+                n.saturating_sub(1)
+            ));
+        }
+        if to >= n {
+            return Err(format!(
+                "target position {to} is outside 0..{}",
+                n.saturating_sub(1)
+            ));
+        }
+        if from == to {
+            return Ok(self.layers_info());
+        }
+        let level = self.subtools[self.active_subtool].layers[from].level;
+        if level >= self.levels.len() {
+            return Err(format!("layer {from} is on a level that no longer exists"));
+        }
+        let before_layers = self.subtools[self.active_subtool].layers.clone();
+        let before_active_layer = self.subtools[self.active_subtool].active_layer;
+        let before_volume = self.levels[level].clone();
+        let layer_name = self.subtools[self.active_subtool].layers[from].name.clone();
+        {
+            let st = &mut self.subtools[self.active_subtool];
+            let layer = st.layers.remove(from);
+            st.layers.insert(to, layer);
+            st.active_layer = match st.active_layer {
+                Some(a) if a == from => Some(to),
+                Some(a) => {
+                    let mut a = if a > from { a - 1 } else { a };
+                    if a >= to {
+                        a += 1;
+                    }
+                    Some(a)
+                }
+                None => None,
+            };
+        }
+        self.push_layers_entry(
+            &format!("move layer {layer_name} to {}", to + 1),
+            before_layers,
+            before_active_layer,
+            before_volume,
+            level,
+        );
+        Ok(self.layers_info())
+    }
+
     /// Remove layer `index` and take its effect out of the level. Undoable.
     pub fn remove_layer(&mut self, index: usize) -> Result<LayersInfo, String> {
         let (level, name, blocks) = {
@@ -2470,6 +2592,47 @@ impl SculptDoc {
             level,
         );
         Ok(self.layers_info())
+    }
+
+    // ---------------- UV layout ----------------
+
+    /// UV layout of the active subtool, if it has one.
+    pub fn uv_layout(&self) -> Option<&UvLayout> {
+        self.subtools[self.active_subtool].uv.as_ref()
+    }
+
+    /// Store a UV layout on the active subtool. Undoable.
+    pub fn set_uv_layout(&mut self, layout: UvLayout) -> Result<(), String> {
+        if layout.is_empty() {
+            return Err("cannot store an empty UV layout".to_owned());
+        }
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].uv.clone();
+        self.subtools[subtool].uv = Some(layout.clone());
+        self.push_entry(Entry::Uv {
+            label: "unwrap UVs".to_owned(),
+            subtool,
+            before,
+            after: Some(layout),
+        });
+        self.total_steps += 1;
+        Ok(())
+    }
+
+    /// Remove the UV layout of the active subtool. Undoable.
+    pub fn clear_uv_layout(&mut self) -> Result<(), String> {
+        let subtool = self.active_subtool;
+        let Some(before) = self.subtools[subtool].uv.take() else {
+            return Ok(());
+        };
+        self.push_entry(Entry::Uv {
+            label: "clear UVs".to_owned(),
+            subtool,
+            before: Some(before),
+            after: None,
+        });
+        self.total_steps += 1;
+        Ok(())
     }
 
     // ---------------- Polygroups and masks ----------------

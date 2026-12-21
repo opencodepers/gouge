@@ -6,3 +6,4 @@ pub mod demo;
 pub mod icons;
 pub mod screenshot;
 pub mod theme;
+pub mod uv_view;

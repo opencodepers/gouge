@@ -191,6 +191,8 @@ pub struct RenderSettings {
     pub supersample: u32,
     /// Overlay the triangle edges as bright wire lines (for topology screenshots).
     pub wireframe: bool,
+    /// Use the light backdrop (Primer light theme) instead of the dark studio gradient.
+    pub light_background: bool,
 }
 
 impl Default for RenderSettings {
@@ -203,6 +205,7 @@ impl Default for RenderSettings {
             show_floor: true,
             supersample: 2,
             wireframe: false,
+            light_background: false,
         }
     }
 }
@@ -309,14 +312,15 @@ fn fs_background(in: BgOut) -> @location(0) vec4<f32> {
     let r = length(p * vec2<f32>(0.62 * aspect, 1.0));
     let glow = exp(-r * r * 1.35);
     let low = exp(-r * r * 0.22);
-    let base = vec3<f32>(0.034, 0.034, 0.039);
-    let mid = vec3<f32>(0.110, 0.114, 0.130);
-    let cool = vec3<f32>(0.022, 0.027, 0.040);
+    let light = g.mat_flags.y > 0.5;
+    let base = select(vec3<f32>(0.034, 0.034, 0.039), vec3<f32>(0.930, 0.941, 0.957), light);
+    let mid = select(vec3<f32>(0.110, 0.114, 0.130), vec3<f32>(0.992, 0.995, 1.0), light);
+    let cool = select(vec3<f32>(0.022, 0.027, 0.040), vec3<f32>(0.86, 0.90, 0.95), light);
     var col = mix(base, mid, glow * 0.90);
-    col = col + cool * low * 0.70;
+    col = col + cool * low * select(0.70, 0.30, light);
     // fine vertical vignette
     let vig = smoothstep(1.55, 0.35, length(p));
-    col = col * mix(0.82, 1.0, vig);
+    col = col * mix(select(0.82, 0.93, light), 1.0, vig);
     return vec4<f32>(col, 1.0);
 }
 
@@ -349,12 +353,17 @@ fn fs_floor(in: FloorOut) -> @location(0) vec4<f32> {
     let fade = exp(-r * r / 16.0) * smoothstep(13.0, 5.0, r);
     let minor = grid_factor(xz, 0.25);
     let major = grid_factor(xz, 1.0);
-    var line_col = mix(vec3<f32>(0.20, 0.21, 0.25), vec3<f32>(0.50, 0.53, 0.60), major);
+    let light = g.mat_flags.y > 0.5;
+    var line_col = select(
+        mix(vec3<f32>(0.20, 0.21, 0.25), vec3<f32>(0.50, 0.53, 0.60), major),
+        mix(vec3<f32>(0.52, 0.55, 0.60), vec3<f32>(0.24, 0.28, 0.33), major),
+        light
+    );
     var a = (minor * 0.26 * (1.0 - major) + major * 0.52) * fade * g.params.y;
     // contact shadow under the sculpt
     let sh = smoothstep(1.25, 0.10, r / max(g.params.z, 0.2));
-    let sh_a = sh * sh * 0.72 * fade;
-    let shadow_col = vec3<f32>(0.012, 0.012, 0.016);
+    let sh_a = sh * sh * select(0.72, 0.34, light) * fade;
+    let shadow_col = select(vec3<f32>(0.012, 0.012, 0.016), vec3<f32>(0.42, 0.46, 0.52), light);
     let col = mix(line_col, shadow_col, clamp(sh_a * 1.4, 0.0, 1.0));
     a = max(a * (1.0 - sh_a), sh_a);
     return vec4<f32>(col, clamp(a, 0.0, 1.0));
@@ -855,7 +864,12 @@ impl Renderer {
             screen: [rw as f32, rh as f32, 1.0 / rw as f32, 1.0 / rh as f32],
             mats,
             mat_deep,
-            mat_flags: [if use_materials { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            mat_flags: [
+                if use_materials { 1.0 } else { 0.0 },
+                if settings.light_background { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&globals));

@@ -27,13 +27,17 @@ Commands:
   layer-mute  Mute or unmute a layer
   layer-remove  Remove a layer and take its effect out of the level
   layer-bake  Bake a layer's effect into the base field and remove the layer
+  layer-move  Move a sculpt layer to a new position in the layer stack
+  unwrap  Unwrap the active level's mesh into UV islands and save the layout
+  uv      Show the saved UV layout of the active subtool
   symmetry  Set mirror symmetry (X, Y, Z) and radial copies around Y
   insert-mesh  Insert a starter shape or OBJ mesh into the active level
   subtool-material  Set the material of a subtool (clay, stone, terracotta, graphite)
   import  Voxelize an OBJ mesh into a new .gouge document
-  export  Export the extracted mesh as OBJ, PLY or STL
+  export  Export the extracted mesh as OBJ (with the saved UVs), PLY or STL
   blockout  Build a coarse base volume from a text prompt or sketch/image
   render  Render the sculpt to a PNG with the wgpu viewport renderer
+  bake    Bake world-projection or UV-space maps (8/16-bit PNG, EXR)
   batch   Run a JSON batch script of steps in one process
   mcp     Run the built-in MCP server over stdio
 
@@ -45,7 +49,7 @@ Global options:
 
 Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. Errors go to stderr as `error: <message>`.
 
-`gouge --version` prints `gouge 1.2.0`.
+`gouge --version` prints `gouge 1.3.0`.
 
 ## World space and the `.gouge` format
 
@@ -54,7 +58,7 @@ Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. E
 - One world unit is 100 mm (`mm_per_unit: 100`). A voxel at resolution 224 is 100 / 224 = 0.446 mm; a 2 mm voxel target equals 50 voxels per unit.
 - Field edits, remesh resampling and mesh extraction run on several threads (`--threads N` or `GOUGE_THREADS=N`). The result never depends on the thread count: the same input gives byte-identical output with 1 or 8 threads.
 - Brush radius is in world units. Points passed to a stroke snap onto the nearest surface; points further than the active band from the surface are ignored.
-- A `.gouge` file (format version 6 since v1.1.0; version 5 in v1.0.0) stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask, polygroup and RGB colour blocks, solid z-ranges per block column, resolution and origin, plus the document name, symmetry (`symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`), active subtool, and for each subtool its name, visibility, material, active level, selected morph layer and morph layers (name, level, strength, muted, delta block list and 729-float delta blocks after the subtool's level payloads; see [SPEC.md](SPEC.md)). Versions 1 to 5 still open and rewrite as version 6 (old files load with Y/Z mirror off and radial 1). Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh. A file with symmetry off has the same layout and size as under version 5 apart from the version number.
+- A `.gouge` file (format version 7 since v1.3.0; version 6 in v1.1.0 and v1.2.0, version 5 in v1.0.0) stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask, polygroup and RGB colour blocks, solid z-ranges per block column, resolution and origin, plus the document name, symmetry (`symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`), active subtool, and for each subtool its name, visibility, material, active level, selected morph layer, morph layers (name, level, strength, muted, delta block list and 729-float delta blocks after the subtool's level payloads) and its UV layout (`uv`: settings, island list and stats with `uvs` flags; then two little-endian `u16` values per triangle corner, scaled 0..65535, after the subtool's layer payloads; see [SPEC.md](SPEC.md)). Versions 1 to 6 still open and rewrite as version 7 (old files load with Y/Z mirror off, radial 1 and no UV layout). Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh. A file with symmetry off has the same layout and size as under version 5 apart from the version number.
 - Files are deterministic: the same shape and resolution produce byte-identical files.
 
 ## `gouge new`
@@ -294,12 +298,13 @@ gouge export [OPTIONS] <PATH> <OUTPUT>
   --no-normals       Omit vertex normals from OBJ output
   --decimate <R>     QEM decimation target triangle ratio, 0.01 to 1 (0.5 halves the triangles)
   --quads            Write quad-dominant faces (OBJ and PLY only)
+  --no-uvs           Omit the saved UV layout from OBJ output
   --json             Print JSON instead of text
 ```
 
 Extracts the mesh and writes it:
 
-- **OBJ**: `v` with optional `r g b` vertex colour appended (`v x y z r g b`) when the document has colour, `vn`, and `f` lines with `v//vn` indices, one triangle per face. With `--no-normals`, faces are `f v v v`. With `--quads` paired triangles are written as 4-index faces.
+- **OBJ**: `v` with optional `r g b` vertex colour appended (`v x y z r g b`) when the document has colour, `vn`, and `f` lines with `v//vn` indices, one triangle per face. With `--no-normals`, faces are `f v v v`. With `--quads` paired triangles are written as 4-index faces. When the active subtool has a UV layout that matches the extracted mesh (v1.3.0), OBJ output also carries `vt u v` lines (one per triangle corner, OBJ convention `v = 1 - uv.y`) and faces become `f v/vt/vn` (or `f v/vt` with `--no-normals`). UVs are skipped (and reported in `uv_note`) with `--quads`, with `--decimate`, with `--all`, or when the layout is out of date after the mesh changed; `--no-uvs` turns them off explicitly.
 - **PLY**: binary little-endian with `x y z`, `nx ny nz` and `red green blue` vertex properties when the document has colour, and `vertex_indices` faces (3 or 4 indices with `--quads`).
 - **STL**: binary, 84-byte header plus 50 bytes per triangle. **STL has no colour** (and no masks/groups): only geometry is written. `--quads` is rejected for STL with an error; `--decimate` works (colours are averaged on collapse).
 
@@ -307,7 +312,7 @@ Extracts the mesh and writes it:
 
 `--quads` pairs two triangles that share an edge into a quad when the four corners form a convex, nearly planar quad (normals within 30 degrees, the shared edge is the shorter diagonal). This is partial quad output: measured on the stone head, 89% of faces became quads without decimation and 73% after `--decimate 0.25`; the remaining faces stay triangles. It is not an all-quad mesh and not a retopology tool.
 
-JSON output: `{"output", "format", "bytes", "triangles", "triangles_before", "vertices", "quads", "decimate", "extraction_ms", "write_ms"}`. `triangles` is the count written (after decimation), `triangles_before` the extracted count, and `quads` the number of 4-sided faces written (0 when `--quads` is off or the format is STL).
+JSON output: `{"output", "format", "bytes", "triangles", "triangles_before", "vertices", "quads", "uvs", "decimate", "extraction_ms", "write_ms"}` plus `uv_note` when UVs were requested but skipped. `triangles` is the count written (after decimation), `triangles_before` the extracted count, `quads` the number of 4-sided faces written (0 when `--quads` is off or the format is STL), and `uvs` is true when `vt` coordinates were written.
 
 ## `gouge render`
 
@@ -474,9 +479,9 @@ gouge symmetry <PATH> [--x true|false] [--y true|false] [--z true|false] [--radi
 - `info` adds `format_version` (6), `symmetry_y`, `symmetry_z` and `radial` to its JSON and prints `symmetry: x=.. y=.. z=.. radial=..` in text.
 - Batch steps: `new` and `brush` accept `symmetry_y`, `symmetry_z`, `radial` (`brush` also `lazy`); `symmetry` accepts any subset of `x`, `y`, `z`, `radial`; `subtool_material` takes `index` and `material`. `render` accepts `view` as before.
 
-## Morph layers (v1.0.0)
+## Sculpt layers and morph layers (v1.0.0, extended in v1.3.0)
 
-Morph layers store non-destructive field offsets on one multires level of the active subtool. The evaluated level is the clamped base plus every unmuted layer's strength times its delta. Layers are level-local: a recorded stroke is not propagated to higher levels. Strength, mute, remove and bake re-evaluate from the exact base and are undoable; selecting a layer is not an undo step. Every command loads and saves the document.
+Sculpt layers are the morph layers of the active subtool: named layers on top of the base mesh, each with an opacity (strength), mute, reorder, bake and remove. They store non-destructive field offsets on one multires level of the active subtool. The evaluated level is the clamped base plus every unmuted layer's strength times its delta. Layers are level-local: a recorded stroke is not propagated to higher levels. Strength, mute, remove and bake re-evaluate from the exact base and are undoable; selecting a layer is not an undo step. Every command loads and saves the document.
 
 ```
 gouge layers <PATH> [--json]
@@ -495,9 +500,17 @@ gouge layer-bake <PATH> --layer N [--json]
 - `layer-mute`: mutes or unmutes and re-evaluates the level.
 - `layer-remove`: removes the layer and takes its current effect out of the level.
 - `layer-bake`: adds the layer's current visible effect to the base field and removes the layer.
-- Errors: unknown layer index (`layer N does not exist (layers 0..M)`), strength outside -1..1 (`layer strength must be between -1.0 and 1.0`).
-- Batch steps: `layers` (no fields), `layer_add` (`name`), `layer_select` (`layer`, optional; omit for none), `layer_strength` (`layer`, `strength`), `layer_mute` (`layer`, `muted`), `layer_remove` (`layer`), `layer_bake` (`layer`). Each prints the layer count and selected index.
-- Prune rules: `delete-higher` drops layers on removed levels; `remesh` drops layers on the remeshed level; `subtool-split` clears layers on both parts; `subtool-merge` keeps layers on the merged level with a refreshed base; undo and redo restore layers with their levels. Files are `.gouge` format version 6 since v1.1.0 (version 5 in v1.0.0).
+- `layer-move` (v1.3.0): moves a layer to a new position in the stack. `--from N` is the layer to move, `--to M` is the new 0-based position (both within the current layer count). The selected layer follows its layer when it moves; undoable. Layer effects are summed, so the evaluated level does not change. Prints the layer list like `layers`.
+- Errors: unknown layer index (`layer N does not exist (layers 0..M)`), target position out of range (`target position M is outside 0..K`), strength outside -1..1 (`layer strength must be between -1.0 and 1.0`).
+- Batch steps: `layers` (no fields), `layer_add` (`name`), `layer_select` (`layer`, optional; omit for none), `layer_strength` (`layer`, `strength`), `layer_mute` (`layer`, `muted`), `layer_remove` (`layer`), `layer_bake` (`layer`), `layer_move` (`from`, `to`, v1.3.0). Each prints the layer count and selected index.
+- Prune rules: `delete-higher` drops layers on removed levels; `remesh` drops layers on the remeshed level; `subtool-split` clears layers on both parts; `subtool-merge` keeps layers on the merged level with a refreshed base; undo and redo restore layers with their levels. Files are `.gouge` format version 7 since v1.3.0 (version 6 in v1.1.0 and v1.2.0, version 5 in v1.0.0).
+
+```bash
+gouge layer-add head.gouge --name "detail pass"
+gouge brush head.gouge --brush clay --points "0.1,0.2,0.45" --radius 0.1 --strength 0.6
+gouge layer-strength head.gouge --layer 0 --strength 0.4   # dial the detail pass down
+gouge layer-move head.gouge --from 1 --to 0 --json
+```
 
 ## Blockout (v0.6.0)
 
@@ -605,6 +618,79 @@ JSON: `resolution`, `view`, `files` (`map`, `file`, `path`, `width`, `height`, `
 
 `--curve` (with `--screenshot` and `--tab sculpt`) selects the Curve falloff and opens the curve editor; `--bake DIR` (with `--screenshot` and `--tab export`) runs a real 512 px bake of the front view into `DIR`, waits for it and renders the Export tab with the finished **Bake maps** panel.
 
+## v1.3.0 UV unwrapping, UV baking and sculpt layers
+
+### `gouge unwrap <PATH> [options]` and `gouge uv <PATH> [--json]`
+
+Automatic UV unwrap of the active level's extracted mesh. Edges whose two faces differ by more than `--angle` degrees become seams; the mesh is cut into charts (closed or non-disk charts are split by a plane through their centroid), every chart is flattened with a least-squares conformal map (LSCM) solved by preconditioned conjugate gradients, and the islands are rotated to their minimum-area rectangle and shelf-packed into the unit square with `--padding` pixels of spacing. The layout is saved in the `.gouge` document (format version 7, undoable) and survives save/open. `gouge uv` prints it or says `no UV layout`.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--angle DEG` | 66 | Seam angle threshold, 15 to 170 degrees |
+| `--atlas N` | 1024 | Atlas size in pixels used for the texel-density readout, 64 to 8192 |
+| `--padding PX` | 2 | Island padding in atlas pixels, 0 to 32 |
+| `--iterations N` | 4000 | Conjugate-gradient iteration cap, 50 to 20000 |
+| `--clear` | off | Remove the stored UV layout instead of unwrapping |
+| `--json` | off | JSON output |
+
+Measured numbers reported for every unwrap (real values from the layout, not estimates):
+
+- `islands` / `island_count`: the flattened charts; each entry has `index`, `triangles`, `world_area` (world units squared), `uv_area` (`[0,1]^2` units), `bbox` `[u0, v0, u1, v1]`, `angle_distortion` and `texel_density`, plus `fallback` (true when a chart used the planar projection fallback instead of the LSCM solve).
+- `angle_distortion` (area-weighted mean) and `max_angle_distortion`: `(s1 / s2) - 1` from the singular values of the UV map; 0 is conformal. `fallback_islands` counts planar fallbacks.
+- `texel_density` (area-weighted mean), `texel_density_min`, `texel_density_max`: `atlas * sqrt(uv_area / world_area)` pixels per world unit at `--atlas`.
+- `coverage`: fraction of the atlas covered by islands.
+
+JSON adds `has_uv`, `path`, `saved`, `saved_bytes`, `extract_ms` and `ms`. A chart over 32 triangles whose solve fails or whose mean distortion exceeds 1.5 is cut in two and the halves are re-solved (up to 12 levels deep); only charts of 32 triangles or fewer that still fail fall back to planar projection, and they are flagged as fallback islands. A layout is tied to the mesh it was built for: after a stroke, subdivide, remesh or other change to the triangle count, export warns that it is out of date and UV baking refuses it until `gouge unwrap` runs again (the saved layout itself stays in the file).
+
+```bash
+gouge unwrap head.gouge --angle 66 --atlas 1024 --json
+gouge uv head.gouge
+gouge export head.gouge head.obj        # writes vt and f v/vt/vn from the layout
+```
+
+### UV-space baking in `gouge bake`
+
+`gouge bake` keeps the v1.2 world-space projection bake as the default (`--space world`) and adds UV-space baking (`--space uv`). UV baking rasterizes the saved UV layout of the active level's mesh, then shades every covered texel from the signed distance field at the interpolated surface point. It needs a current UV layout: without one it fails with `no UV layout: run gouge unwrap first`; with an out-of-date layout it asks for `gouge unwrap` again.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--space world\|uv` | world | World projection (normal, ao, cavity only) or into the UV layout |
+| `--format png\|png16\|exr` | png | UV only: 8-bit PNG, 16-bit PNG or uncompressed half-float RGB OpenEXR |
+| `--normal-space tangent\|object` | tangent | UV only: per-triangle UV tangent frame or world-space normals |
+| `--maps LIST` | see text | World: `normal,ao,cavity,all`. UV: `normal,ao,cavity,curvature,thickness,color,all` |
+| `--map-res normal=2048,ao=1024` | none | UV only: per-map resolution override (16 to 4096 each; omitted maps use `--res`) |
+| `--padding PX` | 4 | UV only: edge bleed around islands in pixels, 0 to 32 |
+| `--thickness-steps N` | 64 | UV only: inward march steps of the thickness map, 1 to 256 |
+| `--thickness-max VOX` | 48 | UV only: march length in voxels; thickness is written as distance / this value |
+
+- UV default `--maps` is `normal,ao,cavity,curvature,thickness` (add `color` for the polypaint colour map through the UV layout, or `all`). World default stays `normal,ao,cavity`; `--maps curvature|thickness|color`, `--format png16|exr`, `--normal-space object` and `--map-res` are rejected with a clear error in world space.
+- File names: 8-bit PNG `{map}.png` (RGB for normal and colour, grey for scalars), 16-bit PNG `{map}_16.png`, EXR `{map}.exr` (RGB half float; scalar maps repeat the value in R, G, B). Existing world-space files keep their names `normal.png`, `ao.png`, `cavity.png`.
+- Maps: `normal` (tangent or object space, `n * 0.5 + 0.5`), `ao` (hemisphere rays, same sampling as world AO), `cavity` (Laplacian at `--cavity-radius-voxels`, 0.5 flat), `curvature` (signed mean-curvature approximation `kappa = lap / (2 |grad|)`, `0.5 + 0.5 * clamp(kappa * r * 2, -1, 1)`, brighter = convex), `thickness` (inward march along `-n` to the far surface divided by `--thickness-max`, brighter = thicker), `color` (barycentric interpolation of the polypaint vertex colours; unpainted surface uses the clay base colour, no lighting).
+- Determinism: rows run in parallel and the same input gives byte-identical files for one thread and for many.
+- JSON (UV): `space: "uv"`, `resolution`, `normal_space`, `format`, `islands`, `files` (`map`, `file`, `path`, `width`, `height`, `bytes`, `format`, `ms`), `coverage` (pixels inside islands of the largest map, 0..1), `bake_ms`, `out`, `load_ms`, `threads`. JSON (world): `space: "world"`, `resolution`, `view`, `format: "png8"`, `normal_space: "object"`, `files` (with `format`), `hits`, `coverage`, `bake_ms`, `out`, `load_ms`, `threads`.
+
+```bash
+# UV bake: 16-bit PNG, per-map resolution, 5 maps
+gouge bake head.gouge --out maps --space uv --res 1024 --format png16 \
+  --maps normal,ao,cavity,curvature,thickness --map-res normal=2048
+# Tangent-space and object-space normal maps as EXR, plus the colour map
+gouge bake head.gouge --out maps_t --space uv --format exr --normal-space tangent --maps normal,color
+gouge bake head.gouge --out maps_o --space uv --format exr --normal-space object --maps normal
+# Existing world-space bake, unchanged
+gouge bake head.gouge --out world_maps --res 1024 --view front --maps normal,ao,cavity
+```
+
+### Batch steps added in v1.3.0
+
+- `unwrap`: `angle`, `atlas`, `padding`, `iterations`, `clear` (bool). Prints `[i] unwrap islands=... triangles=... angle_distortion=... texel_density=... coverage=... ms=...` or `[i] unwrap cleared`.
+- `layer_move`: `from`, `to`.
+- `bake` step extended: `space` (`"world"` default or `"uv"`), `format`, `normal_space`, `maps` (curvature/thickness/color/all; list or comma string), `map_res` (object `{"normal": 2048}` or `"normal=2048"` string), `padding`, `thickness_steps`, `thickness_max`. UV baking needs an earlier `unwrap` step; its summary line is `[i] bake N map(s) WxH space=uv format=... normal_space=... islands=... coverage=... ms=... out=... files=...`.
+- The `export` step accepts `uvs: false` and prints `with uvs` / `no uvs`; OBJ exports carry the saved UVs when the layout matches the mesh.
+
+### `gouge-editor` screenshot flags (v1.3.0)
+
+`--theme dark|light` selects the Primer light or dark palette. `--unwrap` runs a real unwrap on the loaded document before the screenshot (UV tab screenshots). `--tab uv` opens the new UV tab. The existing `--tab paint`, `subtools`, `export`, `sculpt`, `--view`, `--curve` and `--bake DIR` flags work as before. See [BRAND.md](BRAND.md) for the Primer tokens.
+
 ## `gouge mcp`
 
 Runs the Model Context Protocol server on stdin and stdout. See [MCP.md](MCP.md).
@@ -623,7 +709,7 @@ gouge-editor --version
 - `--tab NAME` sets the initial inspector tab: `sculpt`, `paint`, `topology`, `subtools` or `export` (default `sculpt`).
 - `--demo stone` loads the built-in demo: `head` at 144 voxels per unit plus the strokes in `examples/strokes/stone.json`, stone material, showcase camera.
 - `--screenshot PNG` renders the real editor UI offscreen (egui-wgpu) and exits. It needs a Vulkan device (llvmpipe works). The first two UI passes warm up layout and textures; the third is captured. Useful sizes: 1440 x 900 for the editor, 1280 x 640 for the social card.
-- `--social-card` draws the Meridian brand card (mark, wordmark, tagline, version chip) instead of the editor.
+- `--social-card` draws the Gouge brand card (mark, wordmark, tagline, version chip) in the current Primer theme instead of the editor.
 - `--smoke-test` opens the windowed editor, keeps it open for 8 seconds and closes it. CI runs it under Xvfb (`windowed-smoke` job) and checks that the window was mapped.
 - Without `--screenshot`, the app opens a native window with the wgpu backend. Open, Save, Import and Export use the native file dialogs (`rfd`; on Linux through the XDG desktop portal). Drop a `.gouge` document or an `.obj` mesh onto the window to open it.
 - Mesh extraction runs on a worker thread while the viewport keeps drawing. A spinner chip in the viewport and "Extracting mesh" in the status bar show when it is busy. Left-drag strokes only compute the dabs that are new. Until the new mesh arrives you see the mesh from before the stroke.

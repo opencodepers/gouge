@@ -207,11 +207,36 @@ Not done in v1.2.0 (stated plainly):
 - **Trim and Polish cut against each dab's local tangent plane** (a long stroke over a curved surface cuts facets, not one plane).
 - **Carried over from v1.1.0:** lazy mouse is path smoothing only; radial symmetry is around Y only and capped at 32; symmetry is not an undo step; per-subtool materials shade renders only; adaptive remesh density; voxel-blocky split cut; level-local linear layers; loop-guided retopo as triangle pairing, not a quad layout; hosted Stability provider mock-tested only; prompt grammar curated; image blockout single-view; windowed desktop app, live native dialogs, hardware GPU timings and macOS/Windows binaries unverified on the VM.
 
+## v1.3.0: UVs, UV bake, layers and Primer (done)
+
+Closes the biggest gaps from the v1.2.0 parity list. Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and the decision records D-67 to D-74. UV unwrap and baking are documented in [BAKING.md](BAKING.md), the theme in [BRAND.md](BRAND.md).
+
+- [x] **UV unwrap**: `gouge-mesh::unwrap_mesh` (dihedral seams, topology and failure cuts, LSCM with IC(0)-PCG, min-area-rect + shelf packing, measured distortion and texel density), deterministic; `UvOptions` / `UvLayout` / `UvIsland` in `gouge-core`; format v7 stores one layout per subtool; unwrap/clear undoable; CLI `gouge unwrap`, `gouge uv`, MCP `unwrap_uv`, `uv_info`, batch `unwrap`, `uv`; OBJ export with `vt` and `f v/vt/vn` (`--no-uvs`, MCP, batch)
+- [x] **UV view and UV tab**: background unwrap worker with progress, statistics (islands, fallback, distortion mean/max, texel density range, coverage, unwrap time), atlas canvas with checker, island tints, faded wireframe and blue seams (dark and light), **Export OBJ + UVs**
+- [x] **UV-space baking**: normal (tangent from per-triangle UV tangents or object space), ambient occlusion, cavity, curvature, thickness and colour through the UV layout; per-map resolution; 8-bit PNG, 16-bit PNG and half-float EXR through `gouge-core/src/imageio.rs`; edge-bleed padding; world-space bake kept (`--space world`); CLI `bake`, MCP `bake_maps`, batch `bake`, editor Bake maps panel with Space, Format, Normals, six maps, resolution drag value + quick buttons, per-map grid, progress and file sizes
+- [x] **Polypaint**: palette retained, colour-map export from the Paint tab (`color.png`, sRGB 8-bit through the UV layout, 512 / 1024 / 2048)
+- [x] **Sculpt layers**: card UI with mute, move up/down, bake, delete, inline rename and opacity slider; `rename_layer` and `move_layer` in core (undoable), CLI `layer-move`, MCP `move_layer`, batch `layer_move`, editor controls
+- [x] **GitHub Primer UI, dark and light**: `@primer/primitives` colour tokens for both themes, 4 px spacing, Primer buttons/inputs/cards, top-bar sun/moon toggle, `--theme dark|light`, light renderer backdrop and floor; **Octicons only** (44 unmodified SVGs rasterized to tinted 64x64 masks by `scripts/gen-octicons.py`, MIT licence included, no typed glyphs or emoji)
+- [x] **Measured pass**: failed LSCM charts are cut and re-solved instead of keeping planar fallbacks and sliver triangles are excluded from the distortion maximum; on the res-64 head, mean distortion 0.119 -> 0.008, max 654.2 -> 0.196, fallback islands 4 -> 0, islands 23 -> 56, 629 ms (release); tables in [PERFORMANCE.md](PERFORMANCE.md) and `scripts/bench-v13.sh`
+- [x] **Tests**: see [PERFORMANCE.md](PERFORMANCE.md) and the changelog for the counts; new `tests/v13.rs` in core, CLI, MCP and the editor plus `tests/uv.rs` and `tests/uvbake.rs` in mesh
+- [x] **Showcase**: new dark and light Primer screenshots in `assets/showcase/` from `scripts/build-v13-showcase.sh`
+- [x] **Docs**: README, ROADMAP, CHANGELOG, SPEC, PERFORMANCE, BAKING, BRAND, BRUSHES, CLI, MCP and DECISIONS updated for v1.3.0
+- [x] **Release v1.3.0** with 9 assets, verified hashes and release notes
+
+Not done in v1.3.0 (stated plainly):
+
+- **Unwrap is automatic and seam-by-angle only.** No manual seam painting, no UV editing (move/rotate/scale/repack islands), no multiple UV sets or UDIM. Closed or failed charts are cut by centroid planes, so island counts are higher than a hand-cut layout (56 on the res-64 head) with small fragments on sharp details; LSCM is conformal, not area-preserving (texel density 337.8 to 426.2 px/unit, 52.3% atlas coverage on that mesh).
+- **Tangent normals use per-triangle tangents** from the UV derivatives, not smoothed per-vertex tangents, so curved surfaces show some faceting; no normal-map hand editing, no cage or high-to-low transfer. The bake shades the active level's own extracted mesh.
+- **A UV layout is tied to the mesh it was built for.** After a stroke, subdivide or remesh changes the triangle count it is stale: UV bake and UV export refuse it until you unwrap again (the layout stays saved). Resculpting without changing the triangle count does not refresh baked maps until you bake again.
+- **Curvature and AO are single-scale local estimates** (Laplacian curvature, 12-direction horizon AO), cavity is a single-radius Laplacian and thickness is a capped inward march; UV bake has no alpha, tiling or 32-bit float EXR. Curvature, thickness and colour are UV-space only; the world bake stays normal, AO and cavity.
+- **Still unverified on the build VM:** the windowed desktop app, live native file dialogs, hardware GPU timings and the macOS/Windows binaries. Software rendering used llvmpipe (LLVM 20.1.2); results labelled as such are CPU/software numbers.
+- **Carried over from v1.2.0:** selection is polygroups only; the falloff curve is a 1D radial weight; Trim and Polish cut against each dab's local tangent plane; adaptive remesh density; voxel-blocky split cut; level-local linear layers; loop-guided retopology as triangle pairing, not a quad layout; hosted Stability provider mock-tested only; prompt grammar curated; image blockout single-view; lazy mouse is path smoothing only; radial symmetry is around Y only and capped at 32; symmetry is not an undo step; per-subtool materials shade renders only.
+
 ## Later ideas (not scheduled)
 
 - Hair and fiber brushes, cloth simulation brushes
 - Turntable and animation export
-- UV unwrap and tangent-space baking with high-to-low transfer
+- Manual seam/UV editing, multiple UV sets and UDIM tiles
+- High-to-low (cage) baking and smoothed vertex tangents
 - Selective/lasso selection and multi-scale AO and curvature
 - Tablet pressure support (wintab/xinput and udev on Linux)
-- Light mode theme reviewed separately

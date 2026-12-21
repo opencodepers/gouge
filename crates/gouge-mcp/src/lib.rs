@@ -9,8 +9,9 @@ use gouge_core::brush::BrushKind;
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
-    provider_blockout, save_doc, write_bake_files, BakeOptions, BakeView, BlockoutInfo,
-    BrushParams, Falloff, FalloffCurve, Symmetry, PROMPT_PRESETS, SHAPE_NAMES,
+    provider_blockout, save_doc, write_bake_files, BakeFormat, BakeOptions, BakeView, BlockoutInfo,
+    BrushParams, Falloff, FalloffCurve, NormalSpace, Symmetry, UvBakeOptions, UvLayout, UvOptions,
+    PROMPT_PRESETS, SHAPE_NAMES,
 };
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -48,6 +49,9 @@ pub fn tool_names() -> Vec<&'static str> {
         "set_layer_muted",
         "remove_layer",
         "bake_layer",
+        "move_layer",
+        "unwrap_uv",
+        "uv_info",
         "set_level",
         "delete_higher_levels",
         "delete_lower_levels",
@@ -282,6 +286,18 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "move_layer",
+            "description": "Move a layer to a new position in the layer stack of the active subtool (0 = first layer). The selected layer follows its layer; layer effects are summed, so the evaluated level does not change. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": {"type": "integer", "minimum": 0, "description": "Layer index to move."},
+                    "to": {"type": "integer", "minimum": 0, "description": "New position in the layer stack."}
+                },
+                "required": ["from", "to"]
+            }
+        },
+        {
             "name": "set_symmetry",
             "description": "Set mirror symmetry planes (X, Y, Z) and the radial symmetry count around the Y axis for the active document. Pass any subset of `x`, `y`, `z` and `radial`; radial 1 turns radial symmetry off.",
             "inputSchema": {
@@ -338,7 +354,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "export_mesh",
-            "description": "Extract the surface and export it as OBJ, PLY or STL. The format follows the file extension unless `format` is set. Optional QEM decimation (`decimate`, target triangle ratio 0.01..1) and quad-dominant pairing (`quads`, OBJ/PLY only; about 73% of faces become quads, the rest stay triangles).",
+            "description": "Extract the surface and export it as OBJ, PLY or STL. The format follows the file extension unless `format` is set. Optional QEM decimation (`decimate`, target triangle ratio 0.01..1) and quad-dominant pairing (`quads`, OBJ/PLY only; about 73% of faces become quads, the rest stay triangles). OBJ exports include the saved UV layout automatically (`vt` lines, `f v/vt/vn` faces) when the layout matches the mesh; pass `uvs: false` to omit them. UVs are not written with decimation or quads, or for PLY/STL; an out-of-date layout adds a `warning` and exports without UVs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -346,7 +362,9 @@ pub fn tool_definitions() -> Value {
                     "format": {"type": "string", "enum": ["obj", "ply", "stl"]},
                     "normals": {"type": "boolean", "default": true, "description": "Include vertex normals in OBJ exports."},
                     "decimate": {"type": "number", "minimum": 0.01, "maximum": 1.0, "description": "Target triangle ratio for QEM decimation (0.5 halves the triangles). Omit for no decimation."},
-                    "quads": {"type": "boolean", "default": false, "description": "Write quad-dominant faces (OBJ and PLY only; STL stays triangles)."}
+                    "quads": {"type": "boolean", "default": false, "description": "Write quad-dominant faces (OBJ and PLY only; STL stays triangles)."},
+                    "uvs": {"type": "boolean", "default": true, "description": "Write the saved UV layout as OBJ `vt` coordinates (OBJ only; ignored with decimation or quads)."},
+                    "all": {"type": "boolean", "default": false, "description": "Export all visible subtools merged (no UVs; the layout belongs to the active subtool)."}
                 },
                 "required": ["path"]
             }
@@ -373,21 +391,47 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "bake_maps",
-            "description": "Bake maps from the active level as PNG files in `out`: world-space normal (`normal.png`, RGB = n*0.5+0.5), ambient occlusion (`ao.png`, grey) and cavity (`cavity.png`, grey; convex ridges bright, concave cavities dark). Orthographic projection in one view; the sculpt has no UVs. Rows run in parallel; deterministic for a fixed thread count and volume. Returns per-file paths and sizes, hit pixels, coverage and bake time.",
+            "description": "Bake texture maps from the active level into `out`. `space: \"world\"` (default) is an orthographic projection in one `view` and writes 8-bit PNG normal (world-space), AO and cavity. `space: \"uv\"` rasterizes the saved UV layout and bakes normal, AO, cavity, curvature, thickness and vertex-colour (`color`) maps into the islands in 8-bit PNG (`png`), 16-bit PNG (`png16`) or half-float OpenEXR (`exr`), with tangent-space or object-space normals and an optional per-map resolution. UV baking needs a current UV layout: call `unwrap_uv` first. File names are `{map}.png`, `{map}_16.png` or `{map}.exr`; uncovered pixels near islands are padded. Deterministic. Returns file names, sizes, resolutions, formats, coverage and bake time.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "out": {"type": "string", "description": "Output directory (created when missing)."},
-                    "res": {"type": "integer", "minimum": 16, "maximum": 4096, "default": 1024, "description": "Square output size in pixels."},
-                    "view": {"type": "string", "enum": ["front", "back", "right", "left", "top", "bottom"], "default": "front"},
-                    "maps": {"type": "array", "items": {"type": "string", "enum": ["normal", "ao", "cavity"]}, "description": "Maps to bake (default: all three)."},
+                    "space": {"type": "string", "enum": ["world", "uv"], "default": "world", "description": "Bake space: world projection or the saved UV layout."},
+                    "res": {"type": "integer", "minimum": 16, "maximum": 4096, "default": 1024, "description": "Square output size in pixels for maps without their own map_res."},
+                    "format": {"type": "string", "enum": ["png", "png16", "exr"], "default": "png", "description": "Output format (UV space only): 8-bit PNG, 16-bit PNG or half-float OpenEXR."},
+                    "normal_space": {"type": "string", "enum": ["tangent", "object"], "default": "tangent", "description": "Normal map space (UV space only): tangent uses the per-triangle UV tangent frame, object writes world-space normals."},
+                    "view": {"type": "string", "enum": ["front", "back", "right", "left", "top", "bottom"], "default": "front", "description": "Orthographic view (world space only)."},
+                    "maps": {"type": "array", "items": {"type": "string", "enum": ["normal", "ao", "cavity", "curvature", "thickness", "color", "all"]}, "description": "Maps to bake. World default: normal, ao, cavity. UV default: normal, ao, cavity, curvature, thickness (add color or all)."},
+                    "map_res": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 16, "maximum": 4096}, "description": "Per-map resolution overrides for UV baking, e.g. {\"normal\": 2048, \"ao\": 1024}."},
+                    "padding": {"type": "integer", "minimum": 0, "maximum": 32, "default": 4, "description": "UV edge bleed in pixels around islands."},
                     "ao_directions": {"type": "integer", "minimum": 1, "maximum": 64, "default": 12},
                     "ao_steps": {"type": "integer", "minimum": 1, "maximum": 16, "default": 6},
                     "ao_radius_voxels": {"type": "number", "minimum": 0, "default": 16},
-                    "cavity_radius_voxels": {"type": "number", "minimum": 0, "default": 4}
+                    "cavity_radius_voxels": {"type": "number", "minimum": 0, "default": 4},
+                    "thickness_steps": {"type": "integer", "minimum": 1, "maximum": 256, "default": 64, "description": "Inward march steps of the UV thickness map."},
+                    "thickness_max_voxels": {"type": "number", "minimum": 0, "default": 48, "description": "March length of the UV thickness map in voxels; thickness is written as distance / this value."}
                 },
                 "required": ["out"]
             }
+        },
+        {
+            "name": "unwrap_uv",
+            "description": "Unwrap the active level's mesh into UV islands and save the layout in the document (saved with the project, undoable). Seams follow the dihedral angle threshold (`angle`); each chart is flattened with least-squares conformal maps and the islands are shelf-packed into the unit square with `padding` pixels of spacing at `atlas` resolution. Returns the island list, angle distortion (mean/max), texel density (mean/min/max pixels per world unit at `atlas`), atlas coverage and solve time. Pass `clear: true` to remove the saved layout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "angle": {"type": "number", "minimum": 15, "maximum": 170, "default": 66, "description": "Seam angle in degrees: edges whose two faces differ by more than this become seams."},
+                    "atlas": {"type": "integer", "minimum": 64, "maximum": 8192, "default": 1024, "description": "Atlas size in pixels used for the texel-density readout."},
+                    "padding": {"type": "number", "minimum": 0, "maximum": 32, "default": 2, "description": "Island padding in atlas pixels."},
+                    "iterations": {"type": "integer", "minimum": 50, "maximum": 20000, "default": 4000, "description": "Conjugate-gradient iteration cap of the conformal solve."},
+                    "clear": {"type": "boolean", "default": false, "description": "Remove the saved UV layout instead of unwrapping."}
+                }
+            }
+        },
+        {
+            "name": "uv_info",
+            "description": "Report the saved UV layout of the active subtool: island list, angle distortion, texel density, atlas coverage and atlas settings, or `{has_uv: false}` when there is none.",
+            "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "list_brushes",
@@ -998,6 +1042,69 @@ impl Server {
                 v["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
                 Ok(v)
             }
+            "move_layer" => {
+                let from = args
+                    .get("from")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`from` (integer) is required".to_owned())?
+                    as usize;
+                let to = args
+                    .get("to")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`to` (integer) is required".to_owned())?
+                    as usize;
+                let info = self.doc()?.move_layer(from, to)?;
+                self.autosave()?;
+                let mut v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+                v["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
+                Ok(v)
+            }
+            "unwrap_uv" => {
+                if args.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+                    self.doc()?.clear_uv_layout()?;
+                    self.autosave()?;
+                    return Ok(json!({
+                        "cleared": true,
+                        "has_uv": false,
+                        "undo_depth": self.doc.as_ref().unwrap().undo_depth()
+                    }));
+                }
+                let opts = UvOptions {
+                    angle_deg: arg_f32(args, "angle", 66.0)?,
+                    atlas_size: arg_u32(args, "atlas", 1024)?,
+                    padding_px: arg_f32(args, "padding", 2.0)?,
+                    iterations: arg_u32(args, "iterations", 4000)?,
+                };
+                opts.validate()?;
+                let mesh = gouge_mesh::extract_doc_mesh(self.doc()?, false);
+                if mesh.triangle_count() == 0 {
+                    return Err("cannot unwrap: the active level has no surface".to_owned());
+                }
+                let layout = gouge_mesh::unwrap_mesh(&mesh, &opts)?;
+                self.doc()?.set_uv_layout(layout)?;
+                self.autosave()?;
+                let uv = self
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.uv_layout())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut v = uv_stats_value(&uv);
+                v["has_uv"] = json!(true);
+                v["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
+                Ok(v)
+            }
+            "uv_info" => {
+                let doc = self.doc()?;
+                match doc.uv_layout() {
+                    Some(uv) => {
+                        let mut v = uv_stats_value(uv);
+                        v["has_uv"] = json!(true);
+                        Ok(v)
+                    }
+                    None => Ok(json!({"has_uv": false})),
+                }
+            }
             "history" => {
                 let doc = self.doc.as_ref().ok_or_else(|| {
                     "No document is open. Call create_document or open_document first.".to_owned()
@@ -1114,17 +1221,51 @@ impl Server {
                         .map(|e| e.to_string_lossy().to_ascii_lowercase())
                         .unwrap_or_default(),
                 };
-                let opts = ExportOptions {
-                    normals,
-                    decimate: args
-                        .get("decimate")
-                        .and_then(Value::as_f64)
-                        .map(|v| v as f32),
-                    quads: args.get("quads").and_then(Value::as_bool).unwrap_or(false),
-                };
+                let decimate = args
+                    .get("decimate")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32);
+                let quads = args.get("quads").and_then(Value::as_bool).unwrap_or(false);
+                let want_uvs = args.get("uvs").and_then(Value::as_bool).unwrap_or(true);
                 let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+                let mut opts = ExportOptions {
+                    normals,
+                    decimate,
+                    quads,
+                    uvs: None,
+                };
+                let mut uv_warning: Option<String> = None;
                 let doc = self.doc()?;
                 let mesh = gouge_mesh::extract_doc_mesh(doc, all);
+                if format == "obj" && want_uvs {
+                    match doc.uv_layout() {
+                        Some(uv)
+                            if uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) =>
+                        {
+                            if quads {
+                                uv_warning = Some(
+                                    "quad-dominant faces carry no UVs; UVs were not written (set quads to false to export UVs)"
+                                        .to_owned(),
+                                );
+                            } else if decimate.is_some() {
+                                uv_warning = Some(
+                                    "decimation changes the mesh topology; UVs were not written (omit decimate to export UVs)"
+                                        .to_owned(),
+                                );
+                            } else {
+                                opts.uvs = Some(uv.uvs.clone());
+                            }
+                        }
+                        Some(uv) => {
+                            uv_warning = Some(format!(
+                                "UV layout is out of date for this mesh ({} triangles; layout was built for {}): call unwrap_uv again; exported without UVs",
+                                mesh.triangle_count(),
+                                uv.triangles
+                            ));
+                        }
+                        None => {}
+                    }
+                }
                 let color = if format == "stl" {
                     if mesh.colors.is_some() {
                         "unsupported"
@@ -1137,7 +1278,7 @@ impl Server {
                     "none"
                 };
                 let out = export_with_options(Path::new(&path), &mesh, &format, &opts)?;
-                Ok(json!({
+                let mut v = json!({
                     "exported": path,
                     "format": format,
                     "bytes": out.bytes,
@@ -1145,10 +1286,15 @@ impl Server {
                     "vertices": out.vertices,
                     "triangles_before": out.triangles_before,
                     "quads": out.quads,
+                    "uvs": out.uvs,
                     "decimate": opts.decimate,
                     "all_subtools": all,
                     "color": color
-                }))
+                });
+                if let Some(w) = uv_warning {
+                    v["warning"] = json!(w);
+                }
+                Ok(v)
             }
             "render_viewport" => {
                 let path = req_str(args, "path")?;
@@ -1778,99 +1924,18 @@ impl Server {
             })),
             "bake_maps" => {
                 let out = req_str(args, "out")?;
-                let view_name = args.get("view").and_then(Value::as_str).unwrap_or("front");
-                let view = BakeView::parse(view_name)
-                    .ok_or_else(|| format!("unknown view '{view_name}'"))?;
-                let mut opts = BakeOptions {
-                    resolution: args.get("res").and_then(Value::as_u64).unwrap_or(1024) as u32,
-                    view,
-                    normal: false,
-                    ao: false,
-                    cavity: false,
-                    ao_directions: args
-                        .get("ao_directions")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(12) as u32,
-                    ao_steps: args.get("ao_steps").and_then(Value::as_u64).unwrap_or(6) as u32,
-                    ao_radius_voxels: args
-                        .get("ao_radius_voxels")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(16.0) as f32,
-                    cavity_radius_voxels: args
-                        .get("cavity_radius_voxels")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(4.0) as f32,
-                };
-                match args.get("maps") {
-                    None | Some(Value::Null) => {
-                        opts.normal = true;
-                        opts.ao = true;
-                        opts.cavity = true;
-                    }
-                    Some(Value::Array(items)) => {
-                        for it in items {
-                            match it.as_str() {
-                                Some("normal") => opts.normal = true,
-                                Some("ao") => opts.ao = true,
-                                Some("cavity") => opts.cavity = true,
-                                Some(other) => {
-                                    return Err(format!(
-                                        "unknown map '{other}' (expected normal, ao or cavity)"
-                                    ))
-                                }
-                                None => return Err("maps must be strings".to_owned()),
-                            }
-                        }
-                    }
-                    Some(Value::String(s)) => {
-                        for name in s.split(',') {
-                            match name.trim() {
-                                "normal" => opts.normal = true,
-                                "ao" => opts.ao = true,
-                                "cavity" => opts.cavity = true,
-                                "all" => {
-                                    opts.normal = true;
-                                    opts.ao = true;
-                                    opts.cavity = true;
-                                }
-                                "" => {}
-                                other => {
-                                    return Err(format!(
-                                        "unknown map '{other}' (expected normal, ao or cavity)"
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                    Some(_) => return Err("maps must be an array of names".to_owned()),
+                let space = args
+                    .get("space")
+                    .and_then(Value::as_str)
+                    .unwrap_or("world")
+                    .to_ascii_lowercase();
+                match space.as_str() {
+                    "world" => self.bake_maps_world(&out, args),
+                    "uv" => self.bake_maps_uv(&out, args),
+                    other => Err(format!(
+                        "unknown bake space '{other}' (expected world or uv)"
+                    )),
                 }
-                let doc = self.doc()?;
-                let result = bake_maps(&doc.volume, &opts, &|_| {})?;
-                let paths = write_bake_files(Path::new(&out), &result)?;
-                let files: Vec<Value> = result
-                    .files
-                    .iter()
-                    .zip(paths.iter())
-                    .map(|(f, p)| {
-                        json!({
-                            "map": f.map,
-                            "file": f.file_name,
-                            "path": p.display().to_string(),
-                            "width": f.width,
-                            "height": f.height,
-                            "bytes": f.bytes,
-                            "ms": result.ms
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "resolution": result.resolution,
-                    "view": result.view,
-                    "files": files,
-                    "hits": result.hits,
-                    "coverage": result.coverage,
-                    "bake_ms": result.ms
-                }))
             }
             "list_brushes" => Ok(json!({
                 "brushes": BrushKind::ALL.iter().map(|b| b.name()).collect::<Vec<_>>(),
@@ -1880,6 +1945,171 @@ impl Server {
             })),
             other => Err(format!("Unknown tool '{other}'.")),
         }
+    }
+
+    /// World-space projection bake (normal, AO, cavity in one orthographic view).
+    fn bake_maps_world(&mut self, out: &str, args: &Value) -> Result<Value, String> {
+        let view_name = args.get("view").and_then(Value::as_str).unwrap_or("front");
+        let view =
+            BakeView::parse(view_name).ok_or_else(|| format!("unknown view '{view_name}'"))?;
+        let format_name = args.get("format").and_then(Value::as_str).unwrap_or("png");
+        let format = BakeFormat::parse(format_name).ok_or_else(|| {
+            format!("unknown format '{format_name}' (expected png, png16 or exr)")
+        })?;
+        if format != BakeFormat::Png8 {
+            return Err(format!(
+                "format '{}' is only supported with space: \"uv\" (the world-space bake writes 8-bit PNG)",
+                format.label()
+            ));
+        }
+        if args
+            .get("normal_space")
+            .and_then(Value::as_str)
+            .and_then(NormalSpace::parse)
+            == Some(NormalSpace::Object)
+        {
+            return Err("normal_space is only supported with space: \"uv\"".to_owned());
+        }
+        if args.get("map_res").is_some_and(|v| !v.is_null()) {
+            return Err("map_res is only supported with space: \"uv\"".to_owned());
+        }
+        let maps = parse_maps_arg(args.get("maps"), false)?;
+        let mut opts = BakeOptions {
+            resolution: arg_u32(args, "res", 1024)?,
+            view,
+            normal: false,
+            ao: false,
+            cavity: false,
+            ao_directions: arg_u32(args, "ao_directions", 12)?,
+            ao_steps: arg_u32(args, "ao_steps", 6)?,
+            ao_radius_voxels: arg_f32(args, "ao_radius_voxels", 16.0)?,
+            cavity_radius_voxels: arg_f32(args, "cavity_radius_voxels", 4.0)?,
+        };
+        for name in &maps {
+            match name.as_str() {
+                "normal" => opts.normal = true,
+                "ao" => opts.ao = true,
+                "cavity" => opts.cavity = true,
+                _ => {}
+            }
+        }
+        let doc = self.doc()?;
+        let result = bake_maps(&doc.volume, &opts, &|_| {})?;
+        let paths = write_bake_files(Path::new(out), &result.files)?;
+        let files: Vec<Value> = result
+            .files
+            .iter()
+            .zip(paths.iter())
+            .map(|(f, p)| {
+                json!({
+                    "map": f.map,
+                    "file": f.file_name,
+                    "path": p.display().to_string(),
+                    "width": f.width,
+                    "height": f.height,
+                    "bytes": f.bytes,
+                    "format": f.format,
+                    "ms": result.ms
+                })
+            })
+            .collect();
+        Ok(json!({
+            "space": "world",
+            "resolution": result.resolution,
+            "view": result.view,
+            "format": "png8",
+            "normal_space": "object",
+            "files": files,
+            "hits": result.hits,
+            "coverage": result.coverage,
+            "bake_ms": result.ms
+        }))
+    }
+
+    /// UV-space bake into the saved UV layout: normal (tangent or object space), AO, cavity,
+    /// curvature, thickness and vertex-colour maps, each with its own resolution.
+    fn bake_maps_uv(&mut self, out: &str, args: &Value) -> Result<Value, String> {
+        let format_name = args.get("format").and_then(Value::as_str).unwrap_or("png");
+        let format = BakeFormat::parse(format_name).ok_or_else(|| {
+            format!("unknown format '{format_name}' (expected png, png16 or exr)")
+        })?;
+        let normal_name = args
+            .get("normal_space")
+            .and_then(Value::as_str)
+            .unwrap_or("tangent");
+        let normal_space = NormalSpace::parse(normal_name).ok_or_else(|| {
+            format!("unknown normal_space '{normal_name}' (expected object or tangent)")
+        })?;
+        let maps = parse_maps_arg(args.get("maps"), true)?;
+        let mut selected = [false; 6];
+        for name in &maps {
+            if let Some(i) = UvBakeOptions::map_index(name) {
+                selected[i] = true;
+            }
+        }
+        let mut map_res = [0u32; 6];
+        parse_map_res_value(args.get("map_res"), &mut map_res)?;
+        let opts = UvBakeOptions {
+            resolution: arg_u32(args, "res", 1024)?,
+            map_res,
+            normal: selected[0],
+            ao: selected[1],
+            cavity: selected[2],
+            curvature: selected[3],
+            thickness: selected[4],
+            color: selected[5],
+            format,
+            normal_space,
+            ao_directions: arg_u32(args, "ao_directions", 12)?,
+            ao_steps: arg_u32(args, "ao_steps", 6)?,
+            ao_radius_voxels: arg_f32(args, "ao_radius_voxels", 16.0)?,
+            cavity_radius_voxels: arg_f32(args, "cavity_radius_voxels", 4.0)?,
+            thickness_steps: arg_u32(args, "thickness_steps", 64)?,
+            thickness_max_voxels: arg_f32(args, "thickness_max_voxels", 48.0)?,
+            padding: arg_u32(args, "padding", 4)?,
+        };
+        opts.validate()?;
+        let doc = self.doc()?;
+        let uv = doc
+            .uv_layout()
+            .ok_or_else(|| "no UV layout: call unwrap_uv first".to_owned())?;
+        let mesh = gouge_mesh::extract_doc_mesh(doc, false);
+        if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) {
+            return Err(format!(
+                "UV layout is out of date for this mesh ({} triangles; the layout was built for {}): call unwrap_uv again",
+                mesh.triangle_count(),
+                uv.triangles
+            ));
+        }
+        let result = gouge_mesh::bake_uv_maps(&doc.volume, &mesh, uv, &opts, &|_| {})?;
+        let paths = write_bake_files(Path::new(out), &result.files)?;
+        let files: Vec<Value> = result
+            .files
+            .iter()
+            .zip(paths.iter())
+            .map(|(f, p)| {
+                json!({
+                    "map": f.map,
+                    "file": f.file_name,
+                    "path": p.display().to_string(),
+                    "width": f.width,
+                    "height": f.height,
+                    "bytes": f.bytes,
+                    "format": f.format,
+                    "ms": result.ms
+                })
+            })
+            .collect();
+        Ok(json!({
+            "space": "uv",
+            "resolution": result.resolution,
+            "normal_space": result.normal_space,
+            "format": result.format,
+            "islands": result.islands,
+            "files": files,
+            "coverage": result.coverage,
+            "bake_ms": result.ms
+        }))
     }
 
     /// Handle one JSON-RPC line. Returns the response line, or `None` for notifications.
@@ -2147,6 +2377,151 @@ fn tool_points(args: &Value, key: &str, text_key: &str) -> Result<Vec<glam::Vec3
     Err(format!("pass `{key}` or `{text_key}`"))
 }
 
+/// UV layout statistics without the large corner coordinate array.
+fn uv_stats_value(uv: &UvLayout) -> Value {
+    let mut v = serde_json::to_value(uv).unwrap_or(Value::Null);
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("uvs");
+        obj.insert("island_count".to_owned(), json!(uv.islands.len()));
+    }
+    v
+}
+
+fn arg_u32(args: &Value, key: &str, default: u32) -> Result<u32, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .map(|n| n as u32)
+            .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
+    }
+}
+
+fn arg_f32(args: &Value, key: &str, default: f32) -> Result<f32, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .map(|n| n as f32)
+            .ok_or_else(|| format!("`{key}` must be a number")),
+    }
+}
+
+/// Parse the `maps` argument (array of names or a comma list, or "all"). World space accepts
+/// normal, ao and cavity; UV space also accepts curvature, thickness and color.
+fn parse_maps_arg(value: Option<&Value>, uv: bool) -> Result<Vec<String>, String> {
+    let defaults: &[&str] = if uv {
+        &["normal", "ao", "cavity", "curvature", "thickness"]
+    } else {
+        &["normal", "ao", "cavity"]
+    };
+    let known: &[&str] = if uv {
+        &["normal", "ao", "cavity", "curvature", "thickness", "color"]
+    } else {
+        &["normal", "ao", "cavity"]
+    };
+    let mut names: Vec<String> = Vec::new();
+    fn add(names: &mut Vec<String>, known: &[&str], uv: bool, raw: &str) -> Result<(), String> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Ok(());
+        }
+        if name == "all" {
+            for k in known {
+                if !names.iter().any(|n| n == k) {
+                    names.push((*k).to_owned());
+                }
+            }
+            return Ok(());
+        }
+        if !known.contains(&name) {
+            return Err(if uv {
+                format!(
+                    "unknown map '{name}' (expected normal, ao, cavity, curvature, thickness, color or all)"
+                )
+            } else if matches!(name, "curvature" | "thickness" | "color") {
+                format!("map '{name}' is only available in UV-space baking (space: \"uv\")")
+            } else {
+                format!("unknown map '{name}' (expected normal, ao, cavity or all in world space)")
+            });
+        }
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+        Ok(())
+    }
+    match value {
+        None | Some(Value::Null) => {
+            for k in defaults {
+                names.push((*k).to_owned());
+            }
+        }
+        Some(Value::Array(items)) => {
+            for it in items {
+                let s = it
+                    .as_str()
+                    .ok_or_else(|| "maps must be an array of names".to_owned())?;
+                add(&mut names, known, uv, s)?;
+            }
+        }
+        Some(Value::String(s)) => {
+            for name in s.split(',') {
+                add(&mut names, known, uv, name)?;
+            }
+        }
+        Some(_) => return Err("maps must be an array of names".to_owned()),
+    }
+    Ok(names)
+}
+
+/// Parse `map_res`: an object of map -> resolution, or a "normal=2048,ao=1024" string.
+fn parse_map_res_value(value: Option<&Value>, map_res: &mut [u32; 6]) -> Result<(), String> {
+    match value {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(obj)) => {
+            for (name, v) in obj {
+                let idx = UvBakeOptions::map_index(name).ok_or_else(|| {
+                    format!(
+                        "unknown map '{name}' in map_res (expected normal, ao, cavity, curvature, thickness or color)"
+                    )
+                })?;
+                let res = v
+                    .as_u64()
+                    .ok_or_else(|| format!("map_res.{name} must be a non-negative integer"))?
+                    as u32;
+                map_res[idx] = res;
+            }
+            Ok(())
+        }
+        Some(Value::String(s)) => {
+            for part in s.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let (name, val) = part.split_once('=').ok_or_else(|| {
+                    format!("bad map_res '{part}' (expected map=resolution, e.g. normal=2048)")
+                })?;
+                let idx = UvBakeOptions::map_index(name.trim()).ok_or_else(|| {
+                    format!(
+                        "unknown map '{}' in map_res (expected normal, ao, cavity, curvature, thickness or color)",
+                        name.trim()
+                    )
+                })?;
+                let res: u32 = val
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad resolution '{}' in map_res", val.trim()))?;
+                map_res[idx] = res;
+            }
+            Ok(())
+        }
+        Some(_) => Err(
+            "map_res must be an object of map -> resolution or a \"map=res,...\" string".to_owned(),
+        ),
+    }
+}
+
 fn req_str(args: &Value, key: &str) -> Result<String, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -2284,6 +2659,9 @@ pub struct ExportOptions {
     pub decimate: Option<f32>,
     /// Write quad-dominant faces (OBJ and PLY only; STL stays triangles).
     pub quads: bool,
+    /// Per-corner UV coordinates (three per triangle) for OBJ exports of the undecimated
+    /// triangle mesh. Ignored for PLY/STL and when `decimate` or `quads` is set.
+    pub uvs: Option<Vec<[f32; 2]>>,
 }
 
 /// What an export wrote.
@@ -2295,6 +2673,8 @@ pub struct ExportOutcome {
     pub vertices: usize,
     /// Number of faces written as quads (0 when quads are off or the format is STL).
     pub quads: usize,
+    /// True when UV coordinates (`vt`) were written.
+    pub uvs: bool,
 }
 
 /// Export a mesh with decimation and quad-dominant options.
@@ -2337,6 +2717,15 @@ pub fn export_with_options(
     } else {
         0
     };
+    // UVs are per triangle corner of the undecimated triangle mesh; they are only written for
+    // OBJ without quad pairing.
+    let uvs: Option<&[[f32; 2]]> = if format == "obj" && !opts.quads && dec.is_none() {
+        opts.uvs
+            .as_deref()
+            .filter(|u| u.len() == out_mesh.triangle_count() * 3)
+    } else {
+        None
+    };
     let bytes = if opts.quads {
         match format {
             "obj" => gouge_mesh::write_obj_quads(path, out_mesh, opts.normals, true)?,
@@ -2345,7 +2734,7 @@ pub fn export_with_options(
         }
     } else {
         match format {
-            "obj" => gouge_mesh::write_obj(path, out_mesh, opts.normals)?,
+            "obj" => gouge_mesh::write_obj_uv(path, out_mesh, opts.normals, uvs)?,
             "ply" => gouge_mesh::write_ply(path, out_mesh)?,
             "stl" => gouge_mesh::write_stl(path, out_mesh)?,
             _ => unreachable!("format checked above"),
@@ -2357,6 +2746,7 @@ pub fn export_with_options(
         triangles_after: out_mesh.triangle_count(),
         vertices: out_mesh.vertex_count(),
         quads,
+        uvs: uvs.is_some(),
     })
 }
 

@@ -9,15 +9,20 @@ pub mod blockout;
 pub mod brush;
 pub mod doc;
 pub mod fileio;
+pub mod imageio;
 pub mod paint;
 pub mod provider;
 pub mod remesh;
 pub mod shapes;
 pub mod threads;
+pub mod uv;
 pub mod volume;
 pub mod voxelize;
 
-pub use bake::{bake_maps, write_bake_files, BakeFile, BakeOptions, BakeResult, BakeView};
+pub use bake::{
+    bake_maps, write_bake_files, BakeFile, BakeFormat, BakeOptions, BakeResult, BakeView,
+    FieldSampler, NormalSpace, UvBakeOptions, UvBakeResult, UV_MAP_NAMES,
+};
 pub use blockout::{
     decode_blockout_image, image_blockout, load_blockout_image, preset_names, prompt_blockout,
     tight_solid_bounds, BlockoutImage, BlockoutInfo, PROMPT_PRESETS,
@@ -32,6 +37,7 @@ pub use fileio::{load_doc, save_doc};
 pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};
 pub use provider::{hosted_image, provider_blockout, PROVIDER_KEY_ENV, PROVIDER_URL_ENV};
 pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};
+pub use uv::{UvIsland, UvLayout, UvOptions};
 pub use volume::{Block, BlockSnapshot, Volume, VolumeStats, BAND, BLOCK, BLOCK_POINTS};
 pub use voxelize::voxelize_mesh;
 

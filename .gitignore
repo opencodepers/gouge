@@ -10,3 +10,6 @@ Thumbs.db
 # Local output from examples and packaging
 examples/batch/out/
 dist/
+
+# Local scratch
+/tmp/

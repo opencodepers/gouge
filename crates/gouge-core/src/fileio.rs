@@ -1,6 +1,6 @@
 //! `.gouge` document file format: a small JSON header followed by raw little-endian samples.
 //!
-//! Layout (format version 6, written by v1.1.0 and later):
+//! Layout (format version 7, written by v1.3.0 and later):
 //! - magic `GOUGE\0` + format version `u16` (little endian) = 6
 //! - header length `u32` (little endian)
 //! - UTF-8 JSON header: format tag, version, writer version, name, the symmetry settings
@@ -8,18 +8,21 @@
 //!   `material`, `active_level`, `levels` (one entry per multires level: `res`, `origin`,
 //!   `solid` columns, `blocks`, `masks`, `groups`, `colors`), `layers` (one entry per morph
 //!   layer: `name`, `level`, `strength`, `muted`, `deltas` block coordinates) and
-//!   `active_layer`
+//!   `active_layer`, and `uv` (when the subtool has a UV layout: island list and stats with
+//!   `uvs` flags; the coordinates are in the data section)
 //! - for each subtool, for each level in order: 729 `f32` samples per active block, 729 `u8`
 //!   mask values per mask block, 729 `u8` polygroup labels per group block, 729 RGB triples
 //!   (3 x `u8`) per colour block; then for each layer of the subtool in order: 729 `f32`
-//!   delta samples per listed delta block
+//!   delta samples per listed delta block; then, when the subtool has a UV layout, two
+//!   little-endian `u16` values (u, v scaled to 0..65535) per triangle corner
 //!
-//! Format version 5 (v1.0.0) has the same header without the Y/Z mirror and radial fields;
+//! Format version 6 (v1.1.0, v1.2.0) has no `uv` block; format version 5 (v1.0.0) has the same header without the Y/Z mirror and radial fields;
 //! format version 4 (v0.5.0, v0.6.0) has the same header without layers; version 3 (v0.4.0)
 //! has no colour blocks; version 2 (v0.3.0) has one level stack and no groups or colours;
 //! version 1 (v0.1.0, v0.2.0) has one flat level. All still load.
 
 use crate::doc::{Layer, SculptDoc, SubTool};
+use crate::uv::{UvIsland, UvLayout};
 use crate::volume::{BlockSnapshot, Volume, BLOCK_POINTS, COLOR_BLOCK_BYTES};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -30,7 +33,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
 /// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 6;
+pub const FORMAT_VERSION: u16 = 7;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -96,6 +99,24 @@ fn default_strength() -> f32 {
 }
 
 #[derive(Serialize, Deserialize)]
+struct UvHeader {
+    vertices: usize,
+    triangles: usize,
+    atlas_size: u32,
+    angle_deg: f32,
+    padding_px: f32,
+    angle_distortion: f32,
+    max_angle_distortion: f32,
+    texel_density: f32,
+    texel_density_min: f32,
+    texel_density_max: f32,
+    coverage: f32,
+    fallback_islands: usize,
+    ms: f64,
+    islands: Vec<UvIsland>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct SubToolHeader {
     name: String,
     visible: bool,
@@ -106,6 +127,8 @@ struct SubToolHeader {
     layers: Vec<LayerHeader>,
     #[serde(default)]
     active_layer: Option<usize>,
+    #[serde(default)]
+    uv: Option<UvHeader>,
 }
 
 fn default_radial() -> u32 {
@@ -140,8 +163,12 @@ fn solid_columns_json(vol: &Volume) -> Vec<SolidColumn> {
         .collect()
 }
 
+fn self_uv(doc: &SculptDoc) -> Option<&UvLayout> {
+    doc.uv_layout()
+}
+
 /// Serialize a document into bytes (always the current format version, with every subtool,
-/// level and morph layer).
+/// level, morph layer and UV layout).
 pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
     let meta = doc.subtool_meta();
     let mut sub_headers = Vec::with_capacity(meta.len());
@@ -159,6 +186,10 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
         let (layers, active_layer) = match &owned {
             Some(st) => (st.layers.as_slice(), st.active_layer),
             None => doc.active_layers(),
+        };
+        let uv = match &owned {
+            Some(st) => st.uv.as_ref(),
+            None => self_uv(doc),
         };
         let mut level_headers = Vec::with_capacity(levels.len());
         for vol in levels {
@@ -210,6 +241,30 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 deltas,
             });
         }
+        let uv_header = uv.map(|u| {
+            for c in &u.uvs {
+                let qu = (c[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                let qv = (c[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+                payload.extend_from_slice(&qu.to_le_bytes());
+                payload.extend_from_slice(&qv.to_le_bytes());
+            }
+            UvHeader {
+                vertices: u.vertices,
+                triangles: u.triangles,
+                atlas_size: u.atlas_size,
+                angle_deg: u.angle_deg,
+                padding_px: u.padding_px,
+                angle_distortion: u.angle_distortion,
+                max_angle_distortion: u.max_angle_distortion,
+                texel_density: u.texel_density,
+                texel_density_min: u.texel_density_min,
+                texel_density_max: u.texel_density_max,
+                coverage: u.coverage,
+                fallback_islands: u.fallback_islands,
+                ms: u.ms,
+                islands: u.islands.clone(),
+            }
+        });
         sub_headers.push(SubToolHeader {
             name,
             visible,
@@ -218,6 +273,7 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             levels: level_headers,
             layers: layer_headers,
             active_layer,
+            uv: uv_header,
         });
     }
     let header = HeaderV3 {
@@ -406,6 +462,47 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
                 });
             }
         }
+        let uv = if version >= 7 {
+            match &sh.uv {
+                Some(uh) => {
+                    let corners = uh.triangles * 3;
+                    let need = corners * 4;
+                    if bytes.len() < cursor + need {
+                        return Err("truncated .gouge data section".to_owned());
+                    }
+                    let mut uvs = Vec::with_capacity(corners);
+                    for _ in 0..corners {
+                        let qu = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
+                        let qv = u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
+                        cursor += 4;
+                        uvs.push([qu as f32 / 65535.0, qv as f32 / 65535.0]);
+                    }
+                    Some(UvLayout {
+                        uvs,
+                        islands: uh.islands.clone(),
+                        atlas_size: uh.atlas_size,
+                        angle_deg: uh.angle_deg,
+                        padding_px: uh.padding_px,
+                        angle_distortion: uh.angle_distortion,
+                        max_angle_distortion: uh.max_angle_distortion,
+                        texel_density: uh.texel_density,
+                        texel_density_min: uh.texel_density_min,
+                        texel_density_max: uh.texel_density_max,
+                        coverage: uh.coverage,
+                        vertices: uh.vertices,
+                        triangles: uh.triangles,
+                        fallback_islands: uh.fallback_islands,
+                        ms: uh.ms,
+                    })
+                }
+                None => {
+                    let _ = &sh.uv;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         subtools.push(SubTool {
             name: sh.name.clone(),
             levels,
@@ -414,6 +511,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
             material: sh.material.clone(),
             layers,
             active_layer: if version >= 5 { sh.active_layer } else { None },
+            uv,
             layer_bases: BTreeMap::new(),
         });
     }

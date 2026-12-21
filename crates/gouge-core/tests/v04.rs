@@ -63,7 +63,7 @@ fn polygroups_mask_save_load_levels_and_remesh() {
         loaded.volume.stats().mask_blocks,
         doc.volume.stats().mask_blocks
     );
-    assert_eq!(fileio::FORMAT_VERSION, 6);
+    assert_eq!(fileio::FORMAT_VERSION, 7);
 
     // Polygroups survive level switches; the new level starts empty.
     doc.subdivide().unwrap();

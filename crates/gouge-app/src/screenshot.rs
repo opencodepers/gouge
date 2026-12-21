@@ -1,7 +1,7 @@
 //! Headless screenshot path for the editor. It runs the real `EditorApp::ui` code through an
 //! offscreen egui-wgpu render target, so showcase images come from the app without a display.
 
-use crate::app::EditorApp;
+use crate::app::{BakeSpace, EditorApp};
 use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Rect, Vec2};
 use gouge_render::write_png;
@@ -21,6 +21,18 @@ pub struct ScreenshotOptions {
     pub curve: bool,
     /// Bake the maps into this folder before the screenshot (Export tab screenshots).
     pub bake: Option<PathBuf>,
+    /// Theme to render: `dark` (default) or `light`.
+    pub theme: String,
+    /// Run the automatic UV unwrap before the screenshot (UV and UV-bake screenshots).
+    pub unwrap: bool,
+    /// Bake space used with `bake`: `world` (default) or `uv`.
+    pub bake_space: String,
+    /// Output format used with a UV bake: `png` (default), `png16` or `exr`.
+    pub bake_format: String,
+    /// Comma list of maps for a UV bake (default: all six).
+    pub bake_maps: Option<String>,
+    /// Resolution used with `bake` (default 512).
+    pub bake_res: Option<u32>,
 }
 
 pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
@@ -28,6 +40,9 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         return Err("screenshot dimensions must be between 1 and 4096".to_owned());
     }
     let ctx = egui::Context::default();
+    let mode = theme::ThemeMode::parse(&opts.theme)
+        .ok_or_else(|| format!("unknown theme '{}' (expected dark or light)", opts.theme))?;
+    theme::set_mode(mode);
     theme::setup(&ctx);
     ctx.set_pixels_per_point(1.0);
     let raw_input = egui::RawInput {
@@ -45,7 +60,7 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         for _ in 0..2 {
             let out = ctx.run(raw_input.clone(), |ctx| {
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(theme::BG))
+                    .frame(egui::Frame::NONE.fill(theme::bg()))
                     .show(ctx, |ui| {
                         let rect = ui.max_rect();
                         draw_social_card(ui.painter(), rect);
@@ -78,11 +93,46 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                 [1.0, 0.0],
             ])?;
         }
+        if opts.unwrap {
+            app.do_unwrap();
+            app.wait_for_unwrap();
+        }
         if let Some(dir) = &opts.bake {
             app.set_bake_dir(&dir.display().to_string());
-            app.set_bake_options(512, gouge_core::BakeView::Front);
+            let res = opts.bake_res.unwrap_or(512);
+            if opts.bake_space.eq_ignore_ascii_case("uv") {
+                let fmt = gouge_core::BakeFormat::parse(&opts.bake_format)
+                    .ok_or_else(|| format!("unknown bake format '{}'", opts.bake_format))?;
+                app.set_bake_space(BakeSpace::Uv);
+                app.set_uv_bake_options(res, fmt, gouge_core::NormalSpace::Tangent);
+                let list = opts
+                    .bake_maps
+                    .clone()
+                    .unwrap_or_else(|| "normal,ao,cavity,curvature,thickness,color".to_owned());
+                let mut maps = [false; 6];
+                for name in list.split(',') {
+                    match name.trim() {
+                        "normal" => maps[0] = true,
+                        "ao" => maps[1] = true,
+                        "cavity" => maps[2] = true,
+                        "curvature" => maps[3] = true,
+                        "thickness" => maps[4] = true,
+                        "color" | "colour" => maps[5] = true,
+                        "all" => maps = [true; 6],
+                        "" => {}
+                        other => return Err(format!("unknown bake map '{other}'")),
+                    }
+                }
+                app.set_uv_bake_maps(maps[0], maps[1], maps[2], maps[3], maps[4], maps[5]);
+            } else {
+                app.set_bake_space(BakeSpace::World);
+                app.set_bake_options(res, gouge_core::BakeView::Front);
+            }
             app.do_bake();
             app.wait_for_bake();
+            if let Err(e) = app.bake_error() {
+                return Err(format!("bake before screenshot failed: {e}"));
+            }
         }
         // Extraction runs on a worker thread; screenshots wait for the fresh mesh.
         app.wait_for_mesh();
@@ -146,9 +196,9 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                 resolve_target: None,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.043,
-                        g: 0.043,
-                        b: 0.047,
+                        r: theme::bg().r() as f64 / 255.0,
+                        g: theme::bg().g() as f64 / 255.0,
+                        b: theme::bg().b() as f64 / 255.0,
                         a: 1.0,
                     }),
                     store: wgpu::StoreOp::Store,
@@ -249,7 +299,7 @@ fn draw_social_card(painter: &egui::Painter, rect: Rect) {
     painter.rect_stroke(
         inner,
         egui::CornerRadius::same(16),
-        egui::Stroke::new(1.0_f32, theme::LINE),
+        egui::Stroke::new(1.0_f32, theme::line()),
         egui::StrokeKind::Inside,
     );
     // Subtle grid dots.
@@ -257,14 +307,18 @@ fn draw_social_card(painter: &egui::Painter, rect: Rect) {
     while x < inner.right() - 10.0 {
         let mut y = inner.top() + 28.0;
         while y < inner.bottom() - 10.0 {
-            painter.circle_filled(Pos2::new(x, y), 1.0, theme::alpha(theme::LINE_STRONG, 150));
+            painter.circle_filled(
+                Pos2::new(x, y),
+                1.0,
+                theme::alpha(theme::line_strong(), 150),
+            );
             y += 28.0;
         }
         x += 28.0;
     }
     // Mark.
     let mark_center = Pos2::new(rect.left() + rect.width() * 0.2, cy - 6.0);
-    theme::draw_mark(painter, mark_center, 92.0, theme::BRAND, bg);
+    theme::draw_mark(painter, mark_center, 92.0, theme::brand(), bg);
     // Wordmark and copy.
     let tx = rect.left() + rect.width() * 0.36;
     painter.text(
@@ -272,28 +326,28 @@ fn draw_social_card(painter: &egui::Painter, rect: Rect) {
         Align2::LEFT_CENTER,
         "Gouge",
         FontId::new(104.0, FontFamily::Proportional),
-        theme::TEXT,
+        theme::text(),
     );
     painter.text(
         Pos2::new(tx + 4.0, cy + 6.0),
         Align2::LEFT_CENTER,
         "Sculpt with tens of millions of polygons.",
         FontId::new(27.0, FontFamily::Proportional),
-        theme::MUTED,
+        theme::muted(),
     );
     painter.text(
         Pos2::new(tx + 4.0, cy + 46.0),
         Align2::LEFT_CENTER,
         "Free and MIT licensed. Rust + wgpu. Linux, macOS, Windows.",
         FontId::new(19.0, FontFamily::Proportional),
-        theme::FAINT,
+        theme::faint(),
     );
     let chip = Rect::from_min_size(Pos2::new(tx + 4.0, cy + 76.0), Vec2::new(322.0, 30.0));
-    painter.rect_filled(chip, egui::CornerRadius::same(15), theme::SURFACE_2);
+    painter.rect_filled(chip, egui::CornerRadius::same(15), theme::surface_2());
     painter.rect_stroke(
         chip,
         egui::CornerRadius::same(15),
-        egui::Stroke::new(1.0_f32, theme::LINE_STRONG),
+        egui::Stroke::new(1.0_f32, theme::line_strong()),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -301,6 +355,6 @@ fn draw_social_card(painter: &egui::Painter, rect: Rect) {
         Align2::CENTER_CENTER,
         "v0.2.0  ·  github.com/opencodepers/gouge",
         FontId::new(13.0, FontFamily::Monospace),
-        theme::MUTED,
+        theme::muted(),
     );
 }
