@@ -24,6 +24,15 @@ pub enum BrushKind {
     Smooth,
     /// Pulls the field toward the tangent plane at the brush centre.
     Flatten,
+    /// Builds a planar layer of material toward a plane in front of the surface (ZBrush Clay).
+    /// Negative strength cuts the same plane into the surface.
+    Clay,
+    /// Cuts every peak above the tangent plane through the brush centre (TrimDynamic).
+    /// Negative strength fills valleys up to the plane instead.
+    Trim,
+    /// Trims peaks toward the tangent plane and relaxes the field toward its neighbours,
+    /// rounding hard edges (Polish / hPolish). Negative strength rounds inward.
+    Polish,
     /// Pulls surface points toward the brush centre in the tangent plane.
     Pinch,
     /// Moves the surface with the drag delta.
@@ -35,11 +44,14 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
-    pub const ALL: [BrushKind; 8] = [
+    pub const ALL: [BrushKind; 11] = [
         BrushKind::Draw,
         BrushKind::Inflate,
         BrushKind::Smooth,
         BrushKind::Flatten,
+        BrushKind::Clay,
+        BrushKind::Trim,
+        BrushKind::Polish,
         BrushKind::Pinch,
         BrushKind::Grab,
         BrushKind::Mask,
@@ -52,6 +64,9 @@ impl BrushKind {
             BrushKind::Inflate => "inflate",
             BrushKind::Smooth => "smooth",
             BrushKind::Flatten => "flatten",
+            BrushKind::Clay => "clay",
+            BrushKind::Trim => "trim",
+            BrushKind::Polish => "polish",
             BrushKind::Pinch => "pinch",
             BrushKind::Grab => "grab",
             BrushKind::Mask => "mask",
@@ -70,6 +85,114 @@ impl std::fmt::Display for BrushKind {
     }
 }
 
+/// Number of samples in a custom falloff curve table. The table is piecewise linear, so a
+/// curve given as points evaluates to the same weight in the core, the CLI, the MCP server and
+/// the editor.
+pub const CURVE_SAMPLES: usize = 33;
+
+/// Control points allowed in one custom falloff curve.
+pub const CURVE_MAX_POINTS: usize = 16;
+
+/// Custom falloff curve: a fixed table of weights over normalised distance `t` in `[0, 1]`.
+/// Build it from control points with [`FalloffCurve::from_points`]; the points are sampled
+/// linearly into [`CURVE_SAMPLES`] values and evaluated with linear interpolation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FalloffCurve {
+    pub samples: [f32; CURVE_SAMPLES],
+}
+
+impl FalloffCurve {
+    /// Build a curve from `(x, y)` control points. Needs 2 to 16 points, strictly increasing
+    /// `x` from exactly 0 to exactly 1, and `y` in `0..=1`. An error names the bad point.
+    pub fn from_points(points: &[(f32, f32)]) -> Result<Self, String> {
+        if points.len() < 2 || points.len() > CURVE_MAX_POINTS {
+            return Err(format!(
+                "falloff curve needs 2 to {CURVE_MAX_POINTS} points, got {}",
+                points.len()
+            ));
+        }
+        for (i, &(x, y)) in points.iter().enumerate() {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(format!("falloff curve point {i} is not a finite number"));
+            }
+            if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                return Err(format!(
+                    "falloff curve point {i} ({x:.3}, {y:.3}) must be inside 0..=1 on both axes"
+                ));
+            }
+            if i > 0 && x <= points[i - 1].0 {
+                return Err(format!(
+                    "falloff curve point {i} must have a larger x than point {}",
+                    i - 1
+                ));
+            }
+        }
+        if points[0].0 != 0.0 {
+            return Err("falloff curve must start at x = 0".to_owned());
+        }
+        if points[points.len() - 1].0 != 1.0 {
+            return Err("falloff curve must end at x = 1".to_owned());
+        }
+        Ok(Self::from_points_unchecked(points))
+    }
+
+    fn from_points_unchecked(points: &[(f32, f32)]) -> Self {
+        let mut samples = [0.0f32; CURVE_SAMPLES];
+        for (i, s) in samples.iter_mut().enumerate() {
+            let x = i as f32 / (CURVE_SAMPLES - 1) as f32;
+            let mut seg = 0usize;
+            while seg + 2 < points.len() && x > points[seg + 1].0 {
+                seg += 1;
+            }
+            let (x0, y0) = points[seg];
+            let (x1, y1) = points[seg + 1];
+            let f = if x1 > x0 {
+                ((x - x0) / (x1 - x0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            *s = (y0 + (y1 - y0) * f).clamp(0.0, 1.0);
+        }
+        Self { samples }
+    }
+
+    /// Sample any weight function into the curve table.
+    pub fn from_fn(f: impl Fn(f32) -> f32) -> Self {
+        let mut samples = [0.0f32; CURVE_SAMPLES];
+        for (i, s) in samples.iter_mut().enumerate() {
+            let x = i as f32 / (CURVE_SAMPLES - 1) as f32;
+            *s = f(x).clamp(0.0, 1.0);
+        }
+        Self { samples }
+    }
+
+    /// Curve weight at normalised distance `t` (clamped to `0..=1`).
+    #[inline]
+    pub fn eval(&self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0) * (CURVE_SAMPLES - 1) as f32;
+        let i = (t.floor() as usize).min(CURVE_SAMPLES - 2);
+        let f = t - i as f32;
+        self.samples[i] + (self.samples[i + 1] - self.samples[i]) * f
+    }
+
+    /// The curve table as `(x, y)` points for display and serialisation.
+    pub fn to_points(&self) -> Vec<(f32, f32)> {
+        (0..CURVE_SAMPLES)
+            .map(|i| (i as f32 / (CURVE_SAMPLES - 1) as f32, self.samples[i]))
+            .collect()
+    }
+}
+
+impl Default for FalloffCurve {
+    /// The smooth falloff table, so a default curve equals `Falloff::Smooth`.
+    fn default() -> Self {
+        Self::from_fn(|t| {
+            let s = 1.0 - t * t;
+            s * s
+        })
+    }
+}
+
 /// Falloff curves for the brush weight over normalised distance `t` in `[0, 1]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Falloff {
@@ -77,14 +200,17 @@ pub enum Falloff {
     Linear,
     Dome,
     Sharp,
+    /// Custom curve from a [`FalloffCurve`] table (dabs use `Dab::weight`).
+    Curve,
 }
 
 impl Falloff {
-    pub const ALL: [Falloff; 4] = [
+    pub const ALL: [Falloff; 5] = [
         Falloff::Smooth,
         Falloff::Linear,
         Falloff::Dome,
         Falloff::Sharp,
+        Falloff::Curve,
     ];
 
     pub fn name(self) -> &'static str {
@@ -93,6 +219,7 @@ impl Falloff {
             Falloff::Linear => "linear",
             Falloff::Dome => "dome",
             Falloff::Sharp => "sharp",
+            Falloff::Curve => "curve",
         }
     }
 
@@ -100,11 +227,13 @@ impl Falloff {
         Falloff::ALL.iter().copied().find(|f| f.name() == s)
     }
 
+    /// Falloff weight without a custom curve. `Falloff::Curve` uses the default (smooth)
+    /// table here; dabs and mask strokes carry their own curve and call `Dab::weight`.
     #[inline]
     pub fn weight(self, t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
         match self {
-            Falloff::Smooth => {
+            Falloff::Smooth | Falloff::Curve => {
                 let s = 1.0 - t * t;
                 s * s
             }
@@ -228,6 +357,8 @@ pub struct BrushParams {
     pub radial: u32,
     /// Lazy mouse radius in world units (0 = off). The brush stays this far behind the cursor.
     pub lazy: f32,
+    /// Custom falloff table used when `falloff` is [`Falloff::Curve`].
+    pub curve: FalloffCurve,
 }
 
 impl Default for BrushParams {
@@ -243,6 +374,7 @@ impl Default for BrushParams {
             symmetry_z: false,
             radial: 1,
             lazy: 0.0,
+            curve: FalloffCurve::default(),
         }
     }
 }
@@ -268,8 +400,22 @@ pub struct Dab {
     pub radius: f32,
     pub strength: f32,
     pub falloff: Falloff,
+    /// Custom falloff table (used when `falloff` is `Falloff::Curve`).
+    pub curve: FalloffCurve,
     /// Drag delta in grid units (Grab only).
     pub delta: Vec3,
+}
+
+impl Dab {
+    /// Falloff weight at normalised distance `t`: the custom curve for `Falloff::Curve`,
+    /// otherwise the named preset.
+    #[inline]
+    pub fn weight(&self, t: f32) -> f32 {
+        match self.falloff {
+            Falloff::Curve => self.curve.eval(t),
+            other => other.weight(t),
+        }
+    }
 }
 
 /// Cached copy of the field as it was at the start of a dab. Read-only during parallel edits.
@@ -439,7 +585,7 @@ pub fn apply_dab(ctx: &mut EditCtx<'_>, dab: &Dab) {
 
         // Flatten moves the surface toward the average surface height under the brush.
         let mut flatten_offset = 0.0f32;
-        if dab.kind == BrushKind::Flatten {
+        if matches!(dab.kind, BrushKind::Flatten | BrushKind::Clay) {
             let mut sum = 0.0f64;
             let mut wsum = 0.0f64;
             for b in &targets {
@@ -453,7 +599,7 @@ pub fn apply_dab(ctx: &mut EditCtx<'_>, dab: &Dab) {
                             if d > radius {
                                 continue;
                             }
-                            let w = dab.falloff.weight(d / radius) as f64;
+                            let w = dab.weight(d / radius) as f64;
                             sum += old.point(p) as f64 * w;
                             wsum += w;
                         }
@@ -512,7 +658,7 @@ fn compute_block(
                     continue;
                 }
                 let t = d / radius;
-                let fall = dab.falloff.weight(t);
+                let fall = dab.weight(t);
                 if dab.kind == BrushKind::Grab {
                     let mask = vol.mask_at(p) as f32 / 255.0;
                     let w = fall * dab.strength * (1.0 - mask);
@@ -557,6 +703,47 @@ fn compute_block(
                         let k = (w * 0.8).clamp(0.0, 0.95);
                         f_old + (plane - f_old) * k
                     }
+                    BrushKind::Clay => {
+                        // Plane parallel to the tangent plane, shifted outward by strength; the
+                        // field is pulled toward it so the brush builds a flat layer of material.
+                        let plane = flatten_offset + (pv - center).dot(dab.normal)
+                            - radius * 0.22 * dab.strength;
+                        let k = (fall * dab.strength.abs() * 0.7 * (1.0 - mask)).clamp(0.0, 0.85);
+                        f_old + (plane - f_old) * k
+                    }
+                    BrushKind::Trim => {
+                        // Tangent plane through the brush centre: peaks above it are cut back,
+                        // negative strength fills valleys up to it.
+                        let plane = (pv - center).dot(dab.normal);
+                        let target = if dab.strength >= 0.0 {
+                            f_old.max(plane)
+                        } else {
+                            f_old.min(plane)
+                        };
+                        let k = (fall * dab.strength.abs() * 0.9 * (1.0 - mask)).clamp(0.0, 0.9);
+                        f_old + (target - f_old) * k
+                    }
+                    BrushKind::Polish => {
+                        let plane = (pv - center).dot(dab.normal);
+                        let target = if dab.strength >= 0.0 {
+                            f_old.max(plane)
+                        } else {
+                            f_old.min(plane)
+                        };
+                        let cut = f_old
+                            + (target - f_old)
+                                * (fall * dab.strength.abs() * 0.65 * (1.0 - mask))
+                                    .clamp(0.0, 0.85);
+                        let avg = (old.point([p[0] + 1, p[1], p[2]])
+                            + old.point([p[0] - 1, p[1], p[2]])
+                            + old.point([p[0], p[1] + 1, p[2]])
+                            + old.point([p[0], p[1] - 1, p[2]])
+                            + old.point([p[0], p[1], p[2] + 1])
+                            + old.point([p[0], p[1], p[2] - 1]))
+                            / 6.0;
+                        let k = (fall * 0.4 * (1.0 - mask)).clamp(0.0, 0.4);
+                        cut + (avg - cut) * k
+                    }
                     BrushKind::Pinch => {
                         let v = center - pv;
                         let vt = v - dab.normal * v.dot(dab.normal);
@@ -595,7 +782,7 @@ fn apply_mask_dab(ctx: &mut EditCtx<'_>, dab: &Dab, radius: f32, center: Vec3) {
                             if d > radius {
                                 continue;
                             }
-                            let w = dab.falloff.weight(d / radius) * strength;
+                            let w = dab.weight(d / radius) * strength;
                             if w <= 0.0 {
                                 continue;
                             }

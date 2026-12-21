@@ -497,7 +497,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 56);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 60);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);

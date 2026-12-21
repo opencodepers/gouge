@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `1.1.0` |
+| Server version | `1.2.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 56 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 60 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -93,10 +93,11 @@ Apply one brush stroke along world-space points. Points near the surface snap to
 | Argument | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `points` | array of `[x, y, z]`, required | | Non-empty |
-| `brush` | string | `draw` | `draw`, `inflate`, `smooth`, `flatten`, `pinch`, `grab`, `mask`, `unmask` |
+| `brush` | string | `draw` | `draw`, `inflate`, `smooth`, `flatten`, `clay`, `trim`, `polish`, `pinch`, `grab`, `mask`, `unmask` |
 | `radius` | number | 0.1 | World units |
 | `strength` | number | 0.5 | -1 to 1. Negative strength carves with `inflate`, `flatten`, `pinch`, `smooth` |
-| `falloff` | string | `smooth` | `smooth`, `linear`, `dome`, `sharp` |
+| `falloff` | string | `smooth` | `smooth`, `linear`, `dome`, `sharp`, `curve` (v1.2.0) |
+| `falloff_curve` | array of `[x, y]` pairs | none | Required for `falloff: "curve"` (v1.2.0): 2 to 16 points, x strictly increasing from 0 to 1 with endpoints at 0 and 1, y in 0..1; a `"x:y,x:y"` string is also accepted |
 | `spacing` | number | 0.25 | Fraction of the radius |
 | `symmetry_x` | boolean | document setting | Override X symmetry for this stroke only |
 | `symmetry_y`, `symmetry_z` | boolean | document setting | Override Y / Z symmetry for this stroke only (v1.1.0) |
@@ -223,7 +224,7 @@ Returns `{"rendered", "width", "height", "triangles", "bytes", "adapter", "view"
 
 ### `list_brushes`
 
-No arguments. Returns `{"brushes": [...], "falloffs": [...], "shapes": [...], "materials": [...]}` using the names the engine accepts.
+No arguments. Returns `{"brushes": [...], "falloffs": [...], "shapes": [...], "materials": [...]}` using the names the engine accepts. v1.2.0 lists 11 brushes (including `clay`, `trim`, `polish`) and 5 falloffs (including `curve`).
 
 
 ### Topology tools (v0.4.0)
@@ -274,6 +275,15 @@ All mutating tools autosave when the document has a path, are undoable where the
 - `create_document` takes `symmetry_y`, `symmetry_z`, `radial`; `apply_stroke` takes `symmetry_y`, `symmetry_z`, `radial` and `lazy`; see above.
 - `set_subtool_material`: `index` (integer, subtool index) and `material` (`clay`, `stone`, `terracotta`, `graphite`). Sets the material of subtool `index`; undoable. Returns the `list_subtools` object. Merged renders use each visible subtool's material.
 - `sculpt_info` adds `format_version` (6), `symmetry_y`, `symmetry_z` and `radial`; `render_viewport` adds `subtool_materials`.
+
+### v1.2.0 tools (subdivision, masks, brushes, baking)
+
+- `delete_lower_levels {}`: drop every multires level below the active one; the active level becomes the new base and the stack is renumbered. Undoable. Returns `levels` (same shape as `levels`), `undo_depth` and `triangles`.
+- `blur_mask {steps?}`: 1 to 16 box-filter passes (default 1) over the mask blocks; softens the mask. Undoable. Returns `action`, `protected_cells`, `mask_blocks`.
+- `mask_all {}`: set 255 on every surface cell of the active level. Undoable. Same mask return shape.
+- `bake_maps {out, res?, view?, maps?, ao_directions?, ao_steps?, ao_radius_voxels?, cavity_radius_voxels?}`: bake `normal.png` (world-space RGB), `ao.png` and `cavity.png` (8-bit grey) from the active level in one orthographic view (`front` default) into `out` (created when missing). `res` 16..=4096 (default 1024); `maps` is an array of `"normal" | "ao" | "cavity"` (default all three; a comma string or `"all"` is also accepted); `ao_directions` 1..=64 (default 12); `ao_steps` 1..=16 (default 6); `ao_radius_voxels` >= 0 (default 16); `cavity_radius_voxels` >= 0 (default 4). Returns `resolution`, `view`, `files` (`map`, `file`, `path`, `width`, `height`, `bytes`, `ms`), `hits`, `coverage`, `bake_ms`. Does not edit the document. See [BAKING.md](BAKING.md).
+- `apply_stroke` and `apply_stroke_spec` accept `falloff: "curve"` with `falloff_curve: [[x, y], ...]` (2 to 16 points, x strictly increasing from 0 to 1 with endpoints at 0 and 1, y in 0..1; a `"x:y,x:y"` string is also accepted). The new brush names `clay`, `trim` and `polish` are valid for `brush`; `list_brushes` returns 11 brushes. Missing `falloff_curve` for `falloff: "curve"` is an error.
+- `sculpt_info` and the tool table are otherwise unchanged. **60 tools in total**; server version `1.2.0`.
 
 ### Blockout tools (v0.6.0)
 
@@ -339,4 +349,4 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 
 ## Tests
 
-`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 56-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, v1.0.0 layer tools (add, select, strength, mute, remove, bake, errors), split counters that keep levels and attributes, remesh kept-attribute counters, retopo with and without loops, v1.1.0 symmetry subsets (X/Y/Z and radial), format v6 with lazy and radial stroke arguments, `set_subtool_material` and the merged material render, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.
+`crates/gouge-mcp/tests/protocol.rs` covers the handshake, version fallback, notifications, the 60-tool list, a full sculpt session (create, strokes, symmetry, remesh, undo, redo, export in three formats, render, save, reopen, list brushes), the v0.2.0 options (`voxel_size_mm`, `smooth`, `history`, `set_history_budget` and their error paths), v0.3.0 multires (`subdivide`, `levels`, `set_level`, `delete_higher_levels`), remesh polish and export options (`decimate`, `quads`, STL rejection), the v0.5.0 tools (colour strokes, fill, fill by group, pick, cavity mask, insert mesh, render view, colour export, save/load round trip of colour and masks), the v0.6.0 blockout tools (`list_blockout_presets`, prompt and image blockout parity with the core numbers, refine with `remesh`/`apply_stroke`/`paint_color`, one-step subtool undo, blockout errors and missing-key provider error), every error path above, v1.0.0 layer tools (add, select, strength, mute, remove, bake, errors), split counters that keep levels and attributes, remesh kept-attribute counters, retopo with and without loops, v1.1.0 symmetry subsets (X/Y/Z and radial), format v6 with lazy and radial stroke arguments, `set_subtool_material` and the merged material render, and determinism (the same script on two fresh servers gives the same triangle count and byte-identical OBJ output). `crates/gouge-cli/tests/cli.rs` also spawns the real `gouge mcp` process and checks the stdio transcript.

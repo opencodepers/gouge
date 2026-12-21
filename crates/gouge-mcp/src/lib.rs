@@ -2,13 +2,15 @@
 //!
 //! Speaks JSON-RPC 2.0 with one message per line (the MCP stdio transport). Tools mirror the
 //! headless CLI: create/open/save documents, brush strokes, remesh, symmetry, undo/redo,
-//! sculpt info, mesh export, OBJ import and viewport renders. See docs/MCP.md.
+//! sculpt info, mesh export, OBJ import, map baking and viewport renders. See docs/MCP.md.
+#![recursion_limit = "512"]
 
 use gouge_core::brush::BrushKind;
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
-    build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout, provider_blockout,
-    save_doc, BlockoutInfo, BrushParams, Falloff, Symmetry, PROMPT_PRESETS, SHAPE_NAMES,
+    bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
+    provider_blockout, save_doc, write_bake_files, BakeOptions, BakeView, BlockoutInfo,
+    BrushParams, Falloff, FalloffCurve, Symmetry, PROMPT_PRESETS, SHAPE_NAMES,
 };
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -48,6 +50,7 @@ pub fn tool_names() -> Vec<&'static str> {
         "bake_layer",
         "set_level",
         "delete_higher_levels",
+        "delete_lower_levels",
         "set_symmetry",
         "undo",
         "redo",
@@ -57,6 +60,7 @@ pub fn tool_names() -> Vec<&'static str> {
         "import_obj",
         "export_mesh",
         "render_viewport",
+        "bake_maps",
         "list_brushes",
         "retopo",
         "paint_polygroup",
@@ -66,6 +70,8 @@ pub fn tool_names() -> Vec<&'static str> {
         "mask_by_polygroup",
         "grow_mask",
         "shrink_mask",
+        "blur_mask",
+        "mask_all",
         "invert_mask",
         "clear_mask",
         "list_subtools",
@@ -143,7 +149,8 @@ pub fn tool_definitions() -> Value {
                     },
                     "radius": {"type": "number", "default": 0.1, "description": "Brush radius in world units."},
                     "strength": {"type": "number", "default": 0.5, "description": "Brush strength, -1 to 1. Negative strength carves with inflate, flatten, pinch and smooth."},
-                    "falloff": {"type": "string", "enum": falloff_enum, "default": "smooth"},
+                    "falloff": {"type": "string", "enum": falloff_enum, "default": "smooth", "description": "Falloff preset, or 'curve' to use falloff_curve."},
+                    "falloff_curve": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, "minItems": 2, "maxItems": 16, "description": "Control points [[x, y], ...] for falloff 'curve' (2 to 16 points, x strictly increasing from 0 to 1, y in 0..=1)."},
                     "spacing": {"type": "number", "default": 0.25, "description": "Dab spacing as a fraction of the radius."},
                     "symmetry_x": {"type": "boolean", "description": "Override the document X mirror for this stroke."},
                     "symmetry_y": {"type": "boolean", "description": "Override the document Y mirror for this stroke."},
@@ -203,6 +210,11 @@ pub fn tool_definitions() -> Value {
         {
             "name": "delete_higher_levels",
             "description": "Delete every multires level above the active one. The active level stays active. Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "delete_lower_levels",
+            "description": "Delete every multires level below the active one: the active level becomes the new base (level 0) and the stack is renumbered. Layers on removed levels are dropped; layers on kept levels move down with them. Undoable.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
@@ -360,6 +372,24 @@ pub fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "bake_maps",
+            "description": "Bake maps from the active level as PNG files in `out`: world-space normal (`normal.png`, RGB = n*0.5+0.5), ambient occlusion (`ao.png`, grey) and cavity (`cavity.png`, grey; convex ridges bright, concave cavities dark). Orthographic projection in one view; the sculpt has no UVs. Rows run in parallel; deterministic for a fixed thread count and volume. Returns per-file paths and sizes, hit pixels, coverage and bake time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "out": {"type": "string", "description": "Output directory (created when missing)."},
+                    "res": {"type": "integer", "minimum": 16, "maximum": 4096, "default": 1024, "description": "Square output size in pixels."},
+                    "view": {"type": "string", "enum": ["front", "back", "right", "left", "top", "bottom"], "default": "front"},
+                    "maps": {"type": "array", "items": {"type": "string", "enum": ["normal", "ao", "cavity"]}, "description": "Maps to bake (default: all three)."},
+                    "ao_directions": {"type": "integer", "minimum": 1, "maximum": 64, "default": 12},
+                    "ao_steps": {"type": "integer", "minimum": 1, "maximum": 16, "default": 6},
+                    "ao_radius_voxels": {"type": "number", "minimum": 0, "default": 16},
+                    "cavity_radius_voxels": {"type": "number", "minimum": 0, "default": 4}
+                },
+                "required": ["out"]
+            }
+        },
+        {
             "name": "list_brushes",
             "description": "List the available brushes, falloff curves and starter shape names.",
             "inputSchema": {"type": "object", "properties": {}}
@@ -436,6 +466,16 @@ pub fn tool_definitions() -> Value {
             "name": "shrink_mask",
             "description": "Shrink the protection mask by cell layers. Undoable.",
             "inputSchema": {"type": "object", "properties": {"steps": {"type": "integer", "minimum": 1, "default": 1}}}
+        },
+        {
+            "name": "blur_mask",
+            "description": "Blur the protection mask with `steps` passes of a 6-neighbour box filter (1 to 16). The mask becomes soft (0..255), so brushes fade across its edge. Undoable.",
+            "inputSchema": {"type": "object", "properties": {"steps": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1}}}
+        },
+        {
+            "name": "mask_all",
+            "description": "Mask every surface cell of the active level (255). Undoable.",
+            "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "invert_mask",
@@ -863,6 +903,16 @@ impl Server {
                 Ok(json!({
                     "levels": info,
                     "undo_depth": self.doc.as_ref().unwrap().undo_depth()
+                }))
+            }
+            "delete_lower_levels" => {
+                let info = self.doc()?.delete_lower_levels()?;
+                self.autosave()?;
+                Ok(json!({
+                    "levels": info,
+                    "undo_depth": self.doc.as_ref().unwrap().undo_depth(),
+                    "triangles": gouge_mesh::extract_mesh(&self.doc.as_ref().unwrap().volume)
+                        .triangle_count()
                 }))
             }
             "layers" => {
@@ -1316,6 +1366,19 @@ impl Server {
                 self.autosave()?;
                 Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
             }
+            "blur_mask" => {
+                let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let doc = self.doc()?;
+                let stats = doc.blur_mask(steps)?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
+            "mask_all" => {
+                let doc = self.doc()?;
+                let stats = doc.mask_all()?;
+                self.autosave()?;
+                Ok(serde_json::to_value(stats).map_err(|e| e.to_string())?)
+            }
             "invert_mask" => {
                 let doc = self.doc()?;
                 let stats = doc.invert_mask()?;
@@ -1713,6 +1776,102 @@ impl Server {
                 "default_provider_url": gouge_core::provider::STABILITY_URL,
                 "offline_default": true
             })),
+            "bake_maps" => {
+                let out = req_str(args, "out")?;
+                let view_name = args.get("view").and_then(Value::as_str).unwrap_or("front");
+                let view = BakeView::parse(view_name)
+                    .ok_or_else(|| format!("unknown view '{view_name}'"))?;
+                let mut opts = BakeOptions {
+                    resolution: args.get("res").and_then(Value::as_u64).unwrap_or(1024) as u32,
+                    view,
+                    normal: false,
+                    ao: false,
+                    cavity: false,
+                    ao_directions: args
+                        .get("ao_directions")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(12) as u32,
+                    ao_steps: args.get("ao_steps").and_then(Value::as_u64).unwrap_or(6) as u32,
+                    ao_radius_voxels: args
+                        .get("ao_radius_voxels")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(16.0) as f32,
+                    cavity_radius_voxels: args
+                        .get("cavity_radius_voxels")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(4.0) as f32,
+                };
+                match args.get("maps") {
+                    None | Some(Value::Null) => {
+                        opts.normal = true;
+                        opts.ao = true;
+                        opts.cavity = true;
+                    }
+                    Some(Value::Array(items)) => {
+                        for it in items {
+                            match it.as_str() {
+                                Some("normal") => opts.normal = true,
+                                Some("ao") => opts.ao = true,
+                                Some("cavity") => opts.cavity = true,
+                                Some(other) => {
+                                    return Err(format!(
+                                        "unknown map '{other}' (expected normal, ao or cavity)"
+                                    ))
+                                }
+                                None => return Err("maps must be strings".to_owned()),
+                            }
+                        }
+                    }
+                    Some(Value::String(s)) => {
+                        for name in s.split(',') {
+                            match name.trim() {
+                                "normal" => opts.normal = true,
+                                "ao" => opts.ao = true,
+                                "cavity" => opts.cavity = true,
+                                "all" => {
+                                    opts.normal = true;
+                                    opts.ao = true;
+                                    opts.cavity = true;
+                                }
+                                "" => {}
+                                other => {
+                                    return Err(format!(
+                                        "unknown map '{other}' (expected normal, ao or cavity)"
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => return Err("maps must be an array of names".to_owned()),
+                }
+                let doc = self.doc()?;
+                let result = bake_maps(&doc.volume, &opts, &|_| {})?;
+                let paths = write_bake_files(Path::new(&out), &result)?;
+                let files: Vec<Value> = result
+                    .files
+                    .iter()
+                    .zip(paths.iter())
+                    .map(|(f, p)| {
+                        json!({
+                            "map": f.map,
+                            "file": f.file_name,
+                            "path": p.display().to_string(),
+                            "width": f.width,
+                            "height": f.height,
+                            "bytes": f.bytes,
+                            "ms": result.ms
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "resolution": result.resolution,
+                    "view": result.view,
+                    "files": files,
+                    "hits": result.hits,
+                    "coverage": result.coverage,
+                    "bake_ms": result.ms
+                }))
+            }
             "list_brushes" => Ok(json!({
                 "brushes": BrushKind::ALL.iter().map(|b| b.name()).collect::<Vec<_>>(),
                 "falloffs": Falloff::ALL.iter().map(|f| f.name()).collect::<Vec<_>>(),
@@ -2021,6 +2180,53 @@ fn stroke_points(args: &Value) -> Result<Vec<glam::Vec3>, String> {
     Ok(out)
 }
 
+fn stroke_curve(args: &Value) -> Result<FalloffCurve, String> {
+    match args.get("falloff_curve") {
+        None | Some(Value::Null) => Ok(FalloffCurve::default()),
+        Some(Value::String(s)) => {
+            let mut pts = Vec::new();
+            for (i, part) in s.split(',').enumerate() {
+                let (xs, ys) = part
+                    .trim()
+                    .split_once(':')
+                    .ok_or_else(|| format!("falloff curve point {} must be written x:y", i + 1))?;
+                let x: f32 = xs
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("falloff curve point {} has an invalid x", i + 1))?;
+                let y: f32 = ys
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("falloff curve point {} has an invalid y", i + 1))?;
+                pts.push((x, y));
+            }
+            FalloffCurve::from_points(&pts)
+        }
+        Some(Value::Array(items)) => {
+            let mut pts = Vec::with_capacity(items.len());
+            for (i, it) in items.iter().enumerate() {
+                let pair = it
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| format!("falloff curve point {} must be [x, y]", i + 1))?;
+                let x = pair[0]
+                    .as_f64()
+                    .ok_or_else(|| format!("falloff curve point {} x must be a number", i + 1))?
+                    as f32;
+                let y = pair[1]
+                    .as_f64()
+                    .ok_or_else(|| format!("falloff curve point {} y must be a number", i + 1))?
+                    as f32;
+                pts.push((x, y));
+            }
+            FalloffCurve::from_points(&pts)
+        }
+        Some(_) => Err(
+            "`falloff_curve` must be an array of [x, y] pairs or a string \"x:y,...\"".to_owned(),
+        ),
+    }
+}
+
 fn stroke_params(args: &Value, doc_symmetry: Symmetry) -> Result<BrushParams, String> {
     let brush_name = args.get("brush").and_then(Value::as_str).unwrap_or("draw");
     let kind =
@@ -2031,6 +2237,12 @@ fn stroke_params(args: &Value, doc_symmetry: Symmetry) -> Result<BrushParams, St
         .unwrap_or("smooth");
     let falloff =
         Falloff::parse(falloff_name).ok_or_else(|| format!("unknown falloff '{falloff_name}'"))?;
+    if falloff == Falloff::Curve && args.get("falloff_curve").is_none_or(Value::is_null) {
+        return Err(
+            "falloff 'curve' needs `falloff_curve`: [[x, y], ...] (2 to 16 points)".to_owned(),
+        );
+    }
+    let curve = stroke_curve(args)?;
     Ok(BrushParams {
         kind,
         radius: args.get("radius").and_then(Value::as_f64).unwrap_or(0.1) as f32,
@@ -2059,6 +2271,7 @@ fn stroke_params(args: &Value, doc_symmetry: Symmetry) -> Result<BrushParams, St
             .and_then(Value::as_f64)
             .unwrap_or(0.0)
             .max(0.0) as f32,
+        curve,
     })
 }
 

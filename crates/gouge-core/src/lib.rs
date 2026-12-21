@@ -4,6 +4,7 @@
 //! the surface. Brushes edit the field directly, remesh resamples it onto a new resolution, and
 //! `gouge-mesh` extracts the triangle surface with dual contouring.
 
+pub mod bake;
 pub mod blockout;
 pub mod brush;
 pub mod doc;
@@ -16,11 +17,12 @@ pub mod threads;
 pub mod volume;
 pub mod voxelize;
 
+pub use bake::{bake_maps, write_bake_files, BakeFile, BakeOptions, BakeResult, BakeView};
 pub use blockout::{
     decode_blockout_image, image_blockout, load_blockout_image, preset_names, prompt_blockout,
     tight_solid_bounds, BlockoutImage, BlockoutInfo, PROMPT_PRESETS,
 };
-pub use brush::{BrushKind, BrushParams, Falloff, Symmetry};
+pub use brush::{BrushKind, BrushParams, Falloff, FalloffCurve, Symmetry};
 pub use doc::{
     union_volumes, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats, MergeStats,
     RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession, StrokeSpec, StrokeStats,

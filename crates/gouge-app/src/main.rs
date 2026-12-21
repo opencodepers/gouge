@@ -15,6 +15,8 @@ struct Args {
     smoke_test: bool,
     view: Option<String>,
     tab: Option<String>,
+    curve: bool,
+    bake: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -28,6 +30,8 @@ fn parse_args() -> Result<Args, String> {
         smoke_test: false,
         view: None,
         tab: None,
+        curve: false,
+        bake: None,
     };
     let mut items = std::env::args().skip(1);
     while let Some(item) = items.next() {
@@ -42,6 +46,8 @@ fn parse_args() -> Result<Args, String> {
             "--screenshot" => args.screenshot = Some(PathBuf::from(next("--screenshot")?)),
             "--view" => args.view = Some(next("--view")?),
             "--tab" => args.tab = Some(next("--tab")?),
+            "--curve" => args.curve = true,
+            "--bake" => args.bake = Some(PathBuf::from(next("--bake")?)),
             "--social-card" => args.social_card = true,
             "--smoke-test" => args.smoke_test = true,
             "--width" => {
@@ -80,6 +86,8 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --social-card     With --screenshot, render the brand social card\n\
   --view MODE       Initial viewport view: clay, painted, mask or polygroup\n\
   --tab NAME        Initial inspector tab: sculpt, paint, topology, subtools or export\n\
+  --curve           With --screenshot, open the custom falloff curve editor (Sculpt tab)\n\
+  --bake DIR        With --screenshot, bake the maps into DIR first (Export tab)\n\
   --smoke-test      Open the windowed editor, hold the window for 6 seconds, then close (for CI)\n\
   --width N         Screenshot width (default 1440)\n\
   --height N        Screenshot height (default 900)\n  --version         Print the version",
@@ -105,6 +113,8 @@ fn main() -> ExitCode {
             social_card: args.social_card,
             view: args.view.clone(),
             tab: args.tab.clone(),
+            curve: args.curve,
+            bake: args.bake.clone(),
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,

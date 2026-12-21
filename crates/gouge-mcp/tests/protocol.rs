@@ -681,7 +681,7 @@ fn v04_topology_tools_cover_retopo_polygroups_masks_and_subtools() {
             "tools/list must include {tool}"
         );
     }
-    assert_eq!(names.len(), 56);
+    assert_eq!(names.len(), 60);
 
     call_ok(
         &mut s,

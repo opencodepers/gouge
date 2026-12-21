@@ -1,0 +1,663 @@
+//! Bake maps from a sculpt volume: world-space normal, ambient occlusion and cavity.
+//!
+//! The sculpt has no UVs, so each map is an orthographic projection of the active level in one
+//! of six axis-aligned views. For every output pixel a ray is traced against the signed distance
+//! field (sphere tracing on the sparse volume, started at the bounding box entry), the hit point
+//! is refined with one Newton step, and the map value is computed there from the field:
+//!
+//! - `normal.png`: world-space surface normal, encoded `n * 0.5 + 0.5` into RGB.
+//! - `ao.png`: ambient occlusion, 8-bit grey. Rays over the hemisphere around the normal are
+//!   tested against the field; 255 is fully open, 0 is fully occluded.
+//! - `cavity.png`: 8-bit grey from the Laplacian of the field at the hit point, normalised by
+//!   the sample radius. Flat is 128, convex ridges are brighter and concave cavities are darker.
+//!
+//! Rows are independent, so they are split across worker threads (`crate::threads`). Every
+//! pixel is a pure function of the volume and the options, so the maps are bit-identical for
+//! one thread and for many.
+
+use crate::threads;
+use crate::volume::{block_of, li, local_of, BCoord, Block, Volume, BAND};
+use glam::Vec3;
+use serde::Serialize;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+/// Map names in output order.
+pub const MAP_NAMES: [&str; 3] = ["normal", "ao", "cavity"];
+
+/// View names in the order used by the CLI, MCP and editor selectors.
+pub const VIEW_NAMES: [&str; 6] = ["front", "back", "right", "left", "top", "bottom"];
+
+/// Smallest and largest bake resolution (pixels per side).
+pub const MIN_RESOLUTION: u32 = 16;
+pub const MAX_RESOLUTION: u32 = 4096;
+
+/// Orthographic view direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BakeView {
+    /// Camera looks along -Z, up is +Y.
+    Front,
+    /// Camera looks along +Z, up is +Y.
+    Back,
+    /// Camera on +X looks along -X, up is +Y.
+    Right,
+    /// Camera on -X looks along +X, up is +Y.
+    Left,
+    /// Camera on +Y looks along -Y.
+    Top,
+    /// Camera on -Y looks along +Y.
+    Bottom,
+}
+
+impl BakeView {
+    pub fn name(self) -> &'static str {
+        match self {
+            BakeView::Front => "front",
+            BakeView::Back => "back",
+            BakeView::Right => "right",
+            BakeView::Left => "left",
+            BakeView::Top => "top",
+            BakeView::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<BakeView> {
+        VIEW_NAMES.iter().position(|n| *n == s).map(|i| {
+            [
+                BakeView::Front,
+                BakeView::Back,
+                BakeView::Right,
+                BakeView::Left,
+                BakeView::Top,
+                BakeView::Bottom,
+            ][i]
+        })
+    }
+
+    /// Ray direction (into the screen) and screen-up vector.
+    pub fn basis(self) -> (Vec3, Vec3) {
+        match self {
+            BakeView::Front => (Vec3::new(0.0, 0.0, -1.0), Vec3::Y),
+            BakeView::Back => (Vec3::new(0.0, 0.0, 1.0), Vec3::Y),
+            BakeView::Right => (Vec3::new(-1.0, 0.0, 0.0), Vec3::Y),
+            BakeView::Left => (Vec3::new(1.0, 0.0, 0.0), Vec3::Y),
+            BakeView::Top => (Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, -1.0)),
+            BakeView::Bottom => (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        }
+    }
+}
+
+impl std::fmt::Display for BakeView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Bake settings.
+#[derive(Clone, Debug)]
+pub struct BakeOptions {
+    /// Square output size in pixels (16 to 4096).
+    pub resolution: u32,
+    pub view: BakeView,
+    pub normal: bool,
+    pub ao: bool,
+    pub cavity: bool,
+    /// Hemisphere directions sampled for ambient occlusion (1 to 64).
+    pub ao_directions: u32,
+    /// Distance samples along each AO direction (1 to 16).
+    pub ao_steps: u32,
+    /// AO trace length in voxels of the active level.
+    pub ao_radius_voxels: f32,
+    /// Sphere radius of the cavity Laplacian, in voxels.
+    pub cavity_radius_voxels: f32,
+}
+
+impl Default for BakeOptions {
+    fn default() -> Self {
+        Self {
+            resolution: 1024,
+            view: BakeView::Front,
+            normal: true,
+            ao: true,
+            cavity: true,
+            ao_directions: 12,
+            ao_steps: 6,
+            ao_radius_voxels: 16.0,
+            cavity_radius_voxels: 4.0,
+        }
+    }
+}
+
+impl BakeOptions {
+    /// True when no map is selected.
+    pub fn no_maps(&self) -> bool {
+        !self.normal && !self.ao && !self.cavity
+    }
+
+    /// Validate the options against the supported ranges.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&self.resolution) {
+            return Err(format!(
+                "bake resolution {} is outside {MIN_RESOLUTION}..={MAX_RESOLUTION}",
+                self.resolution
+            ));
+        }
+        if self.no_maps() {
+            return Err("no maps selected: enable at least one of normal, ao, cavity".to_owned());
+        }
+        if !(1..=64).contains(&self.ao_directions) {
+            return Err("ao_directions must be in 1..=64".to_owned());
+        }
+        if !(1..=16).contains(&self.ao_steps) {
+            return Err("ao_steps must be in 1..=16".to_owned());
+        }
+        if !(self.ao_radius_voxels.is_finite() && self.ao_radius_voxels > 0.0) {
+            return Err("ao_radius_voxels must be positive".to_owned());
+        }
+        if !(self.cavity_radius_voxels.is_finite() && self.cavity_radius_voxels > 0.0) {
+            return Err("cavity_radius_voxels must be positive".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// One baked PNG file.
+#[derive(Clone, Debug, Serialize)]
+pub struct BakeFile {
+    pub map: String,
+    pub file_name: String,
+    pub width: u32,
+    pub height: u32,
+    /// PNG size in bytes.
+    pub bytes: u64,
+    /// PNG file contents (not part of the JSON output).
+    #[serde(skip)]
+    pub png: Vec<u8>,
+}
+
+/// Result of one bake.
+#[derive(Clone, Debug, Serialize)]
+pub struct BakeResult {
+    pub resolution: u32,
+    pub view: String,
+    pub files: Vec<BakeFile>,
+    /// Pixels that hit the surface.
+    pub hits: u64,
+    /// Fraction of pixels that hit the surface (0..1).
+    pub coverage: f32,
+    /// Wall time of the bake in milliseconds (excluding file writes).
+    pub ms: f64,
+}
+
+/// Write the baked PNG files into `out_dir`, creating the directory when needed. Returns the
+/// paths written, in map order.
+pub fn write_bake_files(out_dir: &Path, result: &BakeResult) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create output directory {}: {e}", out_dir.display()))?;
+    let mut out = Vec::with_capacity(result.files.len());
+    for f in &result.files {
+        let path = out_dir.join(&f.file_name);
+        std::fs::write(&path, &f.png)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        out.push(path);
+    }
+    Ok(out)
+}
+
+fn encode_png(width: u32, height: u32, gray: bool, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(Cursor::new(&mut out), width, height);
+        enc.set_color(if gray {
+            png::ColorType::Grayscale
+        } else {
+            png::ColorType::Rgb
+        });
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| format!("PNG header error: {e}"))?;
+        writer
+            .write_image_data(data)
+            .map_err(|e| format!("PNG write error: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// Per-pixel cached field sampler: rays and AO directions touch the same few blocks many
+/// times, so a small direct cache of blocks removes most of the hash lookups.
+struct Sampler<'a> {
+    vol: &'a Volume,
+    cache: Vec<(BCoord, Block)>,
+    voxel: f32,
+    res: f32,
+}
+
+impl<'a> Sampler<'a> {
+    fn new(vol: &'a Volume) -> Self {
+        Self {
+            vol,
+            cache: Vec::with_capacity(16),
+            voxel: vol.voxel_size(),
+            res: vol.res,
+        }
+    }
+
+    #[inline]
+    fn point(&mut self, p: [i32; 3]) -> f32 {
+        let b = block_of(p);
+        let mut slot = None;
+        for (i, (c, _)) in self.cache.iter().enumerate() {
+            if *c == b {
+                slot = Some(i);
+                break;
+            }
+        }
+        let i = match slot {
+            Some(i) => i,
+            None => {
+                let block = self.vol.block_at(b);
+                if self.cache.len() >= 32 {
+                    self.cache.swap_remove(0);
+                }
+                self.cache.push((b, block));
+                self.cache.len() - 1
+            }
+        };
+        match &self.cache[i].1 {
+            Block::Active(d) => {
+                let l = local_of(p);
+                d[li(l[0], l[1], l[2])]
+            }
+            Block::Solid => -BAND,
+            Block::Empty => BAND,
+        }
+    }
+
+    #[inline]
+    fn sample_grid(&mut self, g: Vec3) -> f32 {
+        let x0 = g.x.floor();
+        let y0 = g.y.floor();
+        let z0 = g.z.floor();
+        let fx = g.x - x0;
+        let fy = g.y - y0;
+        let fz = g.z - z0;
+        let (xi, yi, zi) = (x0 as i32, y0 as i32, z0 as i32);
+        let mut c = [0.0f32; 8];
+        for dz in 0..2 {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    c[(dx + 2 * (dy + 2 * dz)) as usize] = self.point([xi + dx, yi + dy, zi + dz]);
+                }
+            }
+        }
+        let c00 = c[0] + (c[1] - c[0]) * fx;
+        let c10 = c[2] + (c[3] - c[2]) * fx;
+        let c01 = c[4] + (c[5] - c[4]) * fx;
+        let c11 = c[6] + (c[7] - c[6]) * fx;
+        let c0 = c00 + (c10 - c00) * fy;
+        let c1 = c01 + (c11 - c01) * fy;
+        c0 + (c1 - c0) * fz
+    }
+
+    /// Signed distance at a world position, in world units.
+    #[inline]
+    fn sample_world(&mut self, w: Vec3) -> f32 {
+        self.sample_grid((w - self.vol.origin) * self.res) * self.voxel
+    }
+
+    /// Gradient at a world position in world units (central differences on the world grid).
+    #[inline]
+    fn gradient_world(&mut self, w: Vec3) -> Vec3 {
+        let h = self.voxel;
+        let dx = self.sample_world(w + Vec3::X * h) - self.sample_world(w - Vec3::X * h);
+        let dy = self.sample_world(w + Vec3::Y * h) - self.sample_world(w - Vec3::Y * h);
+        let dz = self.sample_world(w + Vec3::Z * h) - self.sample_world(w - Vec3::Z * h);
+        Vec3::new(dx, dy, dz) / (2.0 * h)
+    }
+}
+
+/// Ray-box entry distance for an axis-aligned box; `None` when the ray misses.
+fn ray_box(origin: Vec3, dir: Vec3, lo: Vec3, hi: Vec3) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = f32::INFINITY;
+    for a in 0..3 {
+        let o = origin[a];
+        let d = dir[a];
+        if d.abs() < 1e-12 {
+            if o < lo[a] || o > hi[a] {
+                return None;
+            }
+        } else {
+            let mut t0 = (lo[a] - o) / d;
+            let mut t1 = (hi[a] - o) / d;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+/// Normalised 8-bit quantisation.
+#[inline]
+fn q8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Triangle-wave interleave to decorrelate quantisation: deterministic per pixel.
+#[inline]
+fn dither(x: u32, y: u32) -> f32 {
+    let h = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B);
+    let h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+    ((h >> 8) & 0xFF) as f32 / 255.0 - 0.5
+}
+
+/// Bake the selected maps from `vol`. `progress` is called with a value in `0..=1` as rows
+/// finish and may be called from worker threads.
+pub fn bake_maps(
+    vol: &Volume,
+    opts: &BakeOptions,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<BakeResult, String> {
+    opts.validate()?;
+    let (lo, hi) = vol
+        .bounds()
+        .ok_or_else(|| "cannot bake: the active level has no surface".to_owned())?;
+    let res = opts.resolution;
+    let voxel = vol.voxel_size();
+    let (dir, up) = opts.view.basis();
+    let right = dir.cross(up).normalize();
+    let center = (lo + hi) * 0.5;
+    let diag = (hi - lo).length();
+    // Screen extents: project the eight bounding-box corners on the view axes.
+    let mut u_min = f32::INFINITY;
+    let mut u_max = f32::NEG_INFINITY;
+    let mut v_min = f32::INFINITY;
+    let mut v_max = f32::NEG_INFINITY;
+    for i in 0..8 {
+        let c = Vec3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        let r = c - center;
+        let u = r.dot(right);
+        let v = r.dot(up);
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    let span = (u_max - u_min).max(v_max - v_min).max(voxel * 4.0) * 1.04;
+    let uc = (u_min + u_max) * 0.5;
+    let vc = (v_min + v_max) * 0.5;
+    // Ray box: the allocated band plus two voxels of margin.
+    let pad = Vec3::splat(voxel * 2.5);
+    let (blo, bhi) = (lo - pad, hi + pad);
+    let start_dist = diag * 0.5 + span * 0.75 + voxel * 4.0;
+
+    // Light directions over the hemisphere around the normal: golden-angle spiral, from near
+    // the normal to near the horizon.
+    let n_dirs = opts.ao_directions as usize;
+    let n_steps = opts.ao_steps as usize;
+    let ao_r = opts.ao_radius_voxels * voxel;
+    let cav_r = opts.cavity_radius_voxels * voxel;
+    let hit_eps = voxel * 0.35;
+    let t_max = start_dist * 2.0 + span;
+    let want_n = opts.normal;
+    let want_a = opts.ao;
+    let want_c = opts.cavity;
+
+    progress(0.0);
+    let start = Instant::now();
+    let rows: Vec<u32> = (0..res).collect();
+    let done = AtomicUsize::new(0);
+    struct RowOut {
+        normal: Vec<u8>,
+        ao: Vec<u8>,
+        cavity: Vec<u8>,
+        hits: u64,
+    }
+    let results: Vec<RowOut> = threads::map_chunks(&rows, |chunk| {
+        let mut out = Vec::with_capacity(chunk.len());
+        let mut axis = [Vec3::ZERO; 6];
+        for (a, ax) in axis.iter_mut().enumerate() {
+            *ax = match a {
+                0 => Vec3::X,
+                1 => Vec3::NEG_X,
+                2 => Vec3::Y,
+                3 => Vec3::NEG_Y,
+                4 => Vec3::Z,
+                _ => Vec3::NEG_Z,
+            };
+        }
+        for &iy in chunk {
+            let mut n_row = if want_n {
+                Vec::with_capacity(res as usize * 3)
+            } else {
+                Vec::new()
+            };
+            let mut a_row = if want_a {
+                Vec::with_capacity(res as usize)
+            } else {
+                Vec::new()
+            };
+            let mut c_row = if want_c {
+                Vec::with_capacity(res as usize)
+            } else {
+                Vec::new()
+            };
+            let mut hits = 0u64;
+            let mut samp = Sampler::new(vol);
+            let v = 0.5 - (iy as f32 + 0.5) / res as f32;
+            for ix in 0..res {
+                let u = (ix as f32 + 0.5) / res as f32 - 0.5;
+                let screen = center + right * (uc + u * span) + up * (vc + v * span);
+                let origin = screen - dir * start_dist;
+                let dith = dither(ix, iy);
+                samp.cache.clear();
+                let mut hit: Option<(Vec3, Vec3)> = None;
+                if let Some(t0) = ray_box(origin, dir, blo, bhi) {
+                    let mut t = t0;
+                    for _ in 0..768 {
+                        if t > t_max {
+                            break;
+                        }
+                        let p = origin + dir * t;
+                        let f = samp.sample_world(p);
+                        if !f.is_finite() {
+                            break;
+                        }
+                        if f < hit_eps {
+                            // One Newton step onto the zero level set, then the normal there.
+                            let g = samp.gradient_world(p);
+                            let gl = g.length();
+                            if gl > 1e-6 {
+                                let n = g / gl;
+                                let step = (f / gl).clamp(-voxel * 2.0, voxel * 2.0);
+                                let ph = p - n * step;
+                                hit = Some((ph, n));
+                            } else {
+                                hit = Some((p, -dir));
+                            }
+                            break;
+                        }
+                        // Outside the stored band the field is clamped at BAND, so a
+                        // longer step is safe there; near the surface march finely.
+                        let far = f >= BAND * voxel * 0.9;
+                        t += if far {
+                            (f * 1.8).max(voxel * 2.0)
+                        } else {
+                            (f * 0.85).max(voxel * 0.25)
+                        };
+                    }
+                }
+                match hit {
+                    Some((p, n)) => {
+                        hits += 1;
+                        if want_n {
+                            n_row.push(q8(n.x * 0.5 + 0.5));
+                            n_row.push(q8(n.y * 0.5 + 0.5));
+                            n_row.push(q8(n.z * 0.5 + 0.5));
+                        }
+                        if want_a {
+                            // Tangent basis around the hit normal.
+                            let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                            let t1 = n.cross(helper).normalize_or_zero();
+                            let t2 = n.cross(t1);
+                            let start = p + n * (voxel * 0.5);
+                            let mut acc = 0.0f32;
+                            let mut wsum = 0.0f32;
+                            for k in 0..n_dirs {
+                                let z = 0.12 + 0.86 * (k as f32 + 0.5) / n_dirs as f32;
+                                let r = (1.0 - z * z).max(0.0).sqrt();
+                                let phi = k as f32 * 2.399_963_2;
+                                let (sp, cp) = phi.sin_cos();
+                                let ld = t1 * (cp * r) + t2 * (sp * r) + n * z;
+                                let mut h = voxel * 1.6;
+                                for _ in 0..n_steps {
+                                    if h > ao_r {
+                                        break;
+                                    }
+                                    let w = 1.0 - 0.5 * (h / ao_r);
+                                    let d = samp.sample_world(start + ld * h);
+                                    // A ray at elevation `z` above the surface reaches a
+                                    // surface at height `d` after `d / z` along the ray.
+                                    // Outside the stored band the field saturates at +BAND
+                                    // (far outside the solid: open sky) or -BAND (deep
+                                    // inside: fully blocked).
+                                    let edge = BAND * voxel * 0.9;
+                                    let blocked = if d >= edge {
+                                        0.0
+                                    } else if d <= -edge {
+                                        1.0
+                                    } else {
+                                        let along = d / z.max(0.05);
+                                        ((h - along) / h).clamp(0.0, 1.0)
+                                    };
+                                    acc += blocked * w;
+                                    wsum += w;
+                                    h *= 1.65;
+                                }
+                            }
+                            let ao = if wsum > 0.0 { 1.0 - acc / wsum } else { 1.0 };
+                            a_row.push(q8(ao + dith * 0.5 / 255.0));
+                        }
+                        if want_c {
+                            // Laplacian of the field at the hit point over the six axis
+                            // directions: positive on convex ridges, negative in cavities.
+                            let f0 = samp.sample_world(p);
+                            let mut sum = 0.0f32;
+                            for ax in &axis {
+                                sum += samp.sample_world(p + *ax * cav_r)
+                                    + samp.sample_world(p - *ax * cav_r);
+                            }
+                            let lap = (sum - 6.0 * f0) / (6.0 * cav_r);
+                            let v = 0.5 + 0.5 * lap * 6.0;
+                            c_row.push(q8(v + dith * 0.5 / 255.0));
+                        }
+                    }
+                    None => {
+                        if want_n {
+                            n_row.extend_from_slice(&[0, 0, 0]);
+                        }
+                        if want_a {
+                            a_row.push(0);
+                        }
+                        if want_c {
+                            c_row.push(0);
+                        }
+                    }
+                }
+            }
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            progress((d as f32 / res as f32).clamp(0.0, 1.0));
+            out.push(RowOut {
+                normal: n_row,
+                ao: a_row,
+                cavity: c_row,
+                hits,
+            });
+        }
+        out
+    });
+
+    let mut normal_buf = Vec::new();
+    let mut ao_buf = Vec::new();
+    let mut cav_buf = Vec::new();
+    let mut hits = 0u64;
+    for row in results {
+        normal_buf.extend_from_slice(&row.normal);
+        ao_buf.extend_from_slice(&row.ao);
+        cav_buf.extend_from_slice(&row.cavity);
+        hits += row.hits;
+    }
+    let mut files = Vec::new();
+    if want_n {
+        let png = encode_png(res, res, false, &normal_buf)?;
+        files.push(BakeFile {
+            map: "normal".to_owned(),
+            file_name: "normal.png".to_owned(),
+            width: res,
+            height: res,
+            bytes: png.len() as u64,
+            png,
+        });
+    }
+    if want_a {
+        let png = encode_png(res, res, true, &ao_buf)?;
+        files.push(BakeFile {
+            map: "ao".to_owned(),
+            file_name: "ao.png".to_owned(),
+            width: res,
+            height: res,
+            bytes: png.len() as u64,
+            png,
+        });
+    }
+    if want_c {
+        let png = encode_png(res, res, true, &cav_buf)?;
+        files.push(BakeFile {
+            map: "cavity".to_owned(),
+            file_name: "cavity.png".to_owned(),
+            width: res,
+            height: res,
+            bytes: png.len() as u64,
+            png,
+        });
+    }
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok(BakeResult {
+        resolution: res,
+        view: opts.view.name().to_owned(),
+        files,
+        hits,
+        coverage: hits as f32 / (res as f32 * res as f32),
+        ms,
+    })
+}
+
+/// Decode a baked PNG back into `(width, height, gray, samples)`. Used by tests and tools to
+/// check a map without another image decoder.
+pub fn decode_png_map(png: &[u8]) -> Result<(u32, u32, bool, Vec<u8>), String> {
+    let decoder = png::Decoder::new(Cursor::new(png));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("PNG decode error: {e}"))?;
+    let info = reader.info().clone();
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("PNG frame error: {e}"))?;
+    let data = buf[..frame.buffer_size()].to_vec();
+    let gray = matches!(info.color_type, png::ColorType::Grayscale);
+    Ok((info.width, info.height, gray, data))
+}

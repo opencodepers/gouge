@@ -5,8 +5,9 @@ use glam::Vec3;
 use gouge_core::brush::BrushKind;
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
-    build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout, provider_blockout,
-    save_doc, voxelize_mesh, BlockoutInfo, BrushParams, Falloff, Volume, SHAPE_NAMES,
+    bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
+    provider_blockout, save_doc, voxelize_mesh, write_bake_files, BakeOptions, BakeView,
+    BlockoutInfo, BrushParams, Falloff, FalloffCurve, Volume, SHAPE_NAMES,
 };
 use gouge_mesh::{Mesh, RetopoOptions};
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -49,6 +50,8 @@ enum Commands {
     SetLevel(SetLevelArgs),
     /// Delete every multires level above the active one
     DeleteHigher(LevelReadArgs),
+    /// Delete every multires level below the active one (the active level becomes the base)
+    DeleteLower(LevelReadArgs),
     /// Show or change mirror symmetry planes and radial symmetry copies
     Symmetry(SymmetryArgs),
     /// List the morph layers of the active subtool
@@ -99,6 +102,10 @@ enum Commands {
     MaskGrow(StepsArgs),
     /// Shrink the protection mask by cell layers
     MaskShrink(StepsArgs),
+    /// Blur the protection mask with a 6-neighbour box filter (soft edges)
+    MaskBlur(StepsArgs),
+    /// Mask every surface cell of the active level
+    MaskAll(JsonPathArgs),
     /// Invert the protection mask
     MaskInvert(JsonPathArgs),
     /// Remove every mask block
@@ -125,6 +132,8 @@ enum Commands {
     Export(ExportArgs),
     /// Render the sculpt to a PNG with the wgpu viewport renderer
     Render(RenderArgs),
+    /// Bake normal, ambient occlusion and cavity maps (PNG) from the active level
+    Bake(BakeArgs),
     /// Run a JSON batch script of steps in one process
     Batch(BatchArgs),
     /// Run the built-in MCP server over stdio
@@ -177,7 +186,7 @@ struct InfoArgs {
 #[derive(Args, Debug)]
 struct BrushArgs {
     path: PathBuf,
-    /// Brush: draw, inflate, smooth, flatten, pinch, grab, mask or unmask
+    /// Brush: draw, inflate, smooth, flatten, clay, trim, polish, pinch, grab, mask or unmask
     #[arg(long, default_value = "draw")]
     brush: String,
     /// Stroke points as "x,y,z;x,y,z" in world space
@@ -192,9 +201,12 @@ struct BrushArgs {
     /// Brush strength, -1 to 1 (negative carves with inflate, flatten, pinch and smooth)
     #[arg(long, default_value_t = 0.5)]
     strength: f32,
-    /// Falloff: smooth, linear, dome or sharp
+    /// Falloff: smooth, linear, dome, sharp or curve
     #[arg(long, default_value = "smooth")]
     falloff: String,
+    /// Control points for --falloff curve as "x:y,x:y,..." (2 to 16 points, x from 0 to 1)
+    #[arg(long, value_name = "POINTS", allow_hyphen_values = true)]
+    falloff_curve: Option<String>,
     /// Dab spacing as a fraction of the radius
     #[arg(long, default_value_t = 0.25)]
     spacing: f32,
@@ -699,6 +711,39 @@ struct RenderArgs {
 }
 
 #[derive(Args, Debug)]
+struct BakeArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// Output directory for the PNG maps (created when missing)
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+    /// Output size in pixels, 16 to 4096 (square)
+    #[arg(long, default_value_t = 1024)]
+    res: u32,
+    /// Orthographic view: front, back, right, left, top or bottom
+    #[arg(long, default_value = "front")]
+    view: String,
+    /// Comma list of maps to bake: normal, ao, cavity
+    #[arg(long, default_value = "normal,ao,cavity")]
+    maps: String,
+    /// Hemisphere directions sampled for ambient occlusion (1 to 64)
+    #[arg(long, default_value_t = 12)]
+    ao_directions: u32,
+    /// Distance samples along each AO direction (1 to 16)
+    #[arg(long, default_value_t = 6)]
+    ao_steps: u32,
+    /// AO trace length in voxels of the active level
+    #[arg(long, default_value_t = 16.0)]
+    ao_radius_voxels: f32,
+    /// Sphere radius of the cavity Laplacian, in voxels
+    #[arg(long, default_value_t = 4.0)]
+    cavity_radius_voxels: f32,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct BatchArgs {
     /// Batch script JSON file, or "-" for stdin
     script: String,
@@ -1046,6 +1091,58 @@ fn cmd_info(args: InfoArgs) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse `x:y,x:y,...` falloff curve control points.
+fn parse_curve_text(text: &str) -> Result<FalloffCurve, String> {
+    let mut pts = Vec::new();
+    for (i, part) in text.split(',').enumerate() {
+        let part = part.trim();
+        let (xs, ys) = part
+            .split_once(':')
+            .ok_or_else(|| format!("falloff curve point {} must be written x:y", i + 1))?;
+        let x: f32 = xs
+            .trim()
+            .parse()
+            .map_err(|_| format!("falloff curve point {} has an invalid x", i + 1))?;
+        let y: f32 = ys
+            .trim()
+            .parse()
+            .map_err(|_| format!("falloff curve point {} has an invalid y", i + 1))?;
+        pts.push((x, y));
+    }
+    FalloffCurve::from_points(&pts)
+}
+
+/// Read a falloff curve from a JSON value: a string `"x:y,..."` or an array of `[x, y]` pairs.
+fn curve_from_json(value: Option<&Value>) -> Result<FalloffCurve, String> {
+    match value {
+        None | Some(Value::Null) => Ok(FalloffCurve::default()),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(FalloffCurve::default()),
+        Some(Value::String(s)) => parse_curve_text(s),
+        Some(Value::Array(items)) => {
+            let mut pts = Vec::with_capacity(items.len());
+            for (i, it) in items.iter().enumerate() {
+                let pair = it
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| format!("falloff curve point {} must be [x, y]", i + 1))?;
+                let x = pair[0]
+                    .as_f64()
+                    .ok_or_else(|| format!("falloff curve point {} x must be a number", i + 1))?
+                    as f32;
+                let y = pair[1]
+                    .as_f64()
+                    .ok_or_else(|| format!("falloff curve point {} y must be a number", i + 1))?
+                    as f32;
+                pts.push((x, y));
+            }
+            FalloffCurve::from_points(&pts)
+        }
+        Some(_) => {
+            Err("falloff_curve must be \"x:y,x:y,...\" or an array of [x, y] points".to_owned())
+        }
+    }
+}
+
 fn apply_stroke_args(doc: &mut SculptDoc, args: &Value) -> Result<Value, String> {
     let pts = parse_json_points(args.get("points").ok_or("`points` is required")?)?;
     let brush = args.get("brush").and_then(Value::as_str).unwrap_or("draw");
@@ -1056,6 +1153,12 @@ fn apply_stroke_args(doc: &mut SculptDoc, args: &Value) -> Result<Value, String>
         .unwrap_or("smooth");
     let falloff =
         Falloff::parse(falloff_name).ok_or_else(|| format!("unknown falloff '{falloff_name}'"))?;
+    let curve = curve_from_json(args.get("falloff_curve"))?;
+    if falloff == Falloff::Curve && args.get("falloff_curve").is_none_or(Value::is_null) {
+        return Err(
+            "falloff 'curve' needs falloff_curve points (\"x:y,...\" or [[x, y], ...])".to_owned(),
+        );
+    }
     let sym = doc.symmetry();
     let params = BrushParams {
         kind,
@@ -1085,6 +1188,7 @@ fn apply_stroke_args(doc: &mut SculptDoc, args: &Value) -> Result<Value, String>
             .and_then(Value::as_f64)
             .unwrap_or(0.0)
             .max(0.0) as f32,
+        curve,
     };
     let t = Instant::now();
     let stats = doc.apply_stroke(&params, &pts)?;
@@ -1125,12 +1229,23 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
             .ok_or_else(|| format!("unknown brush '{}'", args.brush))?;
         let falloff = Falloff::parse(&args.falloff)
             .ok_or_else(|| format!("unknown falloff '{}'", args.falloff))?;
+        let curve = match &args.falloff_curve {
+            Some(text) => parse_curve_text(text)?,
+            None => FalloffCurve::default(),
+        };
+        if falloff == Falloff::Curve && args.falloff_curve.is_none() {
+            return Err(
+                "--falloff curve needs --falloff-curve \"x:y,x:y,...\" (2 to 16 points, x from 0 to 1)"
+                    .to_owned(),
+            );
+        }
         let sym = doc.symmetry();
         let params = BrushParams {
             kind,
             radius: args.radius,
             strength: args.strength,
             falloff,
+            curve,
             spacing: args.spacing,
             symmetry_x: if args.no_symmetry_x {
                 false
@@ -1367,6 +1482,156 @@ fn cmd_delete_higher(args: LevelReadArgs) -> Result<(), String> {
             info.count, info.active_level
         );
         println!("Saved {}", args.path.display());
+    }
+    Ok(())
+}
+
+fn cmd_delete_lower(args: LevelReadArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let info = doc.delete_lower_levels()?;
+    let bytes = save_doc(&doc, &args.path)?;
+    let value = levels_json(&doc);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "levels": value,
+                "saved_bytes": bytes
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Deleted lower levels; active level 0 is now the base ({:.0} v/unit); {} level(s) remain",
+            info.levels[0].res, info.count
+        );
+        println!("Saved {}", args.path.display());
+    }
+    Ok(())
+}
+
+fn cmd_mask_blur(args: StepsArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.blur_mask(args.steps)?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "blur mask ({} iterations): {} protected cells, {} mask blocks",
+            args.steps, stats.protected_cells, stats.mask_blocks
+        );
+    })
+}
+
+fn cmd_mask_all(args: JsonPathArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let stats = doc.mask_all()?;
+    save_after(&doc, &args.path)?;
+    let v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+    json_out(&v, args.json, || {
+        println!(
+            "mask all: {} protected cells, {} mask blocks",
+            stats.protected_cells, stats.mask_blocks
+        );
+    })
+}
+
+fn cmd_bake(args: BakeArgs) -> Result<(), String> {
+    let (doc, load_ms) = load_doc_timed(&args.path)?;
+    let view = BakeView::parse(&args.view).ok_or_else(|| {
+        format!(
+            "unknown view '{}' (expected front, back, right, left, top or bottom)",
+            args.view
+        )
+    })?;
+    let mut opts = BakeOptions {
+        resolution: args.res,
+        view,
+        normal: false,
+        ao: false,
+        cavity: false,
+        ao_directions: args.ao_directions,
+        ao_steps: args.ao_steps,
+        ao_radius_voxels: args.ao_radius_voxels,
+        cavity_radius_voxels: args.cavity_radius_voxels,
+    };
+    for name in args.maps.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        match name {
+            "normal" => opts.normal = true,
+            "ao" => opts.ao = true,
+            "cavity" => opts.cavity = true,
+            "all" => {
+                opts.normal = true;
+                opts.ao = true;
+                opts.cavity = true;
+            }
+            other => {
+                return Err(format!(
+                    "unknown map '{other}' (expected normal, ao, cavity or all)"
+                ))
+            }
+        }
+    }
+    let result = bake_maps(&doc.volume, &opts, &|_| {})?;
+    let paths = write_bake_files(&args.out, &result)?;
+    if args.json {
+        let files: Vec<Value> = result
+            .files
+            .iter()
+            .zip(paths.iter())
+            .map(|(f, p)| {
+                json!({
+                    "map": f.map,
+                    "file": f.file_name,
+                    "path": p.display().to_string(),
+                    "width": f.width,
+                    "height": f.height,
+                    "bytes": f.bytes,
+                    "ms": result.ms
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "resolution": result.resolution,
+                "view": result.view,
+                "files": files,
+                "hits": result.hits,
+                "coverage": result.coverage,
+                "bake_ms": result.ms,
+                "out": args.out.display().to_string(),
+                "load_ms": load_ms,
+                "threads": gouge_core::threads::count()
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Baked {} map(s) at {}x{} from view {} in {:.1} ms ({} hit pixels, {:.1}% coverage)",
+            result.files.len(),
+            result.resolution,
+            result.resolution,
+            result.view,
+            result.ms,
+            result.hits,
+            result.coverage * 100.0
+        );
+        for (f, p) in result.files.iter().zip(paths.iter()) {
+            println!(
+                "  {}: {} ({} x {}, {} bytes)",
+                f.map,
+                p.display(),
+                f.width,
+                f.height,
+                f.bytes
+            );
+        }
+        println!("load_ms: {:.1}", load_ms);
     }
     Ok(())
 }
@@ -2852,6 +3117,19 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     info.count, info.active_level
                 );
             }
+            "delete_lower" | "delete_lower_levels" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let info = d.delete_lower_levels().map_err(step_no)?;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] delete_lower levels={} active={} res={}",
+                    info.count, info.active_level, info.levels[0].res
+                );
+            }
             "levels" => {
                 let d = doc
                     .as_ref()
@@ -2937,7 +3215,8 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
             "subtool_add" | "subtool_duplicate" | "subtool_remove" | "subtool_select"
             | "subtool_rename" | "subtool_visible" | "subtool_material" | "subtool_merge"
             | "subtool_split" | "group_paint" | "group_fill" | "group_clear" | "mask_group"
-            | "mask_grow" | "mask_shrink" | "mask_invert" | "mask_clear" | "retopo" => {
+            | "mask_grow" | "mask_shrink" | "mask_blur" | "mask_all" | "mask_invert"
+            | "mask_clear" | "retopo" => {
                 let d = doc
                     .as_mut()
                     .ok_or_else(|| step_no("no document open".to_owned()))?;
@@ -3110,6 +3389,25 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .map_err(step_no)?;
                         println!(
                             "[{index}] {cmd} steps={steps} protected_cells={} mask_blocks={} ms={:.1}",
+                            st.protected_cells,
+                            st.mask_blocks,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "mask_blur" => {
+                        let steps = step.get("steps").and_then(Value::as_u64).unwrap_or(1) as usize;
+                        let st = d.blur_mask(steps).map_err(step_no)?;
+                        println!(
+                            "[{index}] mask_blur steps={steps} protected_cells={} mask_blocks={} ms={:.1}",
+                            st.protected_cells,
+                            st.mask_blocks,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    "mask_all" => {
+                        let st = d.mask_all().map_err(step_no)?;
+                        println!(
+                            "[{index}] mask_all protected_cells={} mask_blocks={} ms={:.1}",
                             st.protected_cells,
                             st.mask_blocks,
                             t.elapsed().as_secs_f64() * 1000.0
@@ -3621,6 +3919,71 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         + j["extraction_ms"].as_f64().unwrap_or(0.0)
                 );
             }
+            "bake" => {
+                let d = doc
+                    .as_ref()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let out = step
+                    .get("out")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| step_no("\"out\" is required".to_owned()))?;
+                let view = step.get("view").and_then(Value::as_str).unwrap_or("front");
+                let view = BakeView::parse(view)
+                    .ok_or_else(|| step_no(format!("unknown view '{view}'")))?;
+                let mut opts = BakeOptions {
+                    resolution: step.get("res").and_then(Value::as_u64).unwrap_or(1024) as u32,
+                    view,
+                    normal: false,
+                    ao: false,
+                    cavity: false,
+                    ao_directions: step
+                        .get("ao_directions")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(12) as u32,
+                    ao_steps: step.get("ao_steps").and_then(Value::as_u64).unwrap_or(6) as u32,
+                    ..BakeOptions::default()
+                };
+                for name in step
+                    .get("maps")
+                    .and_then(Value::as_str)
+                    .unwrap_or("normal,ao,cavity")
+                    .split(',')
+                {
+                    match name.trim() {
+                        "normal" => opts.normal = true,
+                        "ao" => opts.ao = true,
+                        "cavity" => opts.cavity = true,
+                        "all" => {
+                            opts.normal = true;
+                            opts.ao = true;
+                            opts.cavity = true;
+                        }
+                        "" => {}
+                        other => return Err(step_no(format!("unknown map '{other}'"))),
+                    }
+                }
+                if let Some(v) = step.get("ao_radius_voxels").and_then(Value::as_f64) {
+                    opts.ao_radius_voxels = v as f32;
+                }
+                if let Some(v) = step.get("cavity_radius_voxels").and_then(Value::as_f64) {
+                    opts.cavity_radius_voxels = v as f32;
+                }
+                let dir = resolve(out);
+                let result = bake_maps(&d.volume, &opts, &|_| {}).map_err(step_no)?;
+                let paths = write_bake_files(&dir, &result).map_err(step_no)?;
+                println!(
+                    "[{index}] bake {} map(s) {}x{} view={} hits={} coverage={:.3} ms={:.1} out={} files={}",
+                    result.files.len(),
+                    result.resolution,
+                    result.resolution,
+                    result.view,
+                    result.hits,
+                    result.coverage,
+                    result.ms,
+                    dir.display(),
+                    paths.len()
+                );
+            }
             "note" | "echo" => {
                 if let Some(text) = step.get("text").and_then(Value::as_str) {
                     println!("[{index}] {text}");
@@ -3683,6 +4046,7 @@ fn main() {
         Commands::SetLevel(a) => cmd_set_level(a),
         Commands::Symmetry(a) => cmd_symmetry(a),
         Commands::DeleteHigher(a) => cmd_delete_higher(a),
+        Commands::DeleteLower(a) => cmd_delete_lower(a),
         Commands::Layers(a) => cmd_layers(a),
         Commands::LayerAdd(a) => cmd_layer_add(a),
         Commands::LayerSelect(a) => cmd_layer_select(a),
@@ -3707,6 +4071,8 @@ fn main() {
         Commands::MaskGroup(a) => cmd_mask_group(a),
         Commands::MaskGrow(a) => cmd_mask_grow(a),
         Commands::MaskShrink(a) => cmd_mask_shrink(a),
+        Commands::MaskBlur(a) => cmd_mask_blur(a),
+        Commands::MaskAll(a) => cmd_mask_all(a),
         Commands::MaskInvert(a) => cmd_mask_invert(a),
         Commands::MaskClear(a) => cmd_mask_clear(a),
         Commands::Paint(a) => cmd_paint(a),
@@ -3720,6 +4086,7 @@ fn main() {
         Commands::Import(a) => cmd_import(a),
         Commands::Export(a) => cmd_export(a),
         Commands::Render(a) => cmd_render(a),
+        Commands::Bake(a) => cmd_bake(a),
         Commands::Batch(a) => cmd_batch(a),
         Commands::Mcp => {
             let code = gouge_mcp::Server::new().run_stdio();

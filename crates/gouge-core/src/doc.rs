@@ -8,7 +8,8 @@
 //!   resamples that volume again, which is deterministic.
 
 use crate::brush::{
-    apply_dab, surface_normal, BrushKind, BrushParams, Dab, EditCtx, Falloff, Symmetry,
+    apply_dab, surface_normal, BrushKind, BrushParams, Dab, EditCtx, Falloff, FalloffCurve,
+    Symmetry,
 };
 use crate::remesh::{
     carry_attributes, fill_small_holes, propagate_delta, propagate_delta_changed,
@@ -70,6 +71,10 @@ pub struct StrokeSpec {
     /// Lazy mouse radius in world units for this spec (0 = off).
     #[serde(default)]
     pub lazy: Option<f32>,
+    /// Control points `[x, y]` for a custom falloff curve (2 to 16 points, x from 0 to 1).
+    /// Required when `falloff` is `"curve"`; ignored by the named presets.
+    #[serde(default)]
+    pub falloff_curve: Vec<[f32; 2]>,
     pub strokes: Vec<StrokePath>,
 }
 
@@ -86,6 +91,7 @@ impl Default for StrokeSpec {
             symmetry_z: None,
             radial: None,
             lazy: None,
+            falloff_curve: Vec::new(),
             strokes: Vec::new(),
         }
     }
@@ -332,6 +338,7 @@ pub struct MaskStats {
 enum LevelAction {
     Subdivide,
     DeleteHigher,
+    DeleteLower,
 }
 
 #[derive(Clone)]
@@ -961,6 +968,69 @@ impl SculptDoc {
         Ok(self.levels_info())
     }
 
+    /// Cut the stack so that old level `active` becomes level 0: lower levels are removed,
+    /// layers and layer bases of the kept levels move down with them, and the active level
+    /// becomes 0.
+    fn cut_lower_levels(&mut self, active: usize) {
+        self.levels = self.levels[active.min(self.levels.len() - 1)..].to_vec();
+        let st = &mut self.subtools[self.active_subtool];
+        let old_active = st.active_layer;
+        let mut kept = Vec::new();
+        let mut map = vec![None; st.layers.len()];
+        for (i, mut layer) in st.layers.drain(..).enumerate() {
+            if layer.level >= active {
+                layer.level -= active;
+                map[i] = Some(kept.len());
+                kept.push(layer);
+            }
+        }
+        st.layers = kept;
+        st.active_layer = old_active.and_then(|a| map.get(a).copied().flatten());
+        let bases = std::mem::take(&mut st.layer_bases);
+        st.layer_bases.clear();
+        for (lvl, base) in bases.into_iter() {
+            if lvl >= active {
+                st.layer_bases.insert(lvl - active, base);
+            }
+        }
+        self.active_level = 0;
+        self.volume = self.levels[0].clone();
+    }
+
+    /// Make the active level the new base level: every level below it is removed and the stack
+    /// is renumbered so the active level becomes level 0. Layers below the active level are
+    /// dropped, layers above it move down with their level. Undoable.
+    pub fn delete_lower_levels(&mut self) -> Result<LevelsInfo, String> {
+        let active = self.active_level;
+        if active == 0 {
+            return Err("no lower levels to delete".to_owned());
+        }
+        let label = format!("delete {active} lower level(s)");
+        let before_levels = self.levels.clone();
+        let before_active = active;
+        let (before_layers, before_active_layer) = {
+            let st = &self.subtools[self.active_subtool];
+            (st.layers.clone(), st.active_layer)
+        };
+        let memory: usize = self.levels[..active]
+            .iter()
+            .map(|v| v.stats().memory_bytes)
+            .sum();
+        self.cut_lower_levels(active);
+        self.push_entry(Entry::Levels {
+            label,
+            subtool: self.active_subtool,
+            before_levels,
+            before_active,
+            before_layers,
+            before_active_layer,
+            action: LevelAction::DeleteLower,
+            memory,
+        });
+        self.total_steps += 1;
+        Ok(self.levels_info())
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -1208,7 +1278,10 @@ impl SculptDoc {
                 self.refresh_layer_base_after_edit(*level + 1);
             }
             Entry::Levels {
-                subtool, action, ..
+                subtool,
+                action,
+                before_active,
+                ..
             } => {
                 self.activate_for(*subtool);
                 match action {
@@ -1223,6 +1296,9 @@ impl SculptDoc {
                         self.levels.truncate(self.active_level + 1);
                         self.prune_layers_from(self.active_level + 1);
                         self.sync_active();
+                    }
+                    LevelAction::DeleteLower => {
+                        self.cut_lower_levels(*before_active);
                     }
                 }
             }
@@ -1475,6 +1551,17 @@ impl SculptDoc {
             .ok_or_else(|| format!("unknown brush '{}'", spec.brush))?;
         let default_falloff = Falloff::parse(&spec.falloff)
             .ok_or_else(|| format!("unknown falloff '{}'", spec.falloff))?;
+        let curve = if spec.falloff_curve.is_empty() {
+            FalloffCurve::default()
+        } else {
+            let pts: Vec<(f32, f32)> = spec.falloff_curve.iter().map(|p| (p[0], p[1])).collect();
+            FalloffCurve::from_points(&pts)?
+        };
+        if default_falloff == Falloff::Curve && spec.falloff_curve.is_empty() {
+            return Err(
+                "falloff 'curve' needs a falloff_curve with 2 to 16 [x, y] points".to_owned(),
+            );
+        }
         if spec.strokes.is_empty() {
             return Err("stroke spec has no strokes".to_owned());
         }
@@ -1510,6 +1597,7 @@ impl SculptDoc {
                 symmetry_z: self.symmetry_z,
                 radial: self.radial,
                 lazy: spec.lazy.unwrap_or(0.0).max(0.0),
+                curve,
             };
             let pts: Vec<Vec3> = path.points.iter().map(|p| Vec3::from_array(*p)).collect();
             out.push(self.apply_stroke(&params, &pts)?);
@@ -2871,6 +2959,131 @@ impl SculptDoc {
         Ok(self.commit_mask_change("clear mask", before, after, level))
     }
 
+    /// Mask every surface cell on the active level. Undoable.
+    pub fn mask_all(&mut self) -> Result<MaskStats, String> {
+        let vol = self.levels[self.active_level].clone();
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut level = vol.clone();
+        for b in vol.active_coords() {
+            let data = vol.active_block(b).expect("active");
+            let old = vol.mask_block_at(b);
+            let mut arr = [0u8; BLOCK_POINTS];
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        if data[idx].abs() <= BAND {
+                            arr[idx] = 255;
+                        }
+                    }
+                }
+            }
+            if old.as_deref() == Some(&arr) {
+                continue;
+            }
+            before.masks.push((b, old));
+            after.masks.push((b, Some(Box::new(arr))));
+            level.set_mask_block(b, Some(Box::new(arr)));
+        }
+        Ok(self.commit_mask_change("mask all", before, after, level))
+    }
+
+    /// Blur the protection mask by `iterations` passes of a 6-neighbour box filter on surface
+    /// cells. The mask stays soft (0..255), so brushes fade across its edge. Undoable.
+    pub fn blur_mask(&mut self, iterations: usize) -> Result<MaskStats, String> {
+        let iterations = iterations.clamp(1, 16);
+        let vol = self.levels[self.active_level].clone();
+        let coords = vol.active_coords();
+        let label = "blur mask";
+        let mut cur: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>> = HashMap::new();
+        for b in &coords {
+            if let Some(m) = vol.mask_block_at(*b) {
+                cur.insert(*b, m);
+            }
+        }
+        if cur.is_empty() {
+            let (protected_cells, mask_blocks) = Self::count_mask(&vol);
+            return Ok(MaskStats {
+                action: label.to_owned(),
+                protected_cells,
+                mask_blocks,
+            });
+        }
+        let mut before = BlockSnapshot::default();
+        for b in &coords {
+            if let Some(old) = vol.mask_block_at(*b) {
+                before.masks.push((*b, Some(old)));
+            }
+        }
+        // 7-point stencil: the cell plus its six neighbours, averaged. Neighbours outside the
+        // active blocks or outside the stored mask read 0.
+        let read = |map: &HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>, p: [i32; 3]| -> u32 {
+            let b = [
+                p[0].div_euclid(BLOCK),
+                p[1].div_euclid(BLOCK),
+                p[2].div_euclid(BLOCK),
+            ];
+            match map.get(&b) {
+                Some(d) => {
+                    d[li(
+                        p[0].rem_euclid(BLOCK),
+                        p[1].rem_euclid(BLOCK),
+                        p[2].rem_euclid(BLOCK),
+                    )] as u32
+                }
+                None => 0,
+            }
+        };
+        for _ in 0..iterations {
+            let mut next: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>> =
+                HashMap::with_capacity(cur.len());
+            for b in &coords {
+                let Some(data) = vol.active_block(*b) else {
+                    continue;
+                };
+                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                let mut arr = [0u8; BLOCK_POINTS];
+                let mut any = false;
+                for lx in 0..8i32 {
+                    for ly in 0..8i32 {
+                        for lz in 0..8i32 {
+                            let idx = li(lx, ly, lz);
+                            if data[idx].abs() > BAND {
+                                continue;
+                            }
+                            let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                            let sum = read(&cur, p)
+                                + read(&cur, [p[0] + 1, p[1], p[2]])
+                                + read(&cur, [p[0] - 1, p[1], p[2]])
+                                + read(&cur, [p[0], p[1] + 1, p[2]])
+                                + read(&cur, [p[0], p[1] - 1, p[2]])
+                                + read(&cur, [p[0], p[1], p[2] + 1])
+                                + read(&cur, [p[0], p[1], p[2] - 1]);
+                            let avg = ((sum + 3) / 7) as u8;
+                            if avg > 0 {
+                                arr[idx] = avg;
+                                any = true;
+                            }
+                        }
+                    }
+                }
+                if any {
+                    next.insert(*b, Box::new(arr));
+                }
+            }
+            cur = next;
+        }
+        let mut after_snap = BlockSnapshot::default();
+        let mut new_vol = vol;
+        for (b, _) in &before.masks {
+            let new = cur.get(b).cloned();
+            after_snap.masks.push((*b, new.clone()));
+            new_vol.set_mask_block(*b, new);
+        }
+        Ok(self.commit_mask_change(label, before, after_snap, new_vol))
+    }
+
     /// Swap protected and free surface cells on the active level. Undoable.
     pub fn invert_mask(&mut self) -> Result<MaskStats, String> {
         let vol = self.levels[self.active_level].clone();
@@ -3054,6 +3267,7 @@ fn stroke_dabs_impl(
                 radius: grid_radius,
                 strength,
                 falloff: params.falloff,
+                curve: params.curve,
                 delta,
             });
         }

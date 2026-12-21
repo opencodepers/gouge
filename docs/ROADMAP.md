@@ -185,9 +185,33 @@ Not done in v1.1.0 (stated plainly):
 - **Per-subtool materials apply to renders, not to OBJ/PLY export** (vertex colour still carries polypaint only), and the four materials have fixed colours.
 - **Carried over from v1.0.0:** adaptive remesh density; voxel-blocky split cut; level-local linear layers; loop-guided retopo as triangle pairing, not a quad layout; hosted Stability provider mock-tested only; prompt grammar curated; image blockout single-view; windowed desktop app, live native dialogs, hardware GPU timings and macOS/Windows binaries unverified on the VM.
 
+## v1.2.0: Subdivision, masking, brushes and maps (done)
+
+Closes the biggest gaps from the v1.1.0 parity list. Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and the decision records D-62 to D-66. Brushes are documented in [BRUSHES.md](BRUSHES.md), baking in [BAKING.md](BAKING.md).
+
+- [x] **Subdivision levels**: multires sculpting (a stack of complete sparse levels, sculpt high, step down and edit the base, detail propagated upward and kept) shipped in v0.3.0 and was made fast in v1.0.0; v1.2.0 adds `delete_lower_levels` (the active level becomes the new base), CLI `delete-lower`, MCP `delete_lower_levels`, batch `delete_lower` and the editor **Delete lower** button, all undoable, and a 64 -> 128 -> 256 showcase (`v12-multires.png`)
+- [x] **Masking**: masks (paint, group, cavity, grow, shrink, invert, clear, per-level storage and the blue `--view mask` tint) shipped in v0.4.0/v0.5.0; v1.2.0 adds `mask_all`, soft masks with `blur_mask` (1 to 16 box-filter passes) and editor **Mask all** and **Blur** buttons, undoable; masked cells are skipped by every brush and the mask brush weights by the falloff curve; showcase `v12-mask.png`
+- [x] **Brush quality**: falloff curve (`Falloff::Curve`, `FalloffCurve` with 33 samples and 2 to 16 control points) with an editor curve graph (drag, click to add, double-click to remove), CLI `--falloff curve --falloff-curve`, MCP `falloff_curve` and batch support; three new brushes **Clay**, **Trim** and **Polish** (11 total) with rail icons; showcase `v12-brushes.png`, `v12-editor-falloff-curve.png`
+- [x] **Maps and export**: bake normal (world-space), ambient occlusion and cavity maps to PNG at 16 to 4096 px from six orthographic views; `bake_volume` / `write_bake_files` / `decode_png_map` in core, CLI `bake`, MCP `bake_maps`, batch `bake`, and the editor **Bake maps** panel in the Export tab with view/resolution/map selectors, folder picker, worker thread, progress bar, percent and file sizes; showcases `v12-map-normal.png`, `v12-map-ao.png`, `v12-map-cavity.png`, `v12-editor-bake.png`
+- [x] **Tests**: 128 in total (59 core, 23 mesh, 11 editor, 20 CLI, 15 MCP), including `tests/v12.rs` in core, CLI, MCP and the editor (10 new tests)
+- [x] **Showcase**: eight new images in `examples/renders/` from `scripts/build-v12-showcase.sh`
+- [x] **Docs**: README, ROADMAP, CHANGELOG, SPEC, PERFORMANCE, CLI, MCP and DECISIONS updated, plus new BRUSHES.md and BAKING.md
+- [x] **Release v1.2.0** with 9 assets, verified hashes and release notes from the CHANGELOG
+
+Not done in v1.2.0 (stated plainly):
+
+- **No UV unwrap or tangent-space bake.** Maps are orthographic world-space projections of the active level in one view; there is no UV atlas, per-triangle tangent basis, high-to-low detail transfer or alpha. Baking reads the active level only, and maps are 8-bit PNG only.
+- **AO is a 12-direction local horizon estimate** and cavity is a single-radius Laplacian; shallow creases stay light and smooth low-resolution shapes show contour rings in the cavity map.
+- **Selection is polygroups only**; there is no lasso, rectangle or soft-selection brush beyond the blurred mask.
+- **Falloff curve is a 1D radial weight**: no pressure, direction or tilt; no undo in the curve graph; the curve is not stored in `.gouge` (format stays v6).
+- **Trim and Polish cut against each dab's local tangent plane** (a long stroke over a curved surface cuts facets, not one plane).
+- **Carried over from v1.1.0:** lazy mouse is path smoothing only; radial symmetry is around Y only and capped at 32; symmetry is not an undo step; per-subtool materials shade renders only; adaptive remesh density; voxel-blocky split cut; level-local linear layers; loop-guided retopo as triangle pairing, not a quad layout; hosted Stability provider mock-tested only; prompt grammar curated; image blockout single-view; windowed desktop app, live native dialogs, hardware GPU timings and macOS/Windows binaries unverified on the VM.
+
 ## Later ideas (not scheduled)
 
 - Hair and fiber brushes, cloth simulation brushes
 - Turntable and animation export
+- UV unwrap and tangent-space baking with high-to-low transfer
+- Selective/lasso selection and multi-scale AO and curvature
 - Tablet pressure support (wintab/xinput and udev on Linux)
 - Light mode theme reviewed separately

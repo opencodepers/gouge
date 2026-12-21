@@ -45,7 +45,7 @@ Global options:
 
 Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. Errors go to stderr as `error: <message>`.
 
-`gouge --version` prints `gouge 1.1.0`.
+`gouge --version` prints `gouge 1.2.0`.
 
 ## World space and the `.gouge` format
 
@@ -137,12 +137,13 @@ JSON keys:
 ```
 gouge brush [OPTIONS] <PATH>
 
-  --brush <BRUSH>        draw, inflate, smooth, flatten, pinch, grab, mask or unmask [default: draw]
+  --brush <BRUSH>        draw, inflate, smooth, flatten, clay, trim, polish, pinch, grab, mask or unmask [default: draw]
   --points <POINTS>      Stroke points as "x,y,z;x,y,z" in world space
   --stroke <STROKE>      JSON stroke spec file
   --radius <RADIUS>      Brush radius in world units [default: 0.1]
   --strength <STRENGTH>  Brush strength, -1 to 1 [default: 0.5]
-  --falloff <FALLOFF>    smooth, linear, dome or sharp [default: smooth]
+  --falloff <FALLOFF>    smooth, linear, dome, sharp or curve [default: smooth]
+  --falloff-curve <PTS>  Control points for --falloff curve as "x:y,x:y,..." (2 to 16, x from 0 to 1, endpoints at 0 and 1)
   --spacing <SPACING>    Dab spacing as a fraction of the radius [default: 0.25]
   --symmetry-x           Mirror the stroke across X = 0 for this command
   --no-symmetry-x        Disable the X mirror for this command
@@ -161,6 +162,9 @@ Pass either `--points` (one stroke) or `--stroke` (a spec with one or more paths
 - `inflate` pushes the surface outward from the field. Positive strength grows, negative strength carves.
 - `smooth` relaxes each sample toward the average of its six axis neighbours. Positive strength relaxes, negative sharpens.
 - `flatten` pulls the surface toward the average height under the brush. Negative strength pushes it the other way.
+- `clay` builds a flat layer of material toward a plane in front of the surface (since v1.2.0); negative strength cuts a layer.
+- `trim` cuts peaks above the tangent plane through the brush centre (since v1.2.0); negative strength fills valleys.
+- `polish` trims peaks toward the tangent plane and relaxes toward the neighbours, rounding hard edges (since v1.2.0); negative strength trims inward.
 - `pinch` pulls surface points toward the brush centre in the tangent plane.
 - `grab` moves the surface. The first point is the grab point and the last point is where it goes.
 - `mask` paints protection (0 to 1 per cell). `unmask` erases it. Masked cells are skipped by the other brushes.
@@ -409,7 +413,7 @@ JSON fields: `target_quads`, `quads`, `triangles`, `faces`, `quad_percent`, `qua
 - `gouge groups <PATH> [--json]`: list groups on the active level (`group`, `cells`, `blocks`).
 - `gouge group-clear <PATH> [--json]`.
 - `gouge mask-group <PATH> --group G [--invert] [--json]`: mask = group cells (or the inverse).
-- `gouge mask-grow <PATH> --steps N [--json]`, `mask-shrink <PATH> --steps N`, `mask-invert <PATH>`, `mask-clear <PATH>`.
+- `gouge mask-grow <PATH> --steps N [--json]`, `mask-shrink <PATH> --steps N`, `mask-invert <PATH>`, `mask-clear <PATH>`. Since v1.2.0 also `mask-all` and `mask-blur --steps N` (see the v1.2.0 section).
 Each mutating command saves the document. Mask JSON: `action`, `protected_cells`, `mask_blocks`. Group JSON: `group`, `cells`, `blocks_changed`.
 
 ### Subtools
@@ -551,6 +555,55 @@ Fields: `prompt`, `image` (resolved from the script folder), `provider`, `seed` 
 - `image silhouette is empty: no foreground pixels found`, `image has no visible shape: all pixels are one tone`, `blockout: depth scale must be between 0 and 4`.
 - `hosted provider: no API key found. Set GOUGE_STABILITY_KEY ...` and `hosted provider: network request failed: ...`.
 - `blockout: --res must be between 8 and 512 voxels per unit`, `blockout: --smooth must be 0 to 4 passes`, `blockout: unknown provider '<name>' (supported: stability)`.
+
+## v1.2.0 brushes, subdivision, masks and baking
+
+### `gouge brush` new options
+
+- `--brush` accepts `clay`, `trim` and `polish` in addition to `draw`, `inflate`, `smooth`, `flatten`, `pinch`, `grab`, `mask` and `unmask` (11 brushes). Unknown names list all accepted values.
+- `--falloff curve --falloff-curve "x:y,x:y,..."`: custom falloff from 2 to 16 control points, x strictly increasing from 0 to 1 with endpoints at 0 and 1, y in 0..1. `--falloff-curve` without `--falloff curve` is an error, and `--falloff curve` without `--falloff-curve` is an error. Stroke specs use `"falloff": "curve"` and `"falloff_curve": [[x, y], ...]` (or the `"x:y,x:y"` string). See [BRUSHES.md](BRUSHES.md).
+
+```bash
+gouge brush head.gouge --brush clay --points "0.1,0.2,0.45;0.2,0.25,0.42" \
+  --radius 0.12 --strength 0.7 --falloff curve --falloff-curve "0:1,0.3:0.8,0.6:0.3,1:0" --json
+gouge brush head.gouge --brush trim --points "0.1,0.2,0.45" --radius 0.1 --strength 1
+```
+
+### `gouge delete-lower <PATH> [--json]`
+
+Drops every multires level below the active one; the active level becomes the new base (level 0) and the stack is renumbered. Layers on removed levels are dropped; layers on kept levels move down. JSON: `levels` (the `levels` info: `count`, `active`, `levels`) and `saved_bytes`.
+
+### `gouge mask-all <PATH> [--json]` and `gouge mask-blur <PATH> [--steps N] [--json]`
+
+- `mask-all`: sets 255 on every surface cell of the active level (undoable).
+- `mask-blur`: 1 to 16 passes (default 1) of a 6-neighbour box filter over the mask blocks; the mask becomes soft 0..255 and brushes fade across the edge. `--steps 0` or over 16 is an error.
+- Both print/return the mask JSON `action`, `protected_cells`, `mask_blocks` like `mask-grow`.
+
+### `gouge bake <PATH> --out DIR [options]`
+
+Bakes normal, ambient occlusion and cavity maps as PNG files into `DIR` (created when missing). See [BAKING.md](BAKING.md).
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--out DIR` | required | Output directory |
+| `--res N` | 1024 | Square output size, 16 to 4096 |
+| `--view V` | front | `front`, `back`, `right`, `left`, `top`, `bottom` |
+| `--maps LIST` | `normal,ao,cavity` | Comma list of `normal`, `ao`, `cavity`, or `all` |
+| `--ao-directions N` | 12 | Hemisphere directions, 1 to 64 |
+| `--ao-steps N` | 6 | Samples per direction, 1 to 16 |
+| `--ao-radius-voxels R` | 16 | AO trace length in voxels of the active level |
+| `--cavity-radius-voxels R` | 4 | Laplacian sample radius in voxels |
+| `--json` | off | JSON output |
+
+JSON: `resolution`, `view`, `files` (`map`, `file`, `path`, `width`, `height`, `bytes`, `ms`), `hits`, `coverage` (0..1), `bake_ms`, `out`, `load_ms`, `threads`. `--maps` also accepts `all`. Text output lists each file and the timing. Batch step `bake`: `{"cmd": "bake", "out": "maps", "res": 1024, "view": "front", "maps": ["normal", "ao", "cavity"], "ao_directions": 12, "ao_steps": 6, "ao_radius_voxels": 16, "cavity_radius_voxels": 4}` (`maps` accepts a list or a comma string).
+
+### Batch steps added in v1.2.0
+
+`delete_lower`, `mask_blur` (`steps`), `mask_all`, `bake` (`out`, `res`, `view`, `maps`, `ao_directions`, `ao_steps`, `ao_radius_voxels`, `cavity_radius_voxels`); the `brush` step accepts `falloff: "curve"` with `falloff_curve: [[x, y], ...]` and the new brush names.
+
+### `gouge-editor` screenshot flags
+
+`--curve` (with `--screenshot` and `--tab sculpt`) selects the Curve falloff and opens the curve editor; `--bake DIR` (with `--screenshot` and `--tab export`) runs a real 512 px bake of the front view into `DIR`, waits for it and renders the Export tab with the finished **Bake maps** panel.
 
 ## `gouge mcp`
 

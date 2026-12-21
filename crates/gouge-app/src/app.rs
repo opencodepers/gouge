@@ -8,19 +8,22 @@ use eframe::egui::{
     TextureOptions, Ui, Vec2,
 };
 use glam::Vec3;
-use gouge_core::brush::BrushKind;
+use gouge_core::brush::{BrushKind, CURVE_MAX_POINTS};
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::{
-    build_shape, load_doc, save_doc, voxelize_mesh, BrushParams, Falloff, SHAPE_NAMES,
+    bake_maps, build_shape, load_doc, save_doc, voxelize_mesh, write_bake_files, BakeOptions,
+    BakeResult, BakeView, BrushParams, Falloff, FalloffCurve, SHAPE_NAMES,
 };
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BRUSHES: [(BrushKind, &str, &str); 8] = [
+const BRUSHES: [(BrushKind, &str, &str); 11] = [
     (BrushKind::Draw, "brush", "Draw: build material up"),
     (
         BrushKind::Inflate,
@@ -32,6 +35,21 @@ const BRUSHES: [(BrushKind, &str, &str); 8] = [
         BrushKind::Flatten,
         "slice",
         "Flatten: pull toward the average plane",
+    ),
+    (
+        BrushKind::Clay,
+        "layers",
+        "Clay: build a planar layer toward a plane",
+    ),
+    (
+        BrushKind::Trim,
+        "crop",
+        "Trim: cut peaks above the tangent plane",
+    ),
+    (
+        BrushKind::Polish,
+        "sparkles",
+        "Polish: trim and smooth hard edges",
     ),
     (
         BrushKind::Pinch,
@@ -65,6 +83,15 @@ fn brush_hint(kind: BrushKind) -> &'static str {
         BrushKind::Inflate => "Pushes the surface outward. Negative strength carves.",
         BrushKind::Smooth => "Relaxes the field toward its neighbours' average.",
         BrushKind::Flatten => "Pulls the surface toward the average plane under the brush.",
+        BrushKind::Clay => {
+            "Builds a flat layer toward a plane in front of the surface. Negative strength cuts."
+        }
+        BrushKind::Trim => {
+            "Cuts peaks above the tangent plane through the brush. Negative strength fills valleys."
+        }
+        BrushKind::Polish => {
+            "Trims toward the tangent plane and relaxes neighbours, rounding hard edges."
+        }
         BrushKind::Pinch => "Pulls surface points toward the brush in the tangent plane.",
         BrushKind::Grab => "Moves the surface with the drag. Stroke from one point to another.",
         BrushKind::Mask => "Paints protection that weakens other brushes.",
@@ -200,6 +227,11 @@ impl Extractor {
     }
 }
 
+/// Result of one background map bake.
+struct BakeDone {
+    result: Result<(BakeResult, Vec<PathBuf>), String>,
+}
+
 pub struct EditorApp {
     doc: Option<SculptDoc>,
     mesh: Option<Mesh>,
@@ -217,6 +249,16 @@ pub struct EditorApp {
     radius: f32,
     strength: f32,
     falloff: Falloff,
+    /// Control points `[x, y]` of the custom falloff curve editor (x strictly increasing 0..1).
+    curve_points: Vec<[f32; 2]>,
+    /// Index of the curve control point being dragged, if any.
+    curve_drag: Option<usize>,
+    /// Screen rectangle of the falloff curve canvas from the last frame (for tests and tooltips).
+    curve_canvas_rect: Option<Rect>,
+    /// Screen rectangle of the Bake maps button from the last frame.
+    bake_button_rect: Option<Rect>,
+    /// Screen rectangles of the brush rail buttons from the last frame.
+    brush_rects: Vec<(BrushKind, Rect)>,
     spacing: f32,
     /// Lazy mouse radius in world units (0 = off).
     lazy: f32,
@@ -241,6 +283,21 @@ pub struct EditorApp {
     export_decimate: f32,
     /// Write quad-dominant faces in OBJ and PLY exports.
     export_quads: bool,
+    /// Map bake settings and state (Export tab).
+    bake_res: u32,
+    bake_view: BakeView,
+    bake_normal: bool,
+    bake_ao: bool,
+    bake_cavity: bool,
+    bake_dir: String,
+    bake_running: bool,
+    bake_progress: Arc<AtomicU32>,
+    bake_tx: Sender<BakeDone>,
+    bake_rx: Receiver<BakeDone>,
+    bake_status: String,
+    bake_status_kind: StatusKind,
+    bake_files: Vec<(String, u64)>,
+    bake_last_ms: Option<f64>,
     last_remesh: Option<String>,
     retopo_target: u32,
     retopo_curvature: f32,
@@ -289,6 +346,7 @@ impl Default for EditorApp {
 
 impl EditorApp {
     pub fn new() -> Self {
+        let (bake_tx, bake_rx) = mpsc::channel::<BakeDone>();
         Self {
             doc: None,
             mesh: None,
@@ -306,6 +364,11 @@ impl EditorApp {
             radius: 0.1,
             strength: 0.6,
             falloff: Falloff::Smooth,
+            curve_points: preset_curve_points(Falloff::Smooth),
+            curve_drag: None,
+            curve_canvas_rect: None,
+            bake_button_rect: None,
+            brush_rects: Vec::new(),
             spacing: 0.25,
             lazy: 0.0,
             material: Material::Clay,
@@ -326,6 +389,20 @@ impl EditorApp {
             remesh_fill_holes: false,
             export_decimate: 1.0,
             export_quads: false,
+            bake_res: 1024,
+            bake_view: BakeView::Front,
+            bake_normal: true,
+            bake_ao: true,
+            bake_cavity: true,
+            bake_dir: "bake".to_owned(),
+            bake_running: false,
+            bake_progress: Arc::new(AtomicU32::new(0)),
+            bake_tx,
+            bake_rx,
+            bake_status: String::new(),
+            bake_status_kind: StatusKind::Info,
+            bake_files: Vec::new(),
+            bake_last_ms: None,
             last_remesh: None,
             retopo_target: 2000,
             retopo_curvature: 0.5,
@@ -403,6 +480,182 @@ impl EditorApp {
             if Some(done.generation) == self.extracting && done.generation == self.mesh_generation {
                 self.install_mesh(done);
             }
+        }
+    }
+
+    fn poll_bake(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.bake_rx.try_recv() {
+            self.bake_running = false;
+            match done.result {
+                Ok((res, paths)) => {
+                    self.bake_files = res
+                        .files
+                        .iter()
+                        .map(|f| (f.file_name.clone(), f.bytes))
+                        .collect();
+                    self.bake_last_ms = Some(res.ms);
+                    let dir = paths
+                        .first()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| self.bake_dir.clone());
+                    self.bake_status = format!(
+                        "Baked {} map(s) in {:.0} ms: {} hits ({:.1}% coverage) -> {}",
+                        res.files.len(),
+                        res.ms,
+                        res.hits,
+                        res.coverage * 100.0,
+                        dir
+                    );
+                    self.bake_status_kind = StatusKind::Good;
+                    let msg = format!("Baked {} map(s) to {dir}.", res.files.len());
+                    self.set_status(StatusKind::Good, msg);
+                }
+                Err(e) => {
+                    self.bake_status = e.clone();
+                    self.bake_status_kind = StatusKind::Error;
+                    self.set_status(StatusKind::Error, format!("Bake failed: {e}"));
+                }
+            }
+        }
+        if self.bake_running {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// True while the background bake worker is running.
+    pub fn is_baking(&self) -> bool {
+        self.bake_running
+    }
+
+    /// Block until the current bake finishes (used by tests).
+    pub fn wait_for_bake(&mut self) {
+        while self.bake_running {
+            match self.bake_rx.recv() {
+                Ok(done) => {
+                    self.bake_running = false;
+                    match done.result {
+                        Ok((res, paths)) => {
+                            self.bake_files = res
+                                .files
+                                .iter()
+                                .map(|f| (f.file_name.clone(), f.bytes))
+                                .collect();
+                            self.bake_last_ms = Some(res.ms);
+                            let dir = paths
+                                .first()
+                                .and_then(|p| p.parent())
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| self.bake_dir.clone());
+                            self.bake_status = format!(
+                                "Baked {} map(s) in {:.0} ms: {} hits ({:.1}% coverage) -> {}",
+                                res.files.len(),
+                                res.ms,
+                                res.hits,
+                                res.coverage * 100.0,
+                                dir
+                            );
+                            self.bake_status_kind = StatusKind::Good;
+                            let msg = format!("Baked {} map(s) to {dir}.", res.files.len());
+                            self.set_status(StatusKind::Good, msg);
+                        }
+                        Err(e) => {
+                            self.bake_status = e.clone();
+                            self.bake_status_kind = StatusKind::Error;
+                            self.set_status(StatusKind::Error, format!("Bake failed: {e}"));
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.bake_running = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Map bake status text (for tests).
+    pub fn bake_status(&self) -> &str {
+        &self.bake_status
+    }
+
+    /// Names and sizes of the maps from the last bake.
+    pub fn baked_files(&self) -> &[(String, u64)] {
+        &self.bake_files
+    }
+
+    /// Set the bake output folder (for tests and demos).
+    pub fn set_bake_dir(&mut self, dir: &str) {
+        self.bake_dir = dir.to_owned();
+    }
+
+    /// Set the bake resolution and view (for tests and demos).
+    pub fn set_bake_options(&mut self, res: u32, view: BakeView) {
+        self.bake_res = res;
+        self.bake_view = view;
+    }
+
+    /// Start a background bake of the selected maps from the active level.
+    pub fn do_bake(&mut self) {
+        if self.bake_running {
+            return;
+        }
+        let Some(doc) = &self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        let opts = BakeOptions {
+            resolution: self.bake_res,
+            view: self.bake_view,
+            normal: self.bake_normal,
+            ao: self.bake_ao,
+            cavity: self.bake_cavity,
+            ..BakeOptions::default()
+        };
+        if let Err(e) = opts.validate() {
+            self.bake_status = e.clone();
+            self.bake_status_kind = StatusKind::Warn;
+            self.set_status(StatusKind::Warn, e);
+            return;
+        }
+        let dir_text = self.bake_dir.trim().to_owned();
+        if dir_text.is_empty() {
+            self.set_status(
+                StatusKind::Warn,
+                "Pass an output folder for the baked maps.",
+            );
+            return;
+        }
+        let volume = doc.volume.clone();
+        let dir = PathBuf::from(&dir_text);
+        let tx = self.bake_tx.clone();
+        let progress = Arc::clone(&self.bake_progress);
+        progress.store(0, Ordering::Relaxed);
+        self.bake_running = true;
+        self.bake_files.clear();
+        self.bake_last_ms = None;
+        self.bake_status_kind = StatusKind::Info;
+        self.bake_status = format!(
+            "Baking {}x{} from {}...",
+            opts.resolution,
+            opts.resolution,
+            opts.view.name()
+        );
+        let spawned = thread::Builder::new()
+            .name("gouge-bake".to_owned())
+            .spawn(move || {
+                let cb = |p: f32| {
+                    progress.store((p * 1000.0).round() as u32, Ordering::Relaxed);
+                };
+                let result = bake_maps(&volume, &opts, &cb).and_then(|res| {
+                    let paths = write_bake_files(&dir, &res)?;
+                    Ok((res, paths))
+                });
+                let _ = tx.send(BakeDone { result });
+            });
+        if let Err(e) = spawned {
+            self.bake_running = false;
+            self.set_status(StatusKind::Error, format!("Cannot start bake worker: {e}"));
         }
     }
 
@@ -725,7 +978,28 @@ impl EditorApp {
         }
     }
 
-    fn do_undo(&mut self) {
+    /// Make the active level the new base level (delete every level below it).
+    pub fn do_delete_lower(&mut self) {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        match doc.delete_lower_levels() {
+            Ok(info) => {
+                self.request_mesh();
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Deleted lower levels; active level 0 is now the base ({:.0} v/unit), {} level(s) remain.",
+                        info.levels[0].res, info.count
+                    ),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Warn, e),
+        }
+    }
+
+    pub fn do_undo(&mut self) {
         let Some(doc) = &mut self.doc else { return };
         match doc.undo() {
             Some(label) => {
@@ -936,7 +1210,61 @@ impl EditorApp {
             symmetry_z: sym.z,
             radial: sym.radial,
             lazy: self.lazy,
+            curve: self.curve(),
         }
+    }
+
+    /// The custom falloff curve from the editor control points.
+    fn curve(&self) -> FalloffCurve {
+        let pts: Vec<(f32, f32)> = self.curve_points.iter().map(|p| (p[0], p[1])).collect();
+        FalloffCurve::from_points(&pts).unwrap_or_default()
+    }
+
+    /// Current brush falloff preset name (for tests and status).
+    pub fn falloff_name(&self) -> &'static str {
+        self.falloff.name()
+    }
+
+    /// Current brush kind.
+    pub fn brush_kind(&self) -> BrushKind {
+        self.brush
+    }
+
+    /// Screen rectangle of the falloff curve canvas from the last frame, when the curve is open.
+    pub fn curve_canvas_rect(&self) -> Option<Rect> {
+        self.curve_canvas_rect
+    }
+
+    /// Screen rectangle of the Bake maps button from the last frame, when the Export tab is open.
+    pub fn bake_button_rect(&self) -> Option<Rect> {
+        self.bake_button_rect
+    }
+
+    /// Control points of the custom falloff curve.
+    pub fn curve_points(&self) -> &[[f32; 2]] {
+        &self.curve_points
+    }
+
+    /// Screen rectangle of a brush rail button from the last frame.
+    pub fn brush_button_rect(&self, kind: BrushKind) -> Option<Rect> {
+        self.brush_rects
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, r)| *r)
+    }
+
+    /// Current custom falloff curve table.
+    pub fn falloff_curve(&self) -> FalloffCurve {
+        self.curve()
+    }
+
+    /// Set the custom curve control points and select the curve falloff (for demos and tests).
+    pub fn set_falloff_curve(&mut self, points: &[[f32; 2]]) -> Result<(), String> {
+        let pts: Vec<(f32, f32)> = points.iter().map(|p| (p[0], p[1])).collect();
+        FalloffCurve::from_points(&pts)?;
+        self.curve_points = points.to_vec();
+        self.falloff = Falloff::Curve;
+        Ok(())
     }
 
     pub fn camera_angles(&self) -> (f32, f32) {
@@ -1161,6 +1489,9 @@ impl EditorApp {
 
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.poll_mesh();
+        self.poll_bake(ctx);
+        self.curve_canvas_rect = None;
+        self.bake_button_rect = None;
         if let Some(deadline) = self.smoke_deadline {
             // The countdown starts at the first frame so CI gets a real window to find.
             let deadline = if self.smoke_armed {
@@ -1436,11 +1767,14 @@ impl EditorApp {
                     .inner_margin(Margin::symmetric(0, 12)),
             )
             .show(ctx, |ui| {
+                self.brush_rects.clear();
                 ui.vertical_centered(|ui| {
                     ui.add_space(2.0);
                     for (kind, icon, tip) in BRUSHES {
                         let active = self.brush == kind;
-                        if theme::icon_button(ui, icon, tip, active, true).clicked() {
+                        let response = theme::icon_button(ui, icon, tip, active, true);
+                        self.brush_rects.push((kind, response.rect));
+                        if response.clicked() {
                             self.brush = kind;
                             if matches!(kind, BrushKind::Grab) {
                                 self.radius = self.radius.max(0.12);
@@ -1551,7 +1885,19 @@ impl EditorApp {
                     );
                     ui.add_space(8.0);
 
-                    ui.label(RichText::new("Falloff").size(12.0).color(theme::MUTED));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Falloff").size(12.0).color(theme::MUTED));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let name = match self.falloff {
+                                Falloff::Smooth => "Smooth",
+                                Falloff::Linear => "Linear",
+                                Falloff::Dome => "Dome",
+                                Falloff::Sharp => "Sharp",
+                                Falloff::Curve => "Custom curve",
+                            };
+                            ui.label(RichText::new(name).size(12.0).color(theme::TEXT));
+                        });
+                    });
                     ui.horizontal(|ui| {
                         for f in Falloff::ALL {
                             let selected = self.falloff == f;
@@ -1560,12 +1906,23 @@ impl EditorApp {
                                 Falloff::Linear => "Linear",
                                 Falloff::Dome => "Dome",
                                 Falloff::Sharp => "Sharp",
+                                Falloff::Curve => "Curve",
                             };
-                            if segment_button(ui, text, selected).clicked() {
-                                self.falloff = f;
+                            if compact_segment_button(ui, text, selected)
+                                .on_hover_text(match f {
+                                    Falloff::Curve => "Custom curve: drag the points below to shape the brush weight.",
+                                    _ => "Built-in falloff preset. Picking one resets the curve to this shape.",
+                                })
+                                .clicked()
+                            {
+                                self.select_falloff(f);
                             }
                         }
                     });
+                    if self.falloff == Falloff::Curve {
+                        ui.add_space(6.0);
+                        self.ui_curve_editor(ui);
+                    }
                     ui.add_space(8.0);
 
                     // Symmetry: mirror planes X, Y and Z, and radial copies around the Y axis.
@@ -1686,6 +2043,12 @@ impl EditorApp {
                             .clicked()
                         {
                             self.do_delete_higher();
+                        }
+                        if segment_button(ui, "Delete lower", false)
+                            .on_hover_text("Delete every level below the active one: the active level becomes the new base (undoable).")
+                            .clicked()
+                        {
+                            self.do_delete_lower();
                         }
                     });
                     ui.label(
@@ -1907,7 +2270,12 @@ impl EditorApp {
                         self.ui_layers(ui);
                     }
                     InspectorTab::Export => {
-// ---- Export
+                    // ---- Bake maps
+                    self.ui_bake(ui);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
                     theme::section_label(ui, "Export");
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
@@ -2287,6 +2655,42 @@ impl EditorApp {
                 self.set_status(
                     StatusKind::Info,
                     format!("Clear mask: {} protected cells.", st.protected_cells),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Blur the protection mask with a box filter so its edge fades.
+    pub fn blur_mask(&mut self, steps: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.blur_mask(steps) {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Blur mask ({} pass(es)): {} protected cells, {} mask blocks.",
+                        steps, st.protected_cells, st.mask_blocks
+                    ),
+                );
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    /// Mask every surface cell of the active level.
+    pub fn mask_all(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        match doc.mask_all() {
+            Ok(st) => {
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Mask all: {} protected cells, {} mask blocks.",
+                        st.protected_cells, st.mask_blocks
+                    ),
                 );
                 self.request_mesh();
             }
@@ -3344,6 +3748,293 @@ impl EditorApp {
         }
     }
 
+    /// Pick a falloff preset or the custom curve. A preset resets the curve points to its shape;
+    /// picking Curve keeps the points from the last preset or edit.
+    pub fn select_falloff(&mut self, f: Falloff) {
+        if f == Falloff::Curve {
+            if self.curve_points.len() < 2 {
+                self.curve_points = preset_curve_points(Falloff::Smooth);
+            }
+        } else {
+            self.curve_points = preset_curve_points(f);
+        }
+        self.falloff = f;
+        self.curve_drag = None;
+    }
+
+    /// Falloff curve editor: a plot of the current weight curve with draggable control points.
+    /// Click empty space to add a point (up to 16), drag a point to move it, double-click an
+    /// interior point to remove it. Endpoints stay at x = 0 and x = 1 and move in y only.
+    fn ui_curve_editor(&mut self, ui: &mut Ui) {
+        let width = ui.available_width();
+        let height = 78.0;
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+        self.curve_canvas_rect = Some(rect);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(6), theme::SURFACE_2);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, theme::LINE),
+            StrokeKind::Inside,
+        );
+        let pad = 9.0;
+        let plot = Rect::from_min_max(rect.min + Vec2::splat(pad), rect.max - Vec2::splat(pad));
+        for i in 1..4 {
+            let x = plot.left() + plot.width() * i as f32 / 4.0;
+            painter.line_segment(
+                [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
+                Stroke::new(1.0_f32, theme::LINE),
+            );
+        }
+        painter.line_segment(
+            [
+                Pos2::new(plot.left(), plot.center().y),
+                Pos2::new(plot.right(), plot.center().y),
+            ],
+            Stroke::new(1.0_f32, theme::LINE),
+        );
+        let to_screen = |x: f32, y: f32| {
+            Pos2::new(
+                plot.left() + x * plot.width(),
+                plot.bottom() - y * plot.height(),
+            )
+        };
+        let curve = self.curve();
+        let n = 56usize;
+        let mut pts = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            pts.push(to_screen(t, curve.eval(t)));
+        }
+        for i in 0..n {
+            let x0 = pts[i].x;
+            let x1 = pts[i + 1].x;
+            let top = pts[i].y.min(pts[i + 1].y);
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x1 + 0.5, plot.bottom())),
+                0,
+                theme::alpha(theme::INFO, 38),
+            );
+        }
+        painter.add(egui::Shape::line(pts, Stroke::new(1.75_f32, theme::INFO)));
+
+        let from_screen = |pos: Pos2| -> (f32, f32) {
+            (
+                ((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0),
+                ((plot.bottom() - pos.y) / plot.height()).clamp(0.0, 1.0),
+            )
+        };
+        let hover_pos = response.hover_pos();
+        let nearest = |pos: Pos2| -> Option<usize> {
+            let mut best = 14.0f32;
+            let mut idx = None;
+            for (i, p) in self.curve_points.iter().enumerate() {
+                let d = (to_screen(p[0], p[1]) - pos).length();
+                if d < best {
+                    best = d;
+                    idx = Some(i);
+                }
+            }
+            idx
+        };
+        let hover_idx = hover_pos.and_then(nearest);
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let idx = match hover_idx {
+                    Some(i) => Some(i),
+                    None => {
+                        let (x, y) = from_screen(pos);
+                        insert_curve_point(&mut self.curve_points, x, y)
+                    }
+                };
+                self.curve_drag = idx;
+            }
+        }
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if response.double_clicked() {
+                    if let Some(i) = hover_idx {
+                        if i > 0 && i + 1 < self.curve_points.len() {
+                            self.curve_points.remove(i);
+                        }
+                    }
+                } else if hover_idx.is_none() {
+                    let (x, y) = from_screen(pos);
+                    let _ = insert_curve_point(&mut self.curve_points, x, y);
+                }
+            }
+        }
+        if response.dragged() {
+            if let (Some(i), Some(pos)) = (self.curve_drag, response.interact_pointer_pos()) {
+                let (x_raw, y) = from_screen(pos);
+                let len = self.curve_points.len();
+                if i == 0 {
+                    self.curve_points[0] = [0.0, y];
+                } else if i + 1 >= len {
+                    self.curve_points[len - 1] = [1.0, y];
+                } else {
+                    let lo = self.curve_points[i - 1][0] + 0.01;
+                    let hi = self.curve_points[i + 1][0] - 0.01;
+                    let x = x_raw.clamp(lo.min(hi), hi.max(lo)).clamp(0.01, 0.99);
+                    self.curve_points[i] = [x, y];
+                }
+            }
+        }
+        if response.drag_stopped() {
+            self.curve_drag = None;
+        }
+        for (i, p) in self.curve_points.iter().enumerate() {
+            let sp = to_screen(p[0], p[1]);
+            let hot = self.curve_drag == Some(i) || hover_idx == Some(i);
+            let r = if hot { 5.0 } else { 4.0 };
+            painter.circle_filled(
+                sp,
+                r,
+                if self.curve_drag == Some(i) {
+                    theme::TEXT
+                } else {
+                    theme::INFO
+                },
+            );
+            painter.circle_stroke(sp, r, Stroke::new(1.5_f32, theme::SURFACE_2));
+        }
+        if response.hovered() && hover_idx.is_some() || response.dragged() {
+            ui.ctx().set_cursor_icon(if response.dragged() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            });
+        }
+        ui.label(
+            RichText::new(format!(
+                "{} points · drag points to shape the weight.\nClick empty space to add a point; double-click one to remove.",
+                self.curve_points.len()
+            ))
+            .size(10.5)
+            .color(theme::FAINT),
+        );
+    }
+
+    /// Bake maps panel in the Export tab: resolution, view, maps, output folder, progress and
+    /// the files from the last bake.
+    fn ui_bake(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Bake maps");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Resolution").size(12.0).color(theme::MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (res, label) in [(2048u32, "2048"), (1024, "1024"), (512, "512")] {
+                    if segment_button(ui, label, self.bake_res == res).clicked() {
+                        self.bake_res = res;
+                    }
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("View").size(12.0).color(theme::MUTED));
+            for view in [
+                BakeView::Front,
+                BakeView::Back,
+                BakeView::Right,
+                BakeView::Left,
+                BakeView::Top,
+                BakeView::Bottom,
+            ] {
+                let label = match view {
+                    BakeView::Front => "Front",
+                    BakeView::Back => "Back",
+                    BakeView::Right => "Right",
+                    BakeView::Left => "Left",
+                    BakeView::Top => "Top",
+                    BakeView::Bottom => "Bottom",
+                };
+                if segment_button(ui, label, self.bake_view == view).clicked() {
+                    self.bake_view = view;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.bake_normal, RichText::new("Normal").size(12.0));
+            ui.checkbox(&mut self.bake_ao, RichText::new("AO").size(12.0));
+            ui.checkbox(&mut self.bake_cavity, RichText::new("Cavity").size(12.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Folder").size(12.0).color(theme::MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bake_dir)
+                    .desired_width(140.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if theme::icon_button(
+                ui,
+                "folder-open",
+                "Pick the output folder for the baked maps",
+                false,
+                true,
+            )
+            .clicked()
+            {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Bake output folder")
+                    .pick_folder()
+                {
+                    self.bake_dir = dir.display().to_string();
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let can_bake = self.doc.is_some()
+            && !self.bake_running
+            && (self.bake_normal || self.bake_ao || self.bake_cavity);
+        ui.horizontal(|ui| {
+            let bake_button = theme::action_button(ui, "download", "Bake maps", true, can_bake);
+            self.bake_button_rect = Some(bake_button.rect);
+            if bake_button.clicked() {
+                self.do_bake();
+            }
+            if self.bake_running {
+                let p = self.bake_progress.load(Ordering::Relaxed) as f32 / 1000.0;
+                ui.label(
+                    RichText::new(format!("{:.0}%", p * 100.0))
+                        .size(12.0)
+                        .color(theme::TEXT)
+                        .family(FontFamily::Monospace),
+                );
+            }
+        });
+        if self.bake_running {
+            let p = self.bake_progress.load(Ordering::Relaxed) as f32 / 1000.0;
+            ui.add(egui::ProgressBar::new(p).desired_height(12.0));
+            ui.label(
+                RichText::new(&self.bake_status)
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        } else if !self.bake_status.is_empty() {
+            let color = match self.bake_status_kind {
+                StatusKind::Good => theme::SUCCESS,
+                StatusKind::Warn | StatusKind::Error => theme::DANGER,
+                StatusKind::Info => theme::MUTED,
+            };
+            ui.label(RichText::new(&self.bake_status).size(11.0).color(color));
+        }
+        if let Some(ms) = self.bake_last_ms {
+            theme::kv_row(ui, "Last bake", &format!("{ms:.0} ms"));
+            for (name, bytes) in &self.bake_files {
+                theme::kv_row(ui, name, &format!("{bytes} B"));
+            }
+        }
+        ui.label(
+            RichText::new(
+                "Normal, AO and cavity PNG maps from the active level in one orthographic view. World-space normals; AO and cavity are 8-bit grey.",
+            )
+            .size(11.0)
+            .color(theme::FAINT),
+        );
+    }
+
     fn ui_mask(&mut self, ui: &mut Ui) {
         theme::section_label(ui, "Mask");
         ui.add_space(2.0);
@@ -3376,6 +4067,9 @@ impl EditorApp {
             if ui.small_button("Shrink").clicked() {
                 self.shrink_mask(1);
             }
+            if ui.small_button("Blur").clicked() {
+                self.blur_mask(1);
+            }
         });
         ui.horizontal(|ui| {
             if ui.small_button("Invert").clicked() {
@@ -3383,6 +4077,9 @@ impl EditorApp {
             }
             if ui.small_button("Clear").clicked() {
                 self.clear_mask();
+            }
+            if ui.small_button("Mask all").clicked() {
+                self.mask_all();
             }
         });
         if let Some(doc) = &self.doc {
@@ -4322,6 +5019,77 @@ impl EditorApp {
             self.dialog = None;
         }
     }
+}
+
+/// Insert a control point at `(x, y)` into sorted curve points (max 16). Returns the index of
+/// the new point, or the index of an endpoint when `x` lands on one. Points nearer than 0.02
+/// in x to an existing point are not added.
+fn insert_curve_point(points: &mut Vec<[f32; 2]>, x: f32, y: f32) -> Option<usize> {
+    if points.len() < 2 {
+        return None;
+    }
+    if x <= 0.02 {
+        return Some(0);
+    }
+    if x >= 0.98 {
+        return Some(points.len() - 1);
+    }
+    if points.iter().any(|p| (p[0] - x).abs() < 0.02) {
+        return points.iter().position(|p| (p[0] - x).abs() < 0.02);
+    }
+    if points.len() >= CURVE_MAX_POINTS {
+        return None;
+    }
+    let idx = points
+        .iter()
+        .position(|p| p[0] > x)
+        .unwrap_or(points.len() - 1);
+    points.insert(idx, [x, y.clamp(0.0, 1.0)]);
+    Some(idx)
+}
+
+/// Five control points that reproduce a named falloff preset in the curve editor.
+fn preset_curve_points(f: Falloff) -> Vec<[f32; 2]> {
+    [0.0, 0.25, 0.5, 0.75, 1.0]
+        .iter()
+        .map(|&x| [x, f.weight(x)])
+        .collect()
+}
+
+/// A tighter segment button for rows of five (for example the falloff presets) inside the
+/// 268 px inspector column.
+fn compact_segment_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT);
+    let width = (galley.size().x + 12.0).max(40.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let fill = if selected || response.hovered() {
+        theme::SURFACE_3
+    } else {
+        theme::SURFACE_2
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    let stroke_col = if selected {
+        theme::LINE_STRONG
+    } else {
+        theme::LINE
+    };
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, stroke_col),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        if selected { theme::TEXT } else { theme::MUTED },
+    );
+    response
 }
 
 fn segment_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {

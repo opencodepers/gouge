@@ -17,6 +17,10 @@ pub struct ScreenshotOptions {
     pub social_card: bool,
     pub view: Option<String>,
     pub tab: Option<String>,
+    /// Open the custom falloff curve editor with a shaping curve (Sculpt tab screenshots).
+    pub curve: bool,
+    /// Bake the maps into this folder before the screenshot (Export tab screenshots).
+    pub bake: Option<PathBuf>,
 }
 
 pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
@@ -63,6 +67,22 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         }
         if let Some(t) = &opts.tab {
             app.set_inspector_tab(t);
+        }
+        if opts.curve {
+            app.set_falloff_curve(&[
+                [0.0, 1.0],
+                [0.18, 0.92],
+                [0.42, 0.55],
+                [0.68, 0.32],
+                [0.86, 0.12],
+                [1.0, 0.0],
+            ])?;
+        }
+        if let Some(dir) = &opts.bake {
+            app.set_bake_dir(&dir.display().to_string());
+            app.set_bake_options(512, gouge_core::BakeView::Front);
+            app.do_bake();
+            app.wait_for_bake();
         }
         // Extraction runs on a worker thread; screenshots wait for the fresh mesh.
         app.wait_for_mesh();

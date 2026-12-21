@@ -10,12 +10,12 @@ Rust and wgpu. Native on Linux, macOS and Windows, with a headless CLI and a bui
 <p align="center">
   <a href="https://github.com/opencodepers/gouge/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/opencodepers/gouge/ci.yml?branch=main&style=flat-square&label=ci&labelColor=141415&color=F4F4F5" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F4F4F5?style=flat-square&labelColor=141415" alt="MIT license"></a>
-  <a href="https://github.com/opencodepers/gouge/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/version-v1.1.0-F4F4F5?style=flat-square&labelColor=141415" alt="Version v1.1.0"></a>
+  <a href="https://github.com/opencodepers/gouge/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/version-v1.2.0-F4F4F5?style=flat-square&labelColor=141415" alt="Version v1.2.0"></a>
   <img src="https://img.shields.io/badge/rust-1.100.1%20tested-F4F4F5?style=flat-square&labelColor=141415" alt="Tested with Rust 1.100.1">
   <img src="https://img.shields.io/badge/platforms-linux%20%7C%20macOS%20%7C%20windows-F4F4F5?style=flat-square&labelColor=141415" alt="Platforms: Linux, macOS, Windows">
 </p>
 
-> **v1.1.0 "Feel" ships the things a ZBrush user notices first.** **Full symmetry**: mirror planes X, Y and Z combine with 1 to 32 radial copies around Y for sculpt strokes, polypaint and polygroup paint. **Lazy mouse** stroke smoothing keeps the brush a set radius behind the cursor and catches up at stroke end. **Editor polish**: Symmetry and Lazy mouse controls in the Sculpt tab, camera presets (Front, 3/4, Side, Back, Top), a Wire toggle and `[` `]` radius / `,` `.` strength quick keys. **Per-subtool materials** shade merged renders (clay, stone, terracotta, graphite), stored in **`.gouge` format version 6** with v1 to v5 files still opening. The windowed desktop app, hardware GPU timings and the macOS/Windows binaries remain unverified below.
+> **v1.2.0 "Subdivision, masks, brushes and maps" closes the biggest gaps on the v1.1.0 parity list.** **Multires levels** gain **Delete lower** so the active level can become the new base (subdivide, sculpt high, step down, edit the base and keep the detail on return already shipped in v0.3.0 and was made fast in v1.0.0). **Masks** gain **Mask all** and a soft **Blur** (the mask brush, polygroups, mask views and grow/shrink/invert shipped in v0.4.0/v0.5.0). **Brushes**: a real **falloff curve editor** (33 samples, up to 16 points) and three new brushes, **Clay**, **Trim** and **Polish** (11 in total). **Maps**: bake **normal** (world-space), **ambient occlusion** and **cavity** PNG maps at 16 to 4096 px from six orthographic views, with a **Bake maps** panel and progress bar in the editor, five CLI options, MCP `bake_maps` and batch steps. `.gouge` stays **format version 6**; v1 to v5 files still open. Limits are stated plainly: no UV unwrap or tangent-space bake, selection is polygroups only, and the windowed desktop app, hardware GPU timings and the macOS/Windows binaries remain unverified below.
 
 ## What it is
 
@@ -25,12 +25,23 @@ The same engine powers four front ends:
 
 | Crate | Binary | What it does |
 | --- | --- | --- |
-| `gouge-core` | library | Sparse voxel/SDF volume, multires level stack, morph layers, subtools, polygroups, masks, polypaint, cavity masks, insert mesh, brushes, strokes, full symmetry (X/Y/Z mirrors and radial around Y), lazy mouse smoothing, undo/redo, remesh polish, `.gouge` format v6, starter shapes |
+| `gouge-core` | library | Sparse voxel/SDF volume, multires level stack (subdivide, delete higher, delete lower), morph layers, subtools, polygroups, masks (hard and blurred), polypaint, cavity masks, insert mesh, 11 brushes (draw, inflate, smooth, flatten, clay, trim, polish, pinch, grab, mask, unmask), falloff curve, strokes, full symmetry (X/Y/Z mirrors and radial around Y), lazy mouse smoothing, undo/redo, remesh polish, PNG map baking (normal, AO, cavity), `.gouge` format v6, starter shapes |
 | `gouge-mesh` | library | Dual-contouring extraction with colour/mask/group attributes, normals, view colour modes, QEM decimation (plain and weighted), quad-dominant pairing (plain and loop-guided), curvature/guide retopology with edge-loop guidance and loop stats, fast grid-based split by polygroup, merged subtool extraction with per-vertex material slots, OBJ/PLY/STL export with vertex colour, OBJ import, voxelization |
 | `gouge-render` | library | wgpu viewport renderer: orbit camera, clay/stone/terracotta/graphite materials per subtool in merged renders, optional vertex colour, studio floor, optional wireframe overlay, PNG output on software Vulkan |
-| `gouge-app` | `gouge-editor` | Desktop editor (eframe/egui 0.31 + wgpu 24): viewport, inspector tabs (Sculpt, Paint, Topology, Subtools, Export), Symmetry X/Y/Z/Radial and Lazy mouse in Sculpt, camera presets and Wire toggle in the viewport, quick radius/strength keys, Blockout and Morph layers sections in Subtools, view switch, colour brushes and palette, masks, insert mesh, multires, remesh polish, retopology with loop guidance, subtools, file dialogs, headless `--screenshot` |
-| `gouge-cli` | `gouge` | Headless commands: `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `layers`, `layer-add`, `layer-select`, `layer-strength`, `layer-mute`, `layer-remove`, `layer-bake`, `symmetry`, `groups`, `group-*`, `mask-*`, `paint`, `paint-fill`, `paint-clear`, `pick-color`, `insert-mesh`, `subtools`, `subtool-*`, `subtool-material`, `import`, `export`, `render`, `batch`, `mcp` |
-| `gouge-mcp` | library | Built-in Model Context Protocol server over stdio (56 tools) |
+| `gouge-app` | `gouge-editor` | Desktop editor (eframe/egui 0.31 + wgpu 24): viewport, inspector tabs (Sculpt, Paint, Topology, Subtools, Export), 11-brush rail, falloff presets with the curve editor, Symmetry X/Y/Z/Radial and Lazy mouse in Sculpt, camera presets and Wire toggle in the viewport, quick radius/strength keys, Blockout and Morph layers sections in Subtools, view switch, colour brushes and palette, mask Blur and Mask all, insert mesh, multires with Delete lower, remesh polish, retopology with loop guidance, subtools, Bake maps panel with progress in Export, file dialogs, headless `--screenshot` with `--curve` and `--bake DIR` |
+| `gouge-cli` | `gouge` | Headless commands: `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `delete-lower`, `retopo`, `layers`, `layer-add`, `layer-select`, `layer-strength`, `layer-mute`, `layer-remove`, `layer-bake`, `symmetry`, `groups`, `group-*`, `mask-*`, `mask-all`, `mask-blur`, `paint`, `paint-fill`, `paint-clear`, `pick-color`, `insert-mesh`, `subtools`, `subtool-*`, `subtool-material`, `bake`, `import`, `export`, `render`, `batch`, `mcp` |
+| `gouge-mcp` | library | Built-in Model Context Protocol server over stdio (60 tools) |
+
+## v1.2.0 "Subdivision, masks, brushes and maps" (measured on the named VM, release binaries)
+
+Four items from the v1.1.0 gap list, all shipped. Details, limits and numbers: [CHANGELOG](docs/CHANGELOG.md), [PERFORMANCE](docs/PERFORMANCE.md), [SPEC](docs/SPEC.md), [BRUSHES](docs/BRUSHES.md), [BAKING](docs/BAKING.md), decisions D-62 to D-66.
+
+| Item | Shipped | Measured (AMD Ryzen 7 3800X, 2 vCPUs, 3.9 GiB, llvmpipe) |
+| --- | --- | --- |
+| Subdivision levels | Multires (subdivide, sculpt high, step down, edit base, detail kept on return) shipped in v0.3.0 and sped up in v1.0.0; v1.2.0 adds `delete_lower_levels` (active level becomes the new base), CLI `delete-lower`, MCP `delete_lower_levels`, batch `delete_lower` and editor **Delete lower**, all undoable; format stays v6 | sphere 64 -> 128 (batch): subdivide 131.8 ms (1,880 blocks); inflate at level 1, 3 dabs, 4.2 ms (65 blocks); inflate at level 0, 1 dab, 67.8 ms (34 blocks plus upward propagation); clay at level 1, 1 dab, 8.6 ms (64 blocks); 2-level file 7,012,860 B |
+| Masking and selection | Mask brush, unmask, group/cavity masks, grow, shrink, invert, clear, per-level storage and the blue `--view mask` tint shipped in v0.4.0/v0.5.0; v1.2.0 adds `mask_all`, soft masks with `blur_mask` (1 to 16 box-filter passes), CLI `mask-all`, `mask-blur`, MCP `mask_all`, `blur_mask`, batch steps and editor **Mask all**, **Blur**; selection is polygroups | head res 128: mask brush 24 dabs, 146 blocks, 13.9 ms; grow 1 step 23.1 ms (200 protected cells); blur 1 step 154.0 ms; blur 4 steps 633.2 ms; `mask_all` 36.6 ms (1,195,008 cells, 2,456 blocks); invert 37.9 ms; clear 0.6 ms |
+| Brush quality | `Falloff::Curve` + `FalloffCurve` (33 samples, 2 to 16 control points) with editor curve graph (drag, click to add, double-click to remove), CLI `--falloff curve --falloff-curve`, MCP `falloff_curve`, batch; new brushes **clay**, **trim**, **polish** (11 brushes total) with rail icons | sphere res 128, one dab, radius 0.1 strength 0.6: draw 1.5 ms / 39 blocks; clay 1.9 ms / 40; trim 1.5 ms / 4; polish 3.6 ms / 39; inflate linear 1.7 ms / 46; inflate narrow curve 1.5 ms / 4; inflate 9-point curve 1.6 ms / 46 |
+| Maps and export | `bake_volume`, `write_bake_files`, `decode_png_map` in core: normal (world-space), AO and cavity PNG maps at 16 to 4096 px from six orthographic views; CLI `bake`, MCP `bake_maps`, batch `bake`, editor **Bake maps** panel in Export with resolution, view, map checkboxes, folder picker, worker thread, progress bar, percent and file sizes | stone head res 128 with stone strokes (188,080 triangles, front view, 31.2% coverage): 256 px 465.9 ms; 512 px 1,766.9 ms; 1024 px 6,720.3 ms on 2 threads (364,731 B normal, 69,434 B AO, 146,472 B cavity) and 11,784.8 ms on 1 thread; editor 512 bake 1,714 ms on the worker thread |
 
 ## v1.1.0 "Feel" (measured on the named VM, release binaries)
 
@@ -57,6 +68,34 @@ Six requested items, five shipped and one left out with its reason. Details, lim
 | Adaptive remesh density | **not shipped**; one resolution per level is assumed by the block grid, resampler, extraction, propagation, split, retopo and file format; left out rather than half-built with regression risk | not measured |
 
 ## Showcase
+
+### v1.2.0 images (script `scripts/build-v12-showcase.sh`)
+
+![Editor Sculpt tab with the falloff curve editor open at 1440 x 900](examples/renders/v12-editor-falloff-curve.png)
+
+*The real editor on the Sculpt tab at 1440 x 900 with **Curve** selected: the five falloff buttons (Smooth, Linear, Dome, Sharp, Curve) fit the inspector column, the curve graph shows the 6-point soft curve with its control points, and the brush rail has 11 buttons including Clay, Trim and Polish. Below the curve editor sit Symmetry, Lazy mouse and Multires with the new **Delete lower** button.*
+
+![Editor Export tab with the Bake maps panel after baking three 512 px maps](examples/renders/v12-editor-bake.png)
+
+*The real editor on the Export tab at 1440 x 900 after a real 512 px front-view bake of the stone head on the worker thread: **Bake maps** panel above Export with resolution, view, Normal/AO/Cavity checkboxes, folder field, **Bake maps** button, status line with time and coverage, **Last bake** and the three file sizes (1,714 ms measured).*
+
+![Baked normal map of the stone head, 1024 px front view](examples/renders/v12-map-normal.png)
+![Baked ambient occlusion map of the stone head, 1024 px front view](examples/renders/v12-map-ao.png)
+![Baked cavity map of the stone head, 1024 px front view](examples/renders/v12-map-cavity.png)
+
+*Baked maps from `gouge bake head.gouge --out maps --res 1024 --view front`: world-space normal (RGB `n * 0.5 + 0.5`), ambient occlusion (8-bit grey; soft darkening around the brows, nose and cheeks, mean 250 on this smooth clay head) and cavity (8-bit grey Laplacian at 4 voxels; ridges bright, cavities dark, with contour rings on the smooth blended shapes). Miss pixels are black; 31.2% coverage.*
+
+![Multires: fine ridges at level 2 riding on a bulge sculpted at the base level](examples/renders/v12-multires.png)
+
+*Multires: a res-64 sphere subdivided twice to 256 v/unit, four fine ridges sculpted at level 2, a broader arc at level 128, then a large bulge inflated at the base level 64; the render is back at level 2, where the fine detail rides on the base-level bulge.*
+
+![Four rows of brushes: draw bumps, clay pads, trim-cut tops and polished tops](examples/renders/v12-brushes.png)
+
+*Brush rows on a res-144 sphere, top to bottom: five **draw** bumps (reference), five **clay** pads (flat layers), five bumps shaved flat by **trim**, and five bumps rounded by **polish** (trim plus neighbour relaxation). All real CLI strokes, rendered in one clay frame.*
+
+![Masked sphere: blurred blue mask band with inflate bumps outside it](examples/renders/v12-mask.png)
+
+*Soft mask and protection: a mask band painted across the equator of a res-128 sphere, grown 2 steps and blurred 4 steps, then rows of inflate bumps above and below plus one dab in the band centre that changed nothing. Rendered with `--view mask`; the blue tint is the real mask, fading at the band edges.*
 
 ### v1.1.0 images (script `scripts/build-v11-showcase.sh`)
 
@@ -178,20 +217,20 @@ All images below are real output from this repository. The 3D renders come from 
 
 *A sphere at 1200 voxels per unit with one draw stroke: 13,701,380 triangles, rendered at 1024 x 1024 on llvmpipe. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for the measured numbers.*
 
-## Features (through v1.1.0)
+## Features (through v1.2.0)
 
 ### Sculpt engine (`gouge-core`)
 
 - Sparse voxel/SDF volume: 8 x 8 x 8 cell blocks, 9 x 9 x 9 float samples per block, active blocks only near the surface, plus a narrow solid z-range per block column for the interior.
-- Brushes: **draw**, **inflate**, **smooth**, **flatten**, **pinch**, **grab**, **mask** and **unmask**.
-  - Negative strength carves with **inflate**, **flatten**, **pinch** and **smooth**.
+- Brushes (11): **draw**, **inflate**, **smooth**, **flatten**, **clay**, **trim**, **polish**, **pinch**, **grab**, **mask** and **unmask**.
+  - Negative strength carves with **inflate**, **flatten**, **pinch** and **smooth**; **clay** cuts a layer; **trim** fills valleys; **polish** trims inward and relaxes.
   - Masked cells are skipped by every brush except unmask.
-- Brush radius, strength, falloff (smooth, linear, dome, sharp) and dab spacing.
+- Brush radius, strength, falloff (`smooth`, `linear`, `dome`, `sharp`, or a custom **curve** from 2 to 16 control points baked into 33 samples), and dab spacing. Details in [docs/BRUSHES.md](docs/BRUSHES.md).
 - Stroke buffering: points snap to the surface, dabs are spaced along each path, and one stroke is one undo step.
 - **Full symmetry** (v1.1.0): mirror planes X = 0, Y = 0 and Z = 0 combine (up to 8 images) and `radial` copies (1 to 32) rotate around the Y axis; images that land on the same world point within 1e-6 units are applied once, so strokes on a plane or axis are not doubled. Applies to sculpt strokes, polypaint and polygroup paint. `SculptDoc::symmetry()`, `set_symmetry(Symmetry)`, `radial_count()`; `BrushParams.symmetry_y`, `symmetry_z`, `radial`; `StrokeSpec` per-call overrides. Symmetry is a document flag, not an undo step.
 - **Lazy mouse** (v1.1.0): `BrushParams.lazy` (world units, 0 = off). The dab path becomes a smoothed path sampled every `max(0.2 * lazy, voxel)`, and the brush anchor stays `lazy` behind the cursor, re-spaced with the normal dab spacing; at stroke end the anchor catches up to the final point. Lazy 0 is the plain path, so old strokes and golden hashes are identical.
 - Local undo and redo: a stroke entry stores only the first-touch blocks it changed (shared read-only block data) plus its dabs; redo restores them and replays the dabs. A remesh entry stores the volume before the remesh. History budget is 1 GiB by default (adjustable), the oldest entries are dropped over budget and the newest is always kept. History is not saved in `.gouge` files.
-- **Multires levels**: a stack of complete sparse levels. `levels[0]` is the base; each `subdivide` doubles the resolution (up to 6 levels and 8192 voxels per unit). Sculpting at a high level stores detail only there; `set-level` switches the active level at any time without an undo step; `delete-higher` drops the levels above the active one. A change on a lower level propagates its low-frequency delta into every higher level, so detail sculpted higher up survives stepping down and back up; since v1.0.0 only blocks above changed low blocks are visited and the low-field patch is cached (the 3-level head base stroke takes 0.24 to 0.28 s instead of about 10 s, and the result is tested equal to the full pass). Undo/redo records the level; undoing a lower-level stroke restores the propagated blocks on all higher levels, and undoing a remesh restores the levels it removed. `set_level` is not an undo step.
+- **Multires levels**: a stack of complete sparse levels. `levels[0]` is the base; each `subdivide` doubles the resolution (up to 6 levels and 8192 voxels per unit). Sculpting at a high level stores detail only there; `set-level` switches the active level at any time without an undo step; `delete-higher` drops the levels above the active one; since v1.2.0 `delete-lower` drops the levels below the active one and makes the active level the new base (undoable, layers on kept levels renumbered). A change on a lower level propagates its low-frequency delta into every higher level, so detail sculpted higher up survives stepping down and back up; since v1.0.0 only blocks above changed low blocks are visited and the low-field patch is cached (the 3-level head base stroke takes 0.24 to 0.28 s instead of about 10 s, and the result is tested equal to the full pass). Undo/redo records the level; undoing a lower-level stroke restores the propagated blocks on all higher levels, and undoing a remesh restores the levels it removed. `set_level` is not an undo step.
 - **Morph layers** (v1.0.0): non-destructive field offsets on the active multires level of the active subtool: `add_layer`, `select_layer`, `set_layer_strength` (-1..1), `set_layer_muted`, `remove_layer`, `bake_layer`, `layers_info`. The evaluated level is `clamp(base + sum(effective * delta))` computed from the exact stored base, so strength changes and mutes do not drift. With a layer selected, strokes on that level record into it divided by its strength instead of editing the base; layers are level-local (no propagation). Strength, mute, remove and bake are undoable (one step each); selecting is not. A split clears layers, remesh and `delete-higher` prune layers on removed levels, merge keeps them on the merged level, and undo/redo restores them.
 - **Remesh polish**: trilinear resampling to a new resolution (voxels per unit or millimetres, 100 mm per unit) with 0 to 4 smoothing passes, plus `snap_grid` (origin on a whole new voxel), `project` (up to 4 Newton steps onto the old zero level set) and `fill_holes` with a block limit (default 64) for sealed cavities. Since v1.0.0 remesh **keeps higher levels** (the delta is propagated into them), **carries masks, polygroups and colour** to the new grid by the nearest old grid point (`higher_levels_kept`, `masks_kept`, `groups_kept`, `colors_kept` in its stats) and prunes layers on the remeshed level. Remesh acts on the active level and is undoable. **Adaptive density is not implemented**: one resolution per level is assumed by the block grid and extraction, and that is why the conditional v1.0.0 item was left out.
 - Parallel field edits, remesh resampling, smoothing and dual-contouring extraction on all CPU cores (capped at 16 threads), with deterministic output for any thread count (`--threads N`, `GOUGE_THREADS`).
@@ -199,7 +238,8 @@ All images below are real output from this repository. The 3D renders come from 
 - **Polygroups and masks** (v0.4.0): face sets over the grid with ids 1..255 (0 = ungrouped), stored per block per level. `paint_group` (sphere paint on band cells), `fill_group` (whole surface of the active level; does not stop at painted borders), `clear_groups`, `groups_info`. Mask operations: `mask_by_group` with invert, `grow_mask`, `shrink_mask` (6-neighbour layers), `invert_mask`, `clear_mask`. All undoable. Masks and polygroups survive level switches and save/load; a new subdivided level starts empty; since v1.0.0 remesh and split keep them (before v1.0.0 a remesh dropped them on the remeshed level).
 - **Subtools** (v0.4.0): several volumes per document, each with its own name, level stack, active level, visibility and material. `add_subtool`, `switch_subtool`, `rename_subtool`, `set_subtool_visible`, `set_subtool_material`, `duplicate_subtool`, `remove_subtool`, `merge_subtool` (boolean union on the active level; source resampled when needed; higher levels of the active subtool dropped, layers on the merged level kept with a refreshed base), `apply_split`. Undoable and saved. `split_by_polygroup` since v1.0.0 keeps every level, mask, polygroup and colour on both parts (v0.4.0 kept only the active level and lost masks and polygroups).
 - **Polypaint** (v0.5.0): colour is stored per grid cell in sparse RGB blocks (`Volume.color`, 729 RGB samples per 8 x 8 x 8 cell block, 2,187 bytes), per level. `paint_color(points, radius, color, strength)` blends surface cells along the snapped points (mask weakens the blend; since v1.1.0 the full symmetry images apply); `fill_color` fills the whole surface; `fill_group_color` fills one polygroup; `clear_color`; `color_info`; `pick_color` reads the blended colour at a point. Painted cells are saved in `.gouge`; unpainted areas keep the plain base colour. Since v1.0.0 remesh carries colour to the new grid and split copies it to both parts on every level (v0.5.0 remesh dropped colour on the remeshed level); merge and retopology sample or transfer colour; decimation averages colours on collapse. **Limit:** colour is per grid cell, so colour resolution follows the voxel grid; pure black reads as unpainted.
-- **Masks** (v0.5.0): `mask_by_cavity(threshold, invert)` masks surface cells whose discrete-Laplacian cavity curvature is above the threshold (inverse world units, default 1.0); `grow_mask` now uses a local block map and is 5 to 7 times faster (79 to 117 ms per step on the res-256 sphere). Masked cells are skipped by sculpt, colour and fill brushes.
+- **Masks** (v0.5.0): `mask_by_cavity(threshold, invert)` masks surface cells whose discrete-Laplacian cavity curvature is above the threshold (inverse world units, default 1.0); `grow_mask` now uses a local block map and is 5 to 7 times faster (79 to 117 ms per step on the res-256 sphere). Masked cells are skipped by sculpt, colour and fill brushes. Since v1.2.0 `mask_all()` masks every surface cell and `blur_mask(steps)` (1 to 16 box-filter passes) makes a soft mask; the mask brush weights by the falloff curve. Selection uses polygroups (paint, fill, mask by group, split by group); there is no lasso or rectangle selection tool.
+- **Map baking** (v1.2.0): `bake_volume(&Volume, &BakeOptions, progress)` and `write_bake_files(dir, &result)` bake `normal.png` (world-space RGB), `ao.png` and `cavity.png` (8-bit grey) by orthographic ray marching in one of six views at 16 to 4096 px; deterministic across thread counts, with a cached block sampler and per-row progress. **Limits:** no UV unwrap or tangent basis, active level only, 8-bit PNG only; see [docs/BAKING.md](docs/BAKING.md).
 - **Insert mesh** (v0.5.0): `insert_volume` builds a starter shape (`sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`) or a voxelized OBJ on the active grid and min-unions it into the active level: world position, size of the largest dimension, XYZ Euler rotation in degrees, optional X mirror. `remesh_join` then resamples the level at the same resolution with detail projection (`--no-remesh` / `remesh_join: false` skips it). Each step is undoable. Since v1.0.0 the join remesh keeps higher levels and carries masks, polygroups and colour to the new grid; the res-192 sphere + cylinder case takes 3.56 s (v0.5.0: 4.71 s, and it dropped them).
 - Starter shapes: `sphere`, `cube`, `cylinder`, `cone`, `torus`, `head`, `blob`.
 
@@ -230,33 +270,34 @@ All images below are real output from this repository. The 3D renders come from 
 
 - Meridian dark studio UI with Inter and JetBrains Mono, Lucide icons only, no emoji or typed glyphs.
 - Viewport rendered offscreen by `gouge-render` and shown as an egui texture: left drag sculpts, right drag orbits, Shift + right drag or middle drag pans, wheel zooms.
-- Brush rail with tooltips, plus inspector controls for radius, strength, spacing, falloff, the **Symmetry** row (X, Y, Z buttons and a Radial drag value 1 to 16), a **Lazy mouse** slider (0 to 0.20) and the brush hint. Quick keys while no text field has focus: `[` / `]` scale radius by 0.9 / 1.1; `,` / `.` change strength by -0.05 / +0.05. Viewport bottom-left: **Front**, **3/4**, **Side**, **Back**, **Top** camera preset buttons and a **Wire** toggle for the wireframe overlay.
+- Brush rail with 11 tool buttons and tooltips (Clay, Trim and Polish added in v1.2.0 with real Lucide icons), plus inspector controls for radius, strength, spacing, falloff (five preset buttons plus the **curve editor**: 78 px graph, drag points, click to add, double-click to remove, shown only when **Curve** is selected), the **Symmetry** row (X, Y, Z buttons and a Radial drag value 1 to 16), a **Lazy mouse** slider (0 to 0.20) and the brush hint. Quick keys while no text field has focus: `[` / `]` scale radius by 0.9 / 1.1; `,` / `.` change strength by -0.05 / +0.05. Viewport bottom-left: **Front**, **3/4**, **Side**, **Back**, **Top** camera preset buttons and a **Wire** toggle for the wireframe overlay.
 - Mesh extraction on a background worker thread: the viewport keeps showing the last mesh with a spinner chip and "Extracting mesh" status while the new mesh is built; strokes send only new dabs per drag step.
-- Multires section: active level readout (`N / M · v/unit`), Subdivide, Up, Down and Delete higher.
+- Multires section: active level readout (`N / M · v/unit`), Subdivide, Up, Down, Delete higher and **Delete lower** (v1.2.0).
 - Remesh control with a voxels-per-unit or millimetre toggle, resolution slider, seam smoothing slider, Snap to voxel grid, Project detail and Fill small holes checkboxes, and a last-remesh summary.
+- **Bake maps** panel (v1.2.0, at the top of the Export tab): resolution 512 / 1024 / 2048, six view buttons, Normal / AO / Cavity checkboxes, output folder field with a picker, **Bake maps** button, progress bar and percent while a worker thread bakes, status line with map count, time and pixel coverage, **Last bake** time and one row per file with its byte size.
 - Export section: Decimate slider (5% to 100%, off at 100%) and a Quad-dominant toggle for OBJ and PLY; the Export and PLY buttons apply these settings and the status line reports the decimation and quad counts.
 - **Retopology section** (v0.4.0): target quad slider (100 to 20,000), curvature slider, Guide tool toggle with Clear guides and a guide count; dragging on the viewport in guide mode records a guide polyline snapped to the surface. A **Loop guidance** checkbox (on by default, v1.0.0) selects loop-guided pairing. Run retopo shows quads, quad % against the plain baseline, loops, mean loop length, loop quad %, triangles, faces, vertices, mean and max surface distance before and after, boundary edges and retopo resolution; Export OBJ writes the faces of that run (so exported quads equal the reported `quads`) next to the document. There is no retopology preview in the viewport.
 - **Inspector tabs** (v0.5.0): the inspector is split into **Sculpt**, **Paint**, **Topology**, **Subtools** and **Export** tabs, so the below-fold problem at 900 px is fixed: each tab shows its own controls. `--tab NAME` sets the initial tab.
 - **View switch** (v0.5.0): Clay, Painted, Mask and Groups buttons set the viewport view mode; `--view MODE` sets it at start, and dragging a colour brush switches to Painted automatically.
 - **Paint tab** (v0.5.0): view switch, 8-swatch palette, hex field and Pick (eyedropper on click), Colour brush toggle (left drag paints in the viewport), Fill, Fill group and Clear paint, painted cell and colour block counts. In the left rail the Mask and Unmask brushes stay; when the colour brush is on, a left drag paints colour instead of sculpting.
 - **Insert mesh panel** (in Paint, v0.5.0): shape selector (sphere, cube, cylinder, cone, torus, head, blob), optional size, X/Y/Z rotation in degrees, Mirror X, Remesh join toggle, optional OBJ path and Insert.
-- **Mask controls** (in Paint, v0.5.0): Cavity threshold and Mask cavity; the existing polygroup, Grow, Shrink, Invert and Clear controls are under **Topology** with the retopology and subtool tools.
+- **Mask controls** (in Paint, v0.5.0): Cavity threshold and Mask cavity, **Mask all** and **Blur** (v1.2.0, Blur applies 1 box-filter pass per click); the existing polygroup, Grow, Shrink, Invert and Clear controls are under **Topology** with the retopology and subtool tools. The mask shows as a blue tint with the **Mask** view.
 - **Subtool panel** (in Subtools): list with visibility checkbox, select, Merge into active and Remove per row, Add sphere, Duplicate, Split group and Rename. The viewport shows the active subtool. Below the subtool controls, the **Morph layers** section (v1.0.0): one row per layer (select, mute, strength drag value, **B** bake, **x** remove), **Add layer** and **Base** buttons, and a hint line; the Add layer button sits at y = 714..730 at 1440 x 900, inside the viewport without scrolling.
 - Material swatches with a live viewport preview and a floor toggle; since v1.1.0 choosing a swatch also stores that material on the active subtool, so merged renders use per-subtool materials.
 - Undo/redo buttons and shortcuts with the undo history memory readout; file actions (new, open, save `.gouge`, import OBJ, export OBJ/PLY) with native file dialogs; drag-and-drop of `.gouge` and `.obj` files onto the window; document stats and status bar.
-- Headless `--screenshot` mode for CI and for the showcase images in this README, `--smoke-test` for the windowed CI check, and `--view MODE` / `--tab NAME` startup flags for both screenshot and windowed modes.
+- Headless `--screenshot` mode for CI and for the showcase images in this README, `--smoke-test` for the windowed CI check, `--view MODE` / `--tab NAME` startup flags for both screenshot and windowed modes, and `--curve` and `--bake DIR` (v1.2.0) to show the curve editor or run a real 512 bake before the screenshot.
 
 ### CLI (`gouge`)
 
-- `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `retopo`, `layers`, `layer-add`, `layer-select`, `layer-strength`, `layer-mute`, `layer-remove`, `layer-bake`, `symmetry`, `groups`, `group-paint`, `group-fill`, `group-clear`, `mask-group`, `mask-grow`, `mask-shrink`, `mask-invert`, `mask-clear`, `mask-cavity`, `paint`, `paint-fill`, `paint-clear`, `pick-color`, `insert-mesh`, `subtools`, `subtool-add`, `subtool-select`, `subtool-rename`, `subtool-visible`, `subtool-duplicate`, `subtool-remove`, `subtool-merge`, `subtool-split`, `subtool-material`, `import`, `export`, `render`, `batch`, `mcp`, plus `--version` and `--threads N`.
-- `new` and `brush` take `--symmetry-x`, `--symmetry-y`, `--symmetry-z` and `--radial N` (1..=32); `brush` takes `--lazy R` (world units); `symmetry` sets any subset of `--x`, `--y`, `--z`, `--radial`; `subtool-material --index N --material NAME` sets a subtool material; `remesh` takes `--res`, `--voxel-size-mm`, `--smooth`, `--snap-grid`, `--project`, `--fill-holes` and `--hole-limit`; `export` takes `--decimate <ratio>`, `--quads` and `--all` (merge visible subtools); `render` takes `--wireframe`, `--retopo N` and `--view clay|painted|mask|polygroup`; `paint` takes `--points`, `--color`, `--radius`, `--strength`; `paint-fill` takes `--color` and optional `--group`; `mask-cavity` takes `--threshold` and `--invert`; `insert-mesh` takes `--shape` or `--file`, `--at`, `--size`, `--rotation`, `--mirror-x`, `--no-remesh`; `subtool-add` takes `--offset`; coordinates that can be negative accept hyphen values; batch steps cover all new operations; `info` shows `active_level`, `level_count` and paint info.
+- `new`, `open`, `info`, `brush`, `remesh`, `subdivide`, `levels`, `set-level`, `delete-higher`, `delete-lower`, `retopo`, `layers`, `layer-add`, `layer-select`, `layer-strength`, `layer-mute`, `layer-remove`, `layer-bake`, `symmetry`, `groups`, `group-paint`, `group-fill`, `group-clear`, `mask-group`, `mask-grow`, `mask-shrink`, `mask-invert`, `mask-clear`, `mask-cavity`, `mask-all`, `mask-blur`, `paint`, `paint-fill`, `paint-clear`, `pick-color`, `insert-mesh`, `subtools`, `subtool-add`, `subtool-select`, `subtool-rename`, `subtool-visible`, `subtool-duplicate`, `subtool-remove`, `subtool-merge`, `subtool-split`, `subtool-material`, `bake`, `import`, `export`, `render`, `batch`, `mcp`, plus `--version` and `--threads N`.
+- `new` and `brush` take `--symmetry-x`, `--symmetry-y`, `--symmetry-z` and `--radial N` (1..=32); `brush` takes `--lazy R` (world units), `--falloff curve` and `--falloff-curve "x:y,x:y"`, and `--brush clay|trim|polish`; `bake PATH --out DIR [--res N] [--view V] [--maps m,m] [--ao-directions N] [--ao-steps N] [--ao-radius-voxels R] [--cavity-radius-voxels R] [--json]` bakes maps; `delete-lower`, `mask-all` and `mask-blur --steps N` complete multires and masks; `symmetry` sets any subset of `--x`, `--y`, `--z`, `--radial`; `subtool-material --index N --material NAME` sets a subtool material; `remesh` takes `--res`, `--voxel-size-mm`, `--smooth`, `--snap-grid`, `--project`, `--fill-holes` and `--hole-limit`; `export` takes `--decimate <ratio>`, `--quads` and `--all` (merge visible subtools); `render` takes `--wireframe`, `--retopo N` and `--view clay|painted|mask|polygroup`; `paint` takes `--points`, `--color`, `--radius`, `--strength`; `paint-fill` takes `--color` and optional `--group`; `mask-cavity` takes `--threshold` and `--invert`; `insert-mesh` takes `--shape` or `--file`, `--at`, `--size`, `--rotation`, `--mirror-x`, `--no-remesh`; `subtool-add` takes `--offset`; coordinates that can be negative accept hyphen values; batch steps cover all new operations; `info` shows `active_level`, `level_count` and paint info.
 - Every command that reports data has a `--json` flag.
 - Batch scripts run a pipeline of steps in one process. See [docs/CLI.md](docs/CLI.md).
 
 ### MCP server (`gouge mcp`)
 
 - JSON-RPC 2.0 over stdio, protocol version `2025-03-26` (with fallback to older versions requested by the client).
-- 56 tools: the 39 v0.4.0 tools, the seven v0.5.0 tools (`paint_color`, `fill_color`, `fill_group_color`, `clear_color`, `pick_color`, `mask_by_cavity`, `insert_mesh`), `blockout` and `list_blockout_presets` (v0.6.0), the seven v1.0.0 morph layer tools (`layers`, `add_layer`, `select_layer`, `set_layer_strength`, `set_layer_muted`, `remove_layer`, `bake_layer`) and `set_subtool_material` (v1.1.0). `set_symmetry` takes any subset of `x`, `y`, `z`, `radial`; `create_document` and `apply_stroke` take `symmetry_y`, `symmetry_z`, `radial`, and `apply_stroke` takes `lazy`; `sculpt_info` reports `format_version`, `symmetry_y`, `symmetry_z`, `radial`, paint and layer info; `render_viewport` takes `view` and reports `vertex_color` and `subtool_materials`; `export_mesh` reports `color`; `retopo` takes `loops` and reports loop and before/after distance stats; `split_subtool` reports levels and attribute counters. Server version `1.1.0`.
+- 60 tools: the 39 v0.4.0 tools, the seven v0.5.0 tools (`paint_color`, `fill_color`, `fill_group_color`, `clear_color`, `pick_color`, `mask_by_cavity`, `insert_mesh`), `blockout` and `list_blockout_presets` (v0.6.0), the seven v1.0.0 morph layer tools (`layers`, `add_layer`, `select_layer`, `set_layer_strength`, `set_layer_muted`, `remove_layer`, `bake_layer`), `set_subtool_material` (v1.1.0), and (v1.2.0) `delete_lower_levels`, `blur_mask`, `mask_all` and `bake_maps`. `set_symmetry` takes any subset of `x`, `y`, `z`, `radial`; `create_document` and `apply_stroke` take `symmetry_y`, `symmetry_z`, `radial`, and `apply_stroke` takes `lazy`, `falloff: "curve"` and `falloff_curve: [[x, y], ...]`; `list_brushes` lists 11 brushes; `bake_maps` writes `normal.png`, `ao.png`, `cavity.png`; `sculpt_info` reports `format_version`, `symmetry_y`, `symmetry_z`, `radial`, paint and layer info; `render_viewport` takes `view` and reports `vertex_color` and `subtool_materials`; `export_mesh` reports `color`; `retopo` takes `loops` and reports loop and before/after distance stats; `split_subtool` reports levels and attribute counters. Server version `1.2.0`.
 - Tool list, schemas and client config in [docs/MCP.md](docs/MCP.md).
 
 ## Quick start
@@ -267,8 +308,8 @@ You need a stable Rust toolchain (tested with 1.100.1) and the usual Cargo build
 
 ```bash
 cargo build --release --locked -p gouge-cli -p gouge-app
-./target/release/gouge --version        # gouge 1.1.0
-./target/release/gouge-editor --version # gouge-editor 1.1.0
+./target/release/gouge --version        # gouge 1.2.0
+./target/release/gouge-editor --version # gouge-editor 1.2.0
 ```
 
 ### Desktop app
@@ -343,6 +384,13 @@ gouge subtool-add head.gouge --shape torus --res 64 --name ring --material terra
 gouge subtool-material head.gouge --index 1 --material graphite
 gouge render head.gouge --out scene.png --json   # reports "subtool_materials": true
 
+# v1.2.0: falloff curve, new brushes, delete lower, soft masks and baked maps
+gouge brush head.gouge --brush clay --points "0.1,0.2,0.45;0.2,0.25,0.42" --radius 0.12 --strength 0.7 \
+  --falloff curve --falloff-curve "0:1,0.3:0.8,0.6:0.3,1:0"
+gouge set-level head.gouge --level 1 && gouge delete-lower head.gouge
+gouge mask-all head.gouge && gouge mask-blur head.gouge --steps 4
+gouge bake head.gouge --out maps --res 1024 --view front --maps normal,ao,cavity --json
+
 # Numbers for any document
 gouge info head.gouge --json
 ```
@@ -366,21 +414,27 @@ A session: call `create_document` with `{"shape": "sphere", "res": 96}`, then `a
 
 ## Downloads
 
-Release **v1.1.0** on the [releases page](https://github.com/opencodepers/gouge/releases/tag/v1.1.0) has 9 assets:
+Release **v1.2.0** on the [releases page](https://github.com/opencodepers/gouge/releases/tag/v1.2.0) has 9 assets:
 
 | Asset | Contents |
 | --- | --- |
-| `gouge-v1.1.0-linux-x86_64.tar.gz` + `.sha256` | `gouge` and `gouge-editor` for Linux x86_64, README, LICENSE, examples |
-| `gouge-v1.1.0-macos-arm64.tar.gz` + `.sha256` | `gouge` and `gouge-editor` for macOS arm64, README, LICENSE, examples |
-| `gouge-v1.1.0-windows-x86_64.zip` + `.sha256` | `gouge.exe` and `gouge-editor.exe` for Windows x86_64, README, LICENSE, examples |
-| `gouge-v1.1.0-source.tar.gz` + `.sha256` | Source tree at tag `v1.1.0` |
-| `gouge-v1.1.0-SHA256SUMS.txt` | Combined SHA-256 for every archive |
+| `gouge-v1.2.0-linux-x86_64.tar.gz` + `.sha256` | `gouge` and `gouge-editor` for Linux x86_64, README, LICENSE, examples |
+| `gouge-v1.2.0-macos-arm64.tar.gz` + `.sha256` | `gouge` and `gouge-editor` for macOS arm64, README, LICENSE, examples |
+| `gouge-v1.2.0-windows-x86_64.zip` + `.sha256` | `gouge.exe` and `gouge-editor.exe` for Windows x86_64, README, LICENSE, examples |
+| `gouge-v1.2.0-source.tar.gz` + `.sha256` | Source tree at tag `v1.2.0` |
+| `gouge-v1.2.0-SHA256SUMS.txt` | Combined SHA-256 for every archive |
 
-The Linux archive was built and checked on the build VM. The macOS arm64 and Windows x86_64 archives are built by the release workflow on GitHub runners (`.github/workflows/release.yml`); they were not run on the build VM. Verify downloads with `sha256sum -c gouge-v1.1.0-linux-x86_64.tar.gz.sha256` or compare against `gouge-v1.1.0-SHA256SUMS.txt`.
+The Linux archive was built and checked on the build VM. The macOS arm64 and Windows x86_64 archives are built by the release workflow on GitHub runners (`.github/workflows/release.yml`); they were not run on the build VM. Verify downloads with `sha256sum -c gouge-v1.2.0-linux-x86_64.tar.gz.sha256` or compare against `gouge-v1.2.0-SHA256SUMS.txt`.
 
 ## Verified and unverified
 
-Verified on the build VM (Freebuff cloud VM, Linux 7.0.0-38-generic x86_64, no display, Rust 1.100.1; this session the VM reported **2 vCPUs of an AMD Ryzen 7 3800X and 3.9 GiB RAM**; Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`; release binaries `gouge 1.1.0` and `gouge-editor 1.1.0`):
+Verified on the build VM (Freebuff cloud VM, Linux 7.0.0-38-generic x86_64, no display, Rust 1.100.1; this session the VM reported **2 vCPUs of an AMD Ryzen 7 3800X and 3.9 GiB RAM**; Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`; release binaries `gouge 1.2.0` and `gouge-editor 1.2.0`):
+
+- `cargo test --workspace --locked`: **128 tests pass** (59 core: 16 engine, 2 golden against v0.1.0 hashes, 7 v0.2, 5 v0.3, 2 v0.4, 2 v0.5, 8 v0.6, 6 v1.0, 5 v1.1, 6 v1.2; 23 mesh: 7 mesh, 1 golden, 2 decimation, 3 quads, 4 topology, 2 v0.5, 2 v1.0, 2 v1.1; 11 headless editor: 10 input, 1 v1.2; 20 CLI integration: 18 cli including the `gouge mcp` stdio subprocess, 2 v1.2; 15 MCP protocol: 14 protocol, 1 v1.2). `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` pass.
+- **v1.2.0 features** (release binaries, `scripts/bench-v12.sh`, `scripts/build-v12-showcase.sh`): the falloff curve and three new brushes, Delete lower, soft masks and the baked normal/AO/cavity maps are measured in the table near the top and in [docs/PERFORMANCE.md](docs/PERFORMANCE.md); the eight v1.2.0 showcase PNGs were generated from release binaries and checked by eye. Format stays v6; v1 to v5 files still open.
+- **Earlier releases** (v0.1.0 to v1.1.0): measurements for the 13.7 million triangle document, remesh, multires, retopology, blockout, morph layers, symmetry, lazy mouse, merged materials, split, join remesh and low-level propagation are recorded in [docs/PERFORMANCE.md](docs/PERFORMANCE.md) under their named VMs.
+
+The v1.1.0 verification list follows (same VM, earlier release binaries):
 
 - `cargo test --workspace --locked`: **118 tests pass** (53 core: 16 engine, 2 golden against v0.1.0 hashes, 7 v0.2, 5 v0.3, 2 v0.4, 2 v0.5, 8 v0.6, 6 v1.0, 5 v1.1; 23 mesh: 7 mesh, 1 golden, 2 decimation, 3 quads, 4 topology, 2 v0.5, 2 v1.0, 2 v1.1; 10 headless editor input; 18 CLI integration; 14 MCP protocol). `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` pass.
 - **v1.1.0 features** (release binaries, `scripts/bench-v11.sh`, `scripts/build-v11-showcase.sh`): symmetry, lazy mouse, merged per-subtool material renders and the 1440 x 900 editor screenshot are measured in the table near the top and in [docs/PERFORMANCE.md](docs/PERFORMANCE.md). The four v1.1.0 showcase PNGs were generated from release binaries and checked by eye. Format version 6 round trips symmetry, clamps radial to 1..=32, and opens v5 files with symmetry off.
@@ -435,8 +489,10 @@ Not verified on the build VM:
 - [docs/CLI.md](docs/CLI.md): every command, flag, JSON shape, stroke spec and batch step.
 - [docs/MCP.md](docs/MCP.md): MCP tools, schemas, errors, client config.
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): the 10M+ triangle proof, named machine, method, limits.
-- [docs/ROADMAP.md](docs/ROADMAP.md): v0.1.0 to v1.1.0 (done) and later ideas.
-- [docs/CHANGELOG.md](docs/CHANGELOG.md) and [docs/DECISIONS.md](docs/DECISIONS.md): release notes and numbered design decisions.
+- [docs/ROADMAP.md](docs/ROADMAP.md): v0.1.0 to v1.2.0 (done) and later ideas.
+- [docs/BRUSHES.md](docs/BRUSHES.md): the 11 brushes, falloff presets and the curve editor, measured dab times.
+- [docs/BAKING.md](docs/BAKING.md): normal, AO and cavity baking from the CLI, MCP and the editor, with limits.
+- [docs/CHANGELOG.md](docs/CHANGELOG.md), [docs/releases/v1.2.0.md](docs/releases/v1.2.0.md) and [docs/DECISIONS.md](docs/DECISIONS.md): release notes and numbered design decisions.
 - [docs/BRAND.md](docs/BRAND.md): Meridian tokens, the Gouge mark, voice and asset rules.
 - [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): build, test, style, release steps.
 - [examples/README.md](examples/README.md): stroke specs and batch scripts.

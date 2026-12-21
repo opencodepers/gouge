@@ -1,6 +1,79 @@
 # Performance
 
-This page records what was measured for v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v1.2.0 on the build VM (measured 2026-12-21)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X (**2 vCPUs visible**), **3,910 MiB RAM (3.9 GiB)**, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`, `gouge 1.2.0` and `gouge-editor 1.2.0` release binaries (`cargo build --release --locked -p gouge-cli -p gouge-app`). Script: `scripts/bench-v12.sh`.
+
+### Brushes and falloff curve (sphere res 128, one dab at (0.25, 0.35, 0.25), radius 0.1, strength 0.6; copy of the base file each time)
+
+| Brush / falloff | Dabs | Blocks changed | Stroke ms (in-process) | Whole CLI call ms (load + stroke + save) |
+| --- | --- | --- | --- | --- |
+| draw, smooth | 1 | 39 | 1.5 | 82.0 |
+| clay, smooth | 1 | 40 | 1.9 | 79.3 |
+| trim, smooth | 1 | 4 | 1.5 | 82.5 |
+| polish, smooth | 1 | 39 | 3.6 | 241.9 (outlier) |
+| inflate, linear | 1 | 46 | 1.7 | 92.0 |
+| inflate, curve `0:1,1:0` | 1 | 46 | 1.7 | 69.2 |
+| inflate, curve 5-point smooth table | 1 | 46 | 1.8 | 67.5 |
+| inflate, curve `0:1,0.2:0,1:0` (narrow) | 1 | 4 | 1.5 | 90.7 |
+| inflate, curve 9 points | 1 | 46 | 1.6 | 79.9 |
+
+Block count follows the support of the weight: the narrow curve touches 4 blocks instead of 46. Whole CLI call time is dominated by load and save of the res-128 file (68 to 92 ms usually; one run of the polish row took 242 ms on the shared VM). Polish is the only brush that reads neighbours for every sample, which is why its stroke is about twice the draw stroke.
+
+### Masks (head res 128, mask brush stroke then batch: grow, blur, mask all, invert, clear)
+
+| Operation | Protected cells | Mask blocks | ms (in-process) |
+| --- | --- | --- | --- |
+| mask brush, 24 dabs, blocks changed | — | 146 blocks changed | 13.9 |
+| `mask_grow` 1 step | 200 | 128 | 23.1 |
+| `mask_blur` 1 step | 163 (>= 128) | 128 | 154.0 |
+| `mask_blur` 4 steps | 22 | 128 | 633.2 |
+| `mask_blur` 1 step on the blurred mask | 12 | 128 | 167.3 |
+| `mask_all` | 1,195,008 | 2,456 | 36.6 |
+| `mask_invert` | 0 | 122 | 37.9 |
+| `mask_clear` | 0 | 0 | 0.6 |
+
+`protected_cells` counts cells at mask 128 or above, so it drops as the blur softens the mask; the block count stays because the soft values occupy the same blocks. Blur is a 6-neighbour box filter over every mask block: about 155 ms per pass at res 128. Batch total wall time including open: 1,257.8 ms.
+
+### Multires (sphere 64 -> 128, one batch)
+
+| Step | Result | ms |
+| --- | --- | --- |
+| `subdivide` 0 -> 1 | 128 v/unit, 1,880 active blocks | 131.8 |
+| inflate at level 1, 3 dabs | 65 blocks | 4.2 |
+| `set_level` 0 | res 64 | — |
+| inflate at level 0, 1 dab | 34 blocks (+ propagation to level 1) | 67.8 |
+| `set_level` 1 | res 128 | — |
+| clay at level 1, 1 dab | 64 blocks | 8.6 |
+
+The base-level dab costs about 15 times the high-level dab because it propagates its delta upward; the saved 2-level file is 7,012,860 bytes. `delete_lower_levels` itself only moves level data and renumbers; its cost is dominated by the undo snapshot of the removed levels.
+
+### Bake (stone head res 128 with the stone strokes, 188,080 triangles, front view, 31.2% coverage, 2 worker threads unless noted)
+
+| Run | Hits | Bake ms | normal | ao | cavity |
+| --- | --- | --- | --- | --- | --- |
+| all maps, 256 px | 20,470 | 465.9 | 36,037 B | 7,848 B | 14,015 B |
+| all maps, 512 px | 81,812 | 1,766.9 | 112,426 B | 22,702 B | 46,052 B |
+| all maps, 1024 px | 327,236 | 6,720.3 | 364,731 B | 69,434 B | 146,472 B |
+| all maps, 1024 px, 1 thread | 327,236 | 11,784.8 | 364,731 B | 69,434 B | 146,472 B |
+| normal only, 1024 px | 327,236 | 6,399.3 | 364,731 B | — | — |
+| ao only, 1024 px | 327,236 | 7,403.2 | — | 69,434 B | — |
+| cavity only, 1024 px | 327,236 | 6,103.3 | — | — | 146,472 B |
+
+`bake_ms` includes ray marching and PNG encoding (not file writes); whole CLI call adds 7 to 16 ms load and the PNG writes. Ray marching dominates: AO and cavity together add under 1.5 s at 1024 px. A first version of the marcher without the per-row block cache and the longer step outside the stored band took 17.6 s for the 1024 px three-map bake on the same VM; the cached sampler brought it to 6.7 s (the script measures the shipped code). Output bytes are identical for 1 thread and 2 threads (tested in `tests/v12.rs`). Editor: the 512 bake in `v12-editor-bake.png` took 1,714 ms on the worker thread.
+
+### Checks
+
+- 128 tests pass (core 59, mesh 23, editor 11, CLI 20, MCP 15); `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets --locked -- -D warnings` clean.
+- `scripts/build-v12-showcase.sh` wrote 8 PNGs; the 1024 px bake maps and the two 1440 x 900 editor screenshots (`v12-editor-falloff-curve.png`, `v12-editor-bake.png`) were checked by eye.
+
+### Not measured in v1.2.0
+
+- Windowed desktop interaction, live native dialogs, hardware GPU timings and the macOS/Windows binaries (no display and no GPU on the VM).
+- Bake times on large sculpts or on more than 2 vCPUs; the bake is CPU bound and scales with covered pixels and map count, not with triangle count.
+- Editor frame times while a bake runs in the background.
 
 ## v1.1.0 on the build VM (measured 2026-12-20)
 
