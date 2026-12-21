@@ -14,30 +14,38 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install Linux graphics libraries and gdb
+      - name: Install Linux graphics libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gdb mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6 libx11-xcb1 libgl1 libwayland-client0
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6 libx11-xcb1 libgl1 libwayland-client0
       - name: Build v13 test
         run: cargo test -p gouge-app --test v13 --locked --no-run
-      - name: Loop direct runs
+      - name: Cargo test v13 three times
         run: |
-          BIN=$(ls -t target/debug/build/gouge-app/*/out/v13-* | head -1)
-          echo BIN=$BIN
-          cat /proc/sys/kernel/randomize_va_space
-          ulimit -a
-          for i in 1 2 3 4 5 6 7 8 9 10; do
+          for i in 1 2 3; do
             set +e
-            "$BIN" --test-threads=4 > /tmp/run$i.log 2>&1
+            cargo test -p gouge-app --test v13 --locked > /tmp/ct$i.log 2>&1
             code=$?
             set -e
-            echo "direct run $i exit=$code"
-            if [ $code -ne 0 ]; then tail -30 /tmp/run$i.log; fi
+            echo "cargo test v13 run $i exit=$code"
+            if [ $code -ne 0 ]; then tail -15 /tmp/ct$i.log; fi
           done
-      - name: Gdb with ASLR on
+      - name: Direct binary from package dir three times
         run: |
           BIN=$(ls -t target/debug/build/gouge-app/*/out/v13-* | head -1)
           for i in 1 2 3; do
-            echo "=== gdb run $i"
-            gdb -batch -ex 'set disable-randomization off' -ex 'handle SIGPIPE nostop noprint pass' -ex 'run --test-threads=4' -ex 'echo \n=== CRASH ===\n' -ex 'bt 50' -ex 'thread apply all bt 20' --args "$BIN" 2>&1 | grep -vE '^\[(New|Thread)' | tail -160 || true
+            set +e
+            (cd crates/gouge-app && "$PWD/../../../$BIN" --test-threads=4 > /tmp/dr$i.log 2>&1)
+            code=$?
+            set -e
+            echo "direct pkg dir run $i exit=$code"
+            if [ $code -ne 0 ]; then tail -15 /tmp/dr$i.log; fi
           done
+      - name: Full workspace test
+        run: |
+          set +e
+          cargo test --workspace --locked > /tmp/ws.log 2>&1
+          code=$?
+          set -e
+          echo "workspace test exit=$code"
+          if [ $code -ne 0 ]; then grep -nE 'Running|test result|error|SIGSEGV|signal' /tmp/ws.log | tail -30; fi
