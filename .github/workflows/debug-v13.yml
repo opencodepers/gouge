@@ -14,38 +14,41 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install Linux graphics libraries
+      - name: Install Linux graphics libraries and gdb
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6 libx11-xcb1 libgl1 libwayland-client0
-      - name: Build v13 test
-        run: cargo test -p gouge-app --test v13 --locked --no-run
-      - name: Cargo test v13 three times
+          sudo apt-get install -y --no-install-recommends gdb mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6 libx11-xcb1 libgl1 libwayland-client0
+      - name: Build all tests
+        run: cargo test --workspace --locked --no-run
+      - name: Workspace test loop with core dumps
         run: |
+          echo "core_pattern before: $(cat /proc/sys/kernel/core_pattern)"
+          echo 'core.%e.%p' | sudo tee /proc/sys/kernel/core_pattern || true
+          echo "core_pattern after: $(cat /proc/sys/kernel/core_pattern)"
+          ulimit -c unlimited
           for i in 1 2 3; do
             set +e
-            cargo test -p gouge-app --test v13 --locked > /tmp/ct$i.log 2>&1
+            RUST_BACKTRACE=1 cargo test --workspace --locked > /tmp/ws$i.log 2>&1
             code=$?
             set -e
-            echo "cargo test v13 run $i exit=$code"
-            if [ $code -ne 0 ]; then tail -15 /tmp/ct$i.log; fi
+            echo "ws run $i exit=$code"
+            if [ $code -ne 0 ]; then
+              grep -nE 'Running|test result|error|SIGSEGV|signal|overflow' /tmp/ws$i.log | tail -25
+              ls -la crates/gouge-app/core* 2>/dev/null || echo 'no core in gouge-app'
+              ls -la /home/runner/work/gouge/gouge/core* 2>/dev/null || true
+              CORE=$(ls -t crates/gouge-app/core* 2>/dev/null | head -1)
+              if [ -n "$CORE" ]; then
+                gdb -batch -ex 'bt 40' -ex 'thread apply all bt 15' "$1" "$CORE" 2>&1 | head -200 || true
+              fi
+            fi
           done
-      - name: Direct binary from package dir three times
+      - name: Workspace test with big test stack
         run: |
-          BIN=$(ls -t target/debug/build/gouge-app/*/out/v13-* | head -1)
-          for i in 1 2 3; do
+          for i in 1 2; do
             set +e
-            (cd crates/gouge-app && "$PWD/../../../$BIN" --test-threads=4 > /tmp/dr$i.log 2>&1)
+            RUST_MIN_STACK=16777216 cargo test --workspace --locked > /tmp/wsb$i.log 2>&1
             code=$?
             set -e
-            echo "direct pkg dir run $i exit=$code"
-            if [ $code -ne 0 ]; then tail -15 /tmp/dr$i.log; fi
+            echo "big-stack ws run $i exit=$code"
+            if [ $code -ne 0 ]; then grep -nE 'Running|test result|error|SIGSEGV|signal|overflow' /tmp/wsb$i.log | tail -25; fi
           done
-      - name: Full workspace test
-        run: |
-          set +e
-          cargo test --workspace --locked > /tmp/ws.log 2>&1
-          code=$?
-          set -e
-          echo "workspace test exit=$code"
-          if [ $code -ne 0 ]; then grep -nE 'Running|test result|error|SIGSEGV|signal' /tmp/ws.log | tail -30; fi
