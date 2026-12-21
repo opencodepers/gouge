@@ -20,15 +20,24 @@ jobs:
           sudo apt-get install -y --no-install-recommends gdb mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libx11-6 libxcursor1 libxrandr2 libxi6 libx11-xcb1 libgl1 libwayland-client0
       - name: Build v13 test
         run: cargo test -p gouge-app --test v13 --locked --no-run
-      - name: Info
-        run: |
-          uname -a
-          ldd --version | head -1
-          ulimit -a
-          grep -m1 'model name' /proc/cpuinfo
-          grep -m1 flags /proc/cpuinfo | tr ' ' '\n' | grep -E 'avx|sse' | tr '\n' ' '; echo
-      - name: Run under gdb
+      - name: Loop direct runs
         run: |
           BIN=$(ls -t target/debug/build/gouge-app/*/out/v13-* | head -1)
           echo BIN=$BIN
-          gdb -batch -ex 'handle SIGPIPE nostop noprint pass' -ex 'run --test-threads=4' -ex 'bt 40' -ex 'thread apply all bt 15' --args "$BIN" 2>&1 | tail -220
+          cat /proc/sys/kernel/randomize_va_space
+          ulimit -a
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            set +e
+            "$BIN" --test-threads=4 > /tmp/run$i.log 2>&1
+            code=$?
+            set -e
+            echo "direct run $i exit=$code"
+            if [ $code -ne 0 ]; then tail -30 /tmp/run$i.log; fi
+          done
+      - name: Gdb with ASLR on
+        run: |
+          BIN=$(ls -t target/debug/build/gouge-app/*/out/v13-* | head -1)
+          for i in 1 2 3; do
+            echo "=== gdb run $i"
+            gdb -batch -ex 'set disable-randomization off' -ex 'handle SIGPIPE nostop noprint pass' -ex 'run --test-threads=4' -ex 'echo \n=== CRASH ===\n' -ex 'bt 50' -ex 'thread apply all bt 20' --args "$BIN" 2>&1 | grep -vE '^\[(New|Thread)' | tail -160 || true
+          done
