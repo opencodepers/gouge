@@ -488,7 +488,9 @@ fn v14_mask_tools_and_render_preview() {
     let info = call_ok(&mut s3, "sculpt_info", json!({}));
     assert!(info["volume"]["mask_blocks"].as_u64().unwrap() > 0);
 
-    // A curvy stroke (different triangle count) makes the layout stale.
+    // A curvy stroke makes the layout stale. Clear the imported mask first: Draw is
+    // mask-aware, so a fully masked mesh would not move and the layout would stay valid.
+    call_ok(&mut s3, "clear_mask", json!({}));
     call_ok(
         &mut s3,
         "apply_stroke",
