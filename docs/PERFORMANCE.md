@@ -1,6 +1,58 @@
 # Performance
 
-This page records what was measured for v1.5.0, v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v1.6.0, v1.5.0, v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v1.6.0 on the build VM (measured 2026-12-22)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, **Intel Xeon E-2386G CPU @ 3.50 GHz, 4 vCPUs visible** (`lscpu CPU(s): 4`), **15,988 MiB RAM (15.6 GiB)** (`free -m total`), no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)` where rendering is involved (software Vulkan; every render number is a CPU / llvmpipe number), `gouge 1.6.0` and `gouge-editor 1.6.0` release binaries (`cargo build --release --locked -p gouge-cli -p gouge-app`). Script: `scripts/bench-v16.sh` (default threads = all cores the VM reports; times are one run on the shared VM and vary between runs). The VM type is shared: v1.5.0 notes reported 4 vCPUs and 7.9 GiB, this session reported 4 vCPUs and 15.6 GiB.
+
+### Clip-curve Plane against Stroke (sphere res 64 with a draw bump, head res 64 with a clay bump and a carved dent)
+
+| Shape / res | Mode | Vertices before -> after | Triangles before -> after | Dabs | Blocks changed | Stroke ms | Extract ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| sphere / 64 | plane | 19,838 -> 11,652 | 39,672 -> 23,106 | 0 | 296 | 9.84 | 12.95 |
+| sphere / 64 | stroke | 19,838 -> 20,234 | 39,672 -> 40,464 | 15 | 73 | 20.23 | 12.28 |
+| head / 64 | plane | 23,350 -> 16,014 | 46,692 -> 31,838 | 0 | 290 | 8.99 | 7.88 |
+| head / 64 | stroke | 23,350 -> 23,424 | 46,692 -> 46,840 | 21 | 22 | 11.11 | 51.35 |
+
+Both modes change the mesh hash and record one undo step (`undo_depth 1`); the stroke mode row lists its dabs. Clip-curve Stroke with dynamic topology: sphere res 24, radius 0.10, min radius 4 voxels, max res 96 -> one step to **res 48**, 26 dabs, 24 blocks, 39.56 ms stroke, 10,872 vertices / 21,740 triangles, one level (dynamic topology drops higher levels like a remesh, as documented).
+
+### Bake keeps higher multires levels and layers (sphere res 24, three levels 24 / 48 / 96, one layer stroke, two deformers bend x 0.35 + taper y 0.4)
+
+| Run | Result |
+| --- | --- |
+| Before bake | 3 levels, active level 0, layer 4 blocks, 2,676 vertices / 5,348 triangles |
+| Bake | `baked=2`, `levels_baked=3`, `higher_levels_kept=2`, `layers_resampled=1`, 64 active blocks, 3,872,448 bytes, 162.12 ms CLI call |
+| After bake | 3 levels at res 24 / 48 / 96 (all kept), active level 0, 1 layer with 4 blocks, 0 deformers, 2,824 vertices / 5,644 triangles |
+
+The CLI is a fresh process so `undo_depth` is 0 there; the core test checks that one undo restores levels, layers and deformers.
+
+### Shell copy against `--no-copy` (sphere res 64, masked cap, painted colour, one polygroup, one layer stroke; shell 0.08, smooth 2)
+
+| Mode | `region_cells` | `masks_copied` | `color_cells` | `groups_copied` | `layers_copied` | Blocks | Vertices / triangles | Mask / colour / group blocks | Layers / layer blocks | Wall ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| copy (default) | 7,096 | 7,096 | 7,096 | 6,820 | 1 | 38 | 2,081 / 4,078 | 38 / 38 / 38 | 1 / 6 | 31.26 |
+| `--no-copy` | 7,096 | 0 | 0 | 0 | 0 | 38 | 2,081 / 4,078 | 0 / 0 / 0 | 0 / 0 | 36.75 |
+
+Copy changes only the attributes (same mesh count), and the copy fits in the same one undo step as the new subtool.
+
+### Multi-ray thickness check and void cells (cube res 64 thin shell 0.05 with floor 0.07; sphere res 64 shell 0.05 with floor 0.30)
+
+| Shape | Rays | Cone deg | Cells | Thin | Thin % | Min measured | Mean | Void cells | ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| cube | 1 | 0 | 40,877 | 35,730 | 87.41 | 0.0466 | 0.0546 | 0 | 251.02 |
+| cube | 5 | 30 | 40,877 | 38,906 | 95.18 | 0.0348 | 0.0528 | 0 | 582.93 |
+| cube | 9 | 60 | 40,877 | 39,531 | 96.71 | 0.0131 | 0.0511 | 0 | 689.88 |
+| sphere | 1 | 0 | 53,453 | 53,453 | 100.00 | 0.0345 | 0.1146 | 0 | 514.49 |
+| sphere | 5 | 30 | 53,453 | 53,453 | 100.00 | 0.0275 | 0.0892 | 8,153 | 1,742.42 |
+| sphere | 9 | 60 | 53,453 | 53,453 | 100.00 | 0.0221 | 0.0874 | 15,593 | 2,529.00 |
+
+Cone rays find more thin cells on the cube wall (87.41% -> 95.18% -> 96.71%) and lower the measured minimum. The void column is a re-entry counter: on the closed sphere shell, grazing cone rays leave the wall and hit the shell again, so the count is non-zero there while the cube shell is flat enough to read 0. The hollow-document test (`crates/gouge-core/tests/v16.rs`) checks that an inner solid behind an air gap is reported as a void. `--rays 1 --cone-deg 0` reproduces the v1.5.0 single-ray check.
+
+### Tests, showcase and checks (v1.6.0)
+
+- `scripts/build-v16-showcase.sh` produces 4 scenes as 6 renders and 6 editor screenshots at 1440 x 900 (dark and light) = 12 files plus copies in `assets/showcase/`, generated with the release binaries on llvmpipe.
+- 230 tests pass, 1 ignored, 0 failed (core 87, mesh 49 + 1 ignored, render 5, CLI 33, MCP 25, editor 31); `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` pass.
 
 ## v1.5.0 on the build VM (measured 2026-12-22)
 

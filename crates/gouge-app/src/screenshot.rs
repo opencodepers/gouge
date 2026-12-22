@@ -64,6 +64,16 @@ pub struct ScreenshotOptions {
     pub thin_min: Option<f32>,
     /// Mark thin cells during the thickness check.
     pub mark_thin: bool,
+    /// Brush kind selected before the screenshot (Sculpt tab screenshots).
+    pub brush: Option<String>,
+    /// Clip-curve mode: `plane` or `stroke` (Sculpt tab screenshots).
+    pub clip_mode: Option<String>,
+    /// Do not copy mask, colour, polygroups and layers when extracting a shell.
+    pub no_shell_copy: bool,
+    /// Rays per surface cell for the thickness check (1 to 9).
+    pub rays: Option<u8>,
+    /// Cone half-angle in degrees for the thickness check (0 to 60).
+    pub cone_deg: Option<f32>,
 }
 
 /// Parse "x,y,z;x,y,z" into world points.
@@ -140,6 +150,16 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         if let Some(t) = &opts.tab {
             app.set_inspector_tab(t);
         }
+        if let Some(name) = &opts.brush {
+            let kind = gouge_core::BrushKind::parse(name)
+                .ok_or_else(|| format!("unknown brush '{name}'"))?;
+            app.set_brush_kind(kind);
+        }
+        if let Some(name) = &opts.clip_mode {
+            let mode = gouge_core::ClipMode::parse(name)
+                .ok_or_else(|| format!("unknown clip mode '{name}' (plane or stroke)"))?;
+            app.set_clip_mode(mode);
+        }
         app.set_preview_settings(
             opts.preview,
             opts.cavity.unwrap_or(0.7),
@@ -198,12 +218,17 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
             let source = gouge_core::ShellSource::parse(parts[2])
                 .ok_or_else(|| format!("unknown shell source '{}'", parts[2]))?;
             app.set_shell_options(thickness, smooth, source)?;
+            app.set_shell_copy(!opts.no_shell_copy);
             if !app.do_extract_shell() {
                 return Err(format!(
                     "extract shell before screenshot failed: {}",
                     app.status_text()
                 ));
             }
+        }
+        if opts.rays.is_some() || opts.cone_deg.is_some() {
+            let (rays, cone) = app.thin_ray_options();
+            app.set_thin_ray_options(opts.rays.unwrap_or(rays), opts.cone_deg.unwrap_or(cone))?;
         }
         if opts.thickness_check {
             if let Some(min) = opts.thin_min {

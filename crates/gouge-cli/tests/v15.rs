@@ -244,6 +244,7 @@ fn v15_deform_shell_and_thickness_cli() {
         "2",
         "--source",
         "mask",
+        "--no-copy",
         "--json",
     ]);
     assert_eq!(shell["source"], "mask");

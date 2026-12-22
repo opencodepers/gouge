@@ -301,6 +301,9 @@ fn v15_shell_tab_mouse_controls_above_fold() {
     app.wait_for_mesh();
     frame(&mut app, &ctx, vec![]);
     assert!(app.set_inspector_tab("shell"));
+    // Extract without copying attributes so the mask starts empty and Mark thin cells records
+    // its own undo step (v1.6.0 copies masks by default).
+    app.set_shell_copy(false);
     frame(&mut app, &ctx, vec![]);
 
     let all = [
@@ -449,6 +452,11 @@ fn v15_screenshot_deform_shell_and_thickness() {
         thickness_check: false,
         thin_min: None,
         mark_thin: false,
+        brush: None,
+        clip_mode: None,
+        no_shell_copy: false,
+        rays: None,
+        cone_deg: None,
     };
     screenshot::run(&base).expect("deform screenshot");
     let png = std::fs::read(&out).expect("deform screenshot written");

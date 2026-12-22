@@ -264,12 +264,13 @@ fn v15_shell_and_thickness_tools() {
     assert!(call_err(&mut s, "extract_shell", json!({})).contains("mask"));
     assert!(call_err(&mut s, "extract_shell", json!({"thickness": 0.0})).contains("thickness"));
 
-    // Mask everything, then extract a thin shell.
+    // Mask everything, then extract a thin shell without copying attributes so Mark thin
+    // cells has its own undo step (v1.6.0 copies masks by default).
     call_ok(&mut s, "mask_all", json!({}));
     let shell = call_ok(
         &mut s,
         "extract_shell",
-        json!({"thickness": 0.08, "smooth": 1, "source": "mask"}),
+        json!({"thickness": 0.08, "smooth": 1, "source": "mask", "copy": false}),
     );
     assert_eq!(shell["source"], "mask");
     assert_eq!(shell["subtool"], 1);

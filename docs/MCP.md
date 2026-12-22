@@ -376,6 +376,14 @@ printf '%s\n' \
 - `thickness_check {min_thickness = 0.04, cavity_threshold = 1.0, max_regions = 16, mark = false}` samples surface cells, marches inward along the normal and returns `res`, `min_thickness`, `cavity_threshold`, `cells_checked`, `thin_cells`, `thin_percent`, `cavity_cells`, `thin_cavity_cells`, `min_measured`, `mean_thickness`, `region_count`, `thin_regions` (`cells`, `center`, `min_thickness`, `cavity_cells`), `masked_cells`, `ms` and `undo_depth`. With `mark: true` the thin cells are written into the protection mask as one undo step.
 - **79 tools in total**; server version `1.5.0`. Tests in `crates/gouge-mcp/tests/v15.rs` cover the tool schemas, all six brushes through `apply_stroke` with undo, the deformer lifecycle, shell extraction, the thickness check and its mark step.
 
+### v1.6.0 parameters (clip-curve dabs, bake keeping levels, shell copies, multi-ray thickness)
+
+- `apply_stroke` and `apply_stroke_spec` accept `clip_mode: "plane"|"stroke"` (default `plane`). `plane` is the v1.5.0 whole-solid cut (`dabs: 0`, no dynamic topology). `stroke` dabs along the snapped path, fits one plane to the path, cuts each dab's half-space inside its radius with falloff and `(1 - mask)`, applies symmetry, can refine with dynamic topology and records dabs for redo. Unknown modes are an error; a one-shot stroke needs at least two non-collinear points.
+- `bake_deformers {}` now resamples the active level and every higher multires level on its own grid and resamples active-level layers; it keeps all levels. The response adds `levels_baked`, `higher_levels_kept` and `layers_resampled` next to `deformers_baked`, `active_blocks`, `memory_bytes` and `undo_depth`.
+- `extract_shell {..., copy = true}` copies the protection mask, polypaint, polygroups and active-level layers onto the shell band in the same undo step; `copy: false` gives the v1.5.0 behaviour. The response adds `copy`, `masks_copied`, `color_cells`, `groups_copied` and `layers_copied`.
+- `thickness_check {..., rays = 5, cone_deg = 30}` handles `rays` 1..=9 and `cone_deg` 0..=60; one normal ray plus `rays - 1` cone rays are traced and the minimum thickness wins. The response adds `rays`, `cone_deg` and `void_cells` (rays that re-enter solid after leaving the wall). `rays: 1, cone_deg: 0` reproduces the v1.5.0 single-ray check. Out-of-range values are errors naming the parameter.
+- **79 tools in total**; server version `1.6.0`. Tests in `crates/gouge-mcp/tests/v16.rs` cover the new schemas, clip-stroke dabs with dynamic topology, bake keeping two higher levels and a layer, shell copy and `copy: false`, and the 7-ray 45-degree check with void cells.
+
 ## Error behaviour
 
 Tool errors set `"isError": true` and put a short message in `content[0].text`:

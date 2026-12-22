@@ -814,3 +814,16 @@ The `brush` step and `gouge brush --brush` accept `hpolish`, `planar`, `trim-out
 ### `gouge-editor` screenshot flags (v1.5.0)
 
 `--tab deform`, `--tab shell`, `--deform "kind:axis:strength"` (repeatable), `--shell "thickness,smooth,source"`, `--thickness-check`, `--thin-min F`, `--mark-thin`. Screenshot apply order: open/demo, view, tab, preview, dynamic topology, surface curve, deformers, shell, thickness check, falloff curve.
+
+## v1.6.0 clip-curve dabs, bake keeping levels, shell copies and multi-ray thickness
+
+### Changed commands and options
+
+- `gouge brush PATH --brush clip-curve --clip-mode plane|stroke ...`: `plane` is the v1.5.0 whole-solid cut (`dabs: 0`, skips dynamic topology). `stroke` (new default stays `plane`) dabs along the snapped path with one fitted plane, cuts each dab's half-space inside its radius with falloff and `(1 - mask)`, applies symmetry, records dabs for redo, runs `--dyn-topo` and reports `dabs > 0`. JSON keeps the same stroke fields. Batch `brush` and MCP `apply_stroke` accept `clip_mode` (`plane` or `stroke`); `apply_stroke_spec` accepts `clip_mode`. An unknown mode is an error. A path with fewer than two non-collinear points is an error in a one-shot stroke; the editor preview waits until the path has three non-collinear points.
+- `gouge deform PATH --bake`: now resamples the active level **and every higher multires level** on its own grid through the inverse deform, resamples layers on affected levels and keeps all levels. JSON and text add `levels_baked`, `higher_levels_kept` and `layers_resampled`; `baked` still counts the deformers. Undo restores levels, layers and deformers.
+- `gouge extract-shell PATH [--no-copy]`: by default the new shell subtool copies the protection mask, polypaint, polygroups and active-level sculpt layers from the source onto the shell band cells, in the same undo step. `--no-copy` keeps the v1.5.0 behaviour. JSON adds `copy`, `masks_copied`, `color_cells`, `groups_copied`, `layers_copied`; text adds `Copied ...` when on. Batch `extract_shell.copy` and MCP `extract_shell.copy` (default true).
+- `gouge thickness-check PATH [--rays N] [--cone-deg F]`: `N` is 1 to 9 (default 5) and `F` is 0 to 60 degrees (default 30). The check traces the gradient normal plus `N - 1` rays on the cone and reports the minimum thickness over them; a ray that re-enters solid after leaving the wall sets a void cell. JSON and text add `rays`, `cone_deg` and `void_cells`; `--rays 1 --cone-deg 0` is the v1.5.0 single-ray check. Batch `thickness_check.rays` / `cone_deg` and MCP `thickness_check.rays` / `cone_deg` use the same names and validation.
+
+The shell **Copy attributes** toggle, **Rays** and **Cone** drag values and the Sculpt **Cut** row live in the editor; nothing below the fold at 1440 x 900. New screenshot flags: `--brush NAME`, `--clip-mode plane|stroke`, `--no-shell-copy`, `--rays N`, `--cone-deg F`; apply order: open/demo, view, tab, preview, curve, deformers, shell, thickness check, brush, clip mode, shell copy, rays and cone, falloff.
+
+No new CLI commands (64) and no new MCP tools (79); server version `1.6.0`. `.gouge` stays format version 9.

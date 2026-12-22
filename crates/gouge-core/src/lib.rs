@@ -30,7 +30,7 @@ pub use blockout::{
     decode_blockout_image, image_blockout, load_blockout_image, preset_names, prompt_blockout,
     tight_solid_bounds, BlockoutImage, BlockoutInfo, PROMPT_PRESETS,
 };
-pub use brush::{BrushKind, BrushParams, Falloff, FalloffCurve, Symmetry};
+pub use brush::{BrushKind, BrushParams, ClipMode, Falloff, FalloffCurve, Symmetry};
 pub use curve::{
     polyline_length, sample_curve, CurveEdit, CurveInfo, CurvePoint, SplineCurve,
     CURVE_DEFAULT_SAMPLES, CURVE_MAX_POINTS, CURVE_MAX_SAMPLES, CURVE_MIN_POINTS,
@@ -50,8 +50,8 @@ pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};
 pub use provider::{hosted_image, provider_blockout, PROVIDER_KEY_ENV, PROVIDER_URL_ENV};
 pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};
 pub use shell::{
-    build_shell, check_thickness, ShellOptions, ShellSource, ShellStats, ThicknessOptions,
-    ThicknessReport, ThinRegion,
+    build_shell, build_shell_full, check_thickness, ShellOptions, ShellSource, ShellStats,
+    ThicknessOptions, ThicknessReport, ThinRegion,
 };
 pub use uv::{UvIsland, UvLayout, UvOptions};
 pub use volume::{Block, BlockSnapshot, Volume, VolumeStats, BAND, BLOCK, BLOCK_POINTS};

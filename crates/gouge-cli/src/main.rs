@@ -7,8 +7,8 @@ use gouge_core::doc::{DynamicTopology, RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
     provider_blockout, save_doc, voxelize_mesh, write_bake_files, BakeFormat, BakeOptions,
-    BakeView, BlockoutInfo, BrushParams, CurveEdit, CurvePoint, DeformAxis, DeformerKind, Falloff,
-    FalloffCurve, NormalSpace, ShellOptions, ShellSource, SplineCurve, ThicknessOptions,
+    BakeView, BlockoutInfo, BrushParams, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind,
+    Falloff, FalloffCurve, NormalSpace, ShellOptions, ShellSource, SplineCurve, ThicknessOptions,
     UvBakeOptions, UvOptions, Volume, CURVE_DEFAULT_SAMPLES, SHAPE_NAMES,
 };
 use gouge_mesh::{Mesh, RetopoOptions};
@@ -249,6 +249,10 @@ struct BrushArgs {
     /// Lazy mouse radius in world units: the brush stays this far behind the cursor (0 = off)
     #[arg(long, default_value_t = 0.0)]
     lazy: f32,
+    /// Clip-curve mode for the clip-curve brush: plane (whole-solid half-space cut, default)
+    /// or stroke (dabs along the path, works with dynamic topology, symmetry and layers)
+    #[arg(long, value_name = "MODE")]
+    clip_mode: Option<String>,
     /// Enable dynamic topology on the document before the stroke: the active level refines in
     /// place on the fly when the brush is finer than the voxel grid and keeps its sculpt layers
     #[arg(long)]
@@ -476,7 +480,7 @@ struct DeformArgs {
     /// Remove every deformer from the active subtool
     #[arg(long)]
     clear: bool,
-    /// Bake the deformers into the active level (drops higher multires levels)
+    /// Bake the deformers into the active and higher multires levels (keeps higher levels)
     #[arg(long)]
     bake: bool,
     /// Print JSON instead of text
@@ -496,6 +500,9 @@ struct ExtractShellArgs {
     /// Region source: mask, paint or any
     #[arg(long, default_value = "mask")]
     source: String,
+    /// Do not copy the mask, colour, polygroups and active-level layers onto the shell
+    #[arg(long)]
+    no_copy: bool,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -513,6 +520,12 @@ struct ThicknessCheckArgs {
     /// Largest thin regions to list
     #[arg(long, default_value_t = 16)]
     max_regions: usize,
+    /// Rays cast per surface cell: 1 normal ray plus rays - 1 on a cone (1 to 9)
+    #[arg(long, default_value_t = 5)]
+    rays: u8,
+    /// Half-angle of the ray cone in degrees (0 to 60; 0 = normal ray only)
+    #[arg(long, default_value_t = 30.0)]
+    cone_deg: f32,
     /// Paint the thin surface cells into the protection mask
     #[arg(long)]
     mark: bool,
@@ -1462,6 +1475,11 @@ fn apply_stroke_args(doc: &mut SculptDoc, args: &Value) -> Result<Value, String>
             "falloff 'curve' needs falloff_curve points (\"x:y,...\" or [[x, y], ...])".to_owned(),
         );
     }
+    let clip_mode = match args.get("clip_mode").and_then(Value::as_str) {
+        Some(name) => ClipMode::parse(name)
+            .ok_or_else(|| format!("unknown clip mode '{name}' (plane or stroke)"))?,
+        None => ClipMode::Plane,
+    };
     let sym = doc.symmetry();
     let params = BrushParams {
         kind,
@@ -1492,6 +1510,7 @@ fn apply_stroke_args(doc: &mut SculptDoc, args: &Value) -> Result<Value, String>
             .unwrap_or(0.0)
             .max(0.0) as f32,
         curve,
+        clip_mode,
     };
     let t = Instant::now();
     let stats = doc.apply_stroke(&params, &pts)?;
@@ -1519,8 +1538,11 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
     if let Some(stroke) = &args.stroke {
         let text = std::fs::read_to_string(stroke)
             .map_err(|e| format!("cannot read {}: {e}", stroke.display()))?;
-        let spec: StrokeSpec = serde_json::from_str(&text)
+        let mut spec: StrokeSpec = serde_json::from_str(&text)
             .map_err(|e| format!("invalid stroke spec {}: {e}", stroke.display()))?;
+        if let Some(mode) = &args.clip_mode {
+            spec.clip_mode = Some(mode.clone());
+        }
         if args.symmetry_x {
             doc.symmetry_x = true;
         }
@@ -1549,6 +1571,11 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
             Some(text) => parse_curve_text(text)?,
             None => FalloffCurve::default(),
         };
+        let clip_mode = match &args.clip_mode {
+            Some(name) => ClipMode::parse(name)
+                .ok_or_else(|| format!("unknown clip mode '{name}' (plane or stroke)"))?,
+            None => ClipMode::Plane,
+        };
         if falloff == Falloff::Curve && args.falloff_curve.is_none() {
             return Err(
                 "--falloff curve needs --falloff-curve \"x:y,x:y,...\" (2 to 16 points, x from 0 to 1)"
@@ -1572,6 +1599,7 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
             symmetry_z: args.symmetry_z || sym.z,
             radial: args.radial.map(|r| r.clamp(1, 32)).unwrap_or(sym.radial),
             lazy: args.lazy.max(0.0),
+            clip_mode,
         };
         let t = Instant::now();
         let stats = doc.apply_stroke(&params, &pts)?;
@@ -4962,8 +4990,11 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                             save_doc(d, p).map_err(step_no)?;
                         }
                         println!(
-                            "[{index}] deform bake baked={} active_blocks={} ms={:.1}",
+                            "[{index}] deform bake baked={} levels_baked={} higher_levels_kept={} layers_resampled={} active_blocks={} ms={:.1}",
                             stats.deformers_baked,
+                            stats.levels_baked,
+                            stats.higher_levels_kept,
+                            stats.layers_resampled,
                             stats.active_blocks,
                             t.elapsed().as_secs_f64() * 1000.0
                         );
@@ -5000,6 +5031,7 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .unwrap_or(0.05) as f32,
                     smooth: step.get("smooth").and_then(Value::as_u64).unwrap_or(1) as u32,
                     source,
+                    copy: step.get("copy").and_then(Value::as_bool).unwrap_or(true),
                 };
                 let t = Instant::now();
                 let stats = d.extract_shell(&opts).map_err(step_no)?;
@@ -5008,12 +5040,17 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     save_doc(d, p).map_err(step_no)?;
                 }
                 println!(
-                    "[{index}] extract_shell subtool={} thickness={} smooth={} region_cells={} blocks={} ms={:.1}",
+                    "[{index}] extract_shell subtool={} thickness={} smooth={} copy={} region_cells={} blocks={} masks_copied={} color_cells={} groups_copied={} layers_copied={} ms={:.1}",
                     d.active_subtool(),
                     stats.thickness,
                     stats.smooth,
+                    stats.copy,
                     stats.region_cells,
                     stats.active_blocks,
+                    stats.masks_copied,
+                    stats.color_cells,
+                    stats.groups_copied,
+                    stats.layers_copied,
                     ms
                 );
             }
@@ -5034,6 +5071,12 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .get("max_regions")
                         .and_then(Value::as_u64)
                         .unwrap_or(16) as usize,
+                    rays: step
+                        .get("rays")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5)
+                        .clamp(1, 9) as u8,
+                    cone_deg: step.get("cone_deg").and_then(Value::as_f64).unwrap_or(30.0) as f32,
                 };
                 let mark = step.get("mark").and_then(Value::as_bool).unwrap_or(false);
                 let report = d.thickness_check(&opts, mark).map_err(step_no)?;
@@ -5043,12 +5086,15 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     }
                 }
                 println!(
-                    "[{index}] thickness_check checked={} thin={} ({:.2}%) cavity={} thin_cavity={} regions={} min={:.4} mean={:.4} masked={} ms={:.1}",
+                    "[{index}] thickness_check checked={} thin={} ({:.2}%) cavity={} thin_cavity={} void={} rays={} cone_deg={} regions={} min={:.4} mean={:.4} masked={} ms={:.1}",
                     report.cells_checked,
                     report.thin_cells,
                     report.thin_percent,
                     report.cavity_cells,
                     report.thin_cavity_cells,
+                    report.void_cells,
+                    report.rays,
+                    report.cone_deg,
                     report.region_count,
                     report.min_measured,
                     report.mean_thickness,
@@ -5523,6 +5569,9 @@ fn cmd_deform(args: DeformArgs) -> Result<(), String> {
                 serde_json::to_string_pretty(&json!({
                     "action": "bake",
                     "baked": stats.deformers_baked,
+                    "levels_baked": stats.levels_baked,
+                    "higher_levels_kept": stats.higher_levels_kept,
+                    "layers_resampled": stats.layers_resampled,
                     "active_blocks": stats.active_blocks,
                     "memory_bytes": stats.memory_bytes,
                     "saved_bytes": save_bytes,
@@ -5534,8 +5583,13 @@ fn cmd_deform(args: DeformArgs) -> Result<(), String> {
             );
         } else {
             println!(
-                "baked deformers: {} baked into level, {} active blocks, {:.1} ms",
-                stats.deformers_baked, stats.active_blocks, ms
+                "baked deformers: {} baked into {} level(s), {} higher level(s) kept, {} layer(s) resampled, {} active blocks, {:.1} ms",
+                stats.deformers_baked,
+                stats.levels_baked,
+                stats.higher_levels_kept,
+                stats.layers_resampled,
+                stats.active_blocks,
+                ms
             );
             println!("undo_depth: {}", doc.undo_depth());
             println!("Saved {}", args.path.display());
@@ -5606,6 +5660,7 @@ fn cmd_extract_shell(args: ExtractShellArgs) -> Result<(), String> {
         thickness: args.thickness,
         smooth: args.smooth,
         source,
+        copy: !args.no_copy,
     };
     let t = Instant::now();
     let stats = doc.extract_shell(&opts)?;
@@ -5636,6 +5691,14 @@ fn cmd_extract_shell(args: ExtractShellArgs) -> Result<(), String> {
             stats.active_blocks,
             mesh.triangle_count()
         );
+        println!(
+            "copied: {} (mask cells {}, colour cells {}, group cells {}, layers {})",
+            stats.copy,
+            stats.masks_copied,
+            stats.color_cells,
+            stats.groups_copied,
+            stats.layers_copied
+        );
         println!("undo_depth: {} ({:.1} ms)", doc.undo_depth(), ms);
         println!("Saved {}", args.path.display());
     }
@@ -5648,6 +5711,8 @@ fn cmd_thickness_check(args: ThicknessCheckArgs) -> Result<(), String> {
         min_thickness: args.min_thickness,
         cavity_threshold: args.cavity_threshold,
         max_regions: args.max_regions,
+        rays: args.rays,
+        cone_deg: args.cone_deg,
     };
     let report = doc.thickness_check(&opts, args.mark)?;
     let saved = if args.mark {
@@ -5666,12 +5731,21 @@ fn cmd_thickness_check(args: ThicknessCheckArgs) -> Result<(), String> {
         );
     } else {
         println!(
-            "thickness check: {} surface cells, min thickness {:.3} units, cavity threshold {:.2}/unit, {:.1} ms",
-            report.cells_checked, report.min_thickness, report.cavity_threshold, report.ms
+            "thickness check: {} surface cells, min thickness {:.3} units, cavity threshold {:.2}/unit, {} ray(s) on a {} degree cone, {:.1} ms",
+            report.cells_checked,
+            report.min_thickness,
+            report.cavity_threshold,
+            report.rays,
+            report.cone_deg,
+            report.ms
         );
         println!(
-            "thin cells: {} ({:.2}% of checked), cavity cells: {}, thin cavity cells: {}",
-            report.thin_cells, report.thin_percent, report.cavity_cells, report.thin_cavity_cells
+            "thin cells: {} ({:.2}% of checked), cavity cells: {}, thin cavity cells: {}, void cells: {}",
+            report.thin_cells,
+            report.thin_percent,
+            report.cavity_cells,
+            report.thin_cavity_cells,
+            report.void_cells
         );
         println!(
             "measured thickness: min {:.4}, mean {:.4} units (capped at min)",

@@ -15,12 +15,12 @@
 //! normal up to `min_thickness`, and reports the cells that exit sooner (thin), the concave
 //! cells (cavity curvature above the threshold), and connected thin regions.
 
-use crate::doc::SculptDoc;
+use crate::doc::{delta_sample, Layer, SculptDoc};
 use crate::threads;
-use crate::volume::{li, BCoord, Volume, BAND, BLOCK, BLOCK_POINTS};
+use crate::volume::{li, BCoord, Volume, BAND, BLOCK, BLOCK_POINTS, COLOR_BLOCK_BYTES};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Where the shell takes its region from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,9 @@ pub struct ShellOptions {
     pub smooth: u32,
     /// Region source: mask, paint or any.
     pub source: ShellSource,
+    /// Copy the protection mask, polypaint colour, polygroups and the active level's sculpt
+    /// layers of the source onto the shell (default true).
+    pub copy: bool,
 }
 
 impl Default for ShellOptions {
@@ -73,6 +76,7 @@ impl Default for ShellOptions {
             thickness: 0.05,
             smooth: 1,
             source: ShellSource::Mask,
+            copy: true,
         }
     }
 }
@@ -102,6 +106,16 @@ pub struct ShellStats {
     pub memory_bytes: usize,
     /// Bounding box of the shell in world units, `[[min x, min y, min z], [max ...]]`.
     pub bounds: Option<[[f32; 3]; 2]>,
+    /// True when mask, colour, polygroups and layers were copied from the source.
+    pub copy: bool,
+    /// Shell cells that received a non-zero protection mask value.
+    pub masks_copied: usize,
+    /// Shell cells that received a polypaint colour.
+    pub color_cells: usize,
+    /// Shell cells that received a non-zero polygroup id.
+    pub groups_copied: usize,
+    /// Source active-level sculpt layers copied onto the shell.
+    pub layers_copied: usize,
 }
 
 impl ShellStats {
@@ -119,6 +133,12 @@ pub struct ThicknessOptions {
     pub cavity_threshold: f32,
     /// Largest number of thin regions listed in the report (default 16).
     pub max_regions: usize,
+    /// Rays cast per surface cell: 1 along the inward normal plus `rays - 1` rays spread on a
+    /// cone around it (1 to 9, default 5). The measured thickness is the minimum over the rays.
+    pub rays: u8,
+    /// Half-angle of the ray cone in degrees (0 to 60, default 30). 0 makes every ray follow
+    /// the inward normal.
+    pub cone_deg: f32,
 }
 
 impl Default for ThicknessOptions {
@@ -127,6 +147,8 @@ impl Default for ThicknessOptions {
             min_thickness: 0.04,
             cavity_threshold: 1.0,
             max_regions: 16,
+            rays: 5,
+            cone_deg: 30.0,
         }
     }
 }
@@ -138,6 +160,12 @@ impl ThicknessOptions {
         }
         if !(self.cavity_threshold.is_finite() && (0.0..=100.0).contains(&self.cavity_threshold)) {
             return Err("cavity threshold must be between 0 and 100 inverse units".to_owned());
+        }
+        if !(1..=9).contains(&self.rays) {
+            return Err("thickness rays must be 1 to 9".to_owned());
+        }
+        if !(self.cone_deg.is_finite() && (0.0..=60.0).contains(&self.cone_deg)) {
+            return Err("thickness cone angle must be between 0 and 60 degrees".to_owned());
         }
         Ok(())
     }
@@ -175,6 +203,12 @@ pub struct ThicknessReport {
     pub region_count: usize,
     /// Largest thin regions (up to `max_regions`).
     pub thin_regions: Vec<ThinRegion>,
+    /// Surface cells where a ray found solid again behind an air gap (an interior void).
+    pub void_cells: usize,
+    /// Rays cast per surface cell.
+    pub rays: u8,
+    /// Half-angle of the ray cone in degrees.
+    pub cone_deg: f32,
     /// Mask cells painted by `mark` (0 when the mask was not changed).
     pub masked_cells: usize,
     pub ms: f64,
@@ -182,11 +216,26 @@ pub struct ThicknessReport {
 
 /// Build a shell volume from the selected region of `vol`.
 pub fn build_shell(vol: &Volume, opts: &ShellOptions) -> Result<(Volume, ShellStats), String> {
+    let (out, stats, _) = build_shell_full(vol, opts, &[], 0)?;
+    Ok((out, stats))
+}
+
+/// Build a shell volume from the selected region of `vol`, copy the protection mask,
+/// polypaint colour and polygroups at the shell's grid cells, and copy the layers of
+/// `source_level` (deltas clipped to the shell band). Returns the shell volume, the stats and
+/// the copied layers (all on level 0 of the new subtool).
+pub fn build_shell_full(
+    vol: &Volume,
+    opts: &ShellOptions,
+    source_layers: &[Layer],
+    source_level: usize,
+) -> Result<(Volume, ShellStats, Vec<Layer>), String> {
     opts.validate()?;
     let t_vox = opts.thickness * vol.res;
     let coords = vol.active_coords();
     let res = vol.res;
     let source = opts.source;
+    let copy = opts.copy;
     let in_region = |p: [i32; 3]| -> bool {
         let mask = vol.mask_at(p) > 0;
         let paint = {
@@ -199,47 +248,127 @@ pub fn build_shell(vol: &Volume, opts: &ShellOptions) -> Result<(Volume, ShellSt
             ShellSource::Any => mask || paint,
         }
     };
-    let results: Vec<(BCoord, [f32; BLOCK_POINTS], usize)> =
-        threads::map_chunks(&coords, |chunk| {
-            let mut out = Vec::with_capacity(chunk.len());
-            for &b in chunk {
-                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
-                let mut arr = [BAND; BLOCK_POINTS];
-                let mut any = false;
-                let mut region_cells = 0usize;
-                for lx in 0..9 {
-                    for ly in 0..9 {
-                        for lz in 0..9 {
-                            let p = [base[0] + lx, base[1] + ly, base[2] + lz];
-                            if !in_region(p) {
-                                continue;
+    struct BlockOut {
+        b: BCoord,
+        arr: [f32; BLOCK_POINTS],
+        mask: Option<Box<[u8; BLOCK_POINTS]>>,
+        group: Option<Box<[u8; BLOCK_POINTS]>>,
+        color: Option<Box<[u8; COLOR_BLOCK_BYTES]>>,
+        region_cells: usize,
+        masks_copied: usize,
+        color_cells: usize,
+        groups_copied: usize,
+    }
+    let results: Vec<BlockOut> = threads::map_chunks(&coords, |chunk| {
+        let mut out = Vec::with_capacity(chunk.len());
+        for &b in chunk {
+            let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+            let mut arr = [BAND; BLOCK_POINTS];
+            let mut mask_arr = [0u8; BLOCK_POINTS];
+            let mut group_arr = [0u8; BLOCK_POINTS];
+            let mut color_arr = [0u8; COLOR_BLOCK_BYTES];
+            let mut any = false;
+            let mut any_mask = false;
+            let mut any_group = false;
+            let mut any_color = false;
+            let mut region_cells = 0usize;
+            let mut masks_copied = 0usize;
+            let mut color_cells = 0usize;
+            let mut groups_copied = 0usize;
+            for lx in 0..9 {
+                for ly in 0..9 {
+                    for lz in 0..9 {
+                        let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                        if !in_region(p) {
+                            continue;
+                        }
+                        let f = vol.sample_grid_f(p);
+                        if f > 0.5 || f < -t_vox {
+                            continue;
+                        }
+                        region_cells += 1;
+                        let i = li(lx, ly, lz);
+                        let shell = f.max(-(f + t_vox)).clamp(-BAND, BAND);
+                        arr[i] = shell;
+                        if shell.abs() < BAND {
+                            any = true;
+                        }
+                        if copy {
+                            let m = vol.mask_at(p);
+                            if m != 0 {
+                                mask_arr[i] = m;
+                                masks_copied += 1;
+                                any_mask = true;
                             }
-                            let f = vol.sample_grid_f(p);
-                            if f > 0.5 || f < -t_vox {
-                                continue;
+                            let g = vol.group_at(p);
+                            if g != 0 {
+                                group_arr[i] = g;
+                                groups_copied += 1;
+                                any_group = true;
                             }
-                            region_cells += 1;
-                            let shell = f.max(-(f + t_vox)).clamp(-BAND, BAND);
-                            arr[li(lx, ly, lz)] = shell;
-                            if shell.abs() < BAND {
-                                any = true;
+                            let c = vol.color_at(p);
+                            if c != [0, 0, 0] {
+                                let ci = i * 3;
+                                color_arr[ci] = c[0];
+                                color_arr[ci + 1] = c[1];
+                                color_arr[ci + 2] = c[2];
+                                color_cells += 1;
+                                any_color = true;
                             }
                         }
                     }
                 }
-                if any || region_cells > 0 {
-                    out.push((b, arr, region_cells));
-                }
             }
-            out
-        });
+            if any || region_cells > 0 {
+                out.push(BlockOut {
+                    b,
+                    arr,
+                    mask: if any_mask {
+                        Some(Box::new(mask_arr))
+                    } else {
+                        None
+                    },
+                    group: if any_group {
+                        Some(Box::new(group_arr))
+                    } else {
+                        None
+                    },
+                    color: if any_color {
+                        Some(Box::new(color_arr))
+                    } else {
+                        None
+                    },
+                    region_cells,
+                    masks_copied,
+                    color_cells,
+                    groups_copied,
+                });
+            }
+        }
+        out
+    });
     let mut out = Volume::new(res, vol.origin);
     let mut region_cells = 0usize;
-    for (b, arr, rc) in results {
-        region_cells += rc;
+    let mut masks_copied = 0usize;
+    let mut color_cells = 0usize;
+    let mut groups_copied = 0usize;
+    for r in results {
+        region_cells += r.region_cells;
+        masks_copied += r.masks_copied;
+        color_cells += r.color_cells;
+        groups_copied += r.groups_copied;
         // Keep blocks that hold real shell samples (air-only blocks would add nothing).
-        if arr.iter().any(|v| *v < BAND) {
-            out.put_block(b, arr);
+        if r.arr.iter().any(|v| *v < BAND) {
+            out.put_block(r.b, r.arr);
+            if let Some(m) = r.mask {
+                out.set_mask_block(r.b, Some(m));
+            }
+            if let Some(g) = r.group {
+                out.set_group_block(r.b, Some(g));
+            }
+            if let Some(c) = r.color {
+                out.set_color_block(r.b, Some(c));
+            }
         }
     }
     if out.block_count() == 0 {
@@ -250,6 +379,43 @@ pub fn build_shell(vol: &Volume, opts: &ShellOptions) -> Result<(Volume, ShellSt
     for _ in 0..opts.smooth {
         out = crate::doc::smooth_volume(&out);
     }
+    // Copy the active-level sculpt layers with their deltas limited to the shell band.
+    let mut new_layers: Vec<Layer> = Vec::new();
+    if copy {
+        for l in source_layers.iter().filter(|l| l.level == source_level) {
+            let mut nl = l.clone();
+            nl.level = 0;
+            let mut deltas: BTreeMap<BCoord, [f32; BLOCK_POINTS]> = BTreeMap::new();
+            for b in out.active_coords() {
+                let basep = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                let mut arr = [0.0f32; BLOCK_POINTS];
+                let mut any = false;
+                for lx in 0..9 {
+                    for ly in 0..9 {
+                        for lz in 0..9 {
+                            let p = [basep[0] + lx, basep[1] + ly, basep[2] + lz];
+                            if out.sample_grid_f(p).abs() >= BAND - 1e-6 {
+                                continue;
+                            }
+                            let d = delta_sample(
+                                &l.deltas,
+                                Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32),
+                            );
+                            if d != 0.0 {
+                                arr[li(lx, ly, lz)] = d;
+                                any = true;
+                            }
+                        }
+                    }
+                }
+                if any {
+                    deltas.insert(b, arr);
+                }
+            }
+            nl.deltas = deltas;
+            new_layers.push(nl);
+        }
+    }
     let stats = ShellStats {
         source,
         thickness: opts.thickness,
@@ -259,37 +425,63 @@ pub fn build_shell(vol: &Volume, opts: &ShellOptions) -> Result<(Volume, ShellSt
         active_blocks: out.block_count(),
         memory_bytes: out.stats().memory_bytes,
         bounds: ShellStats::volume_bounds(&out),
+        copy,
+        masks_copied,
+        color_cells,
+        groups_copied,
+        layers_copied: new_layers.len(),
     };
-    Ok((out, stats))
+    Ok((out, stats, new_layers))
 }
 
-/// Thickness (in world units) of the solid at world point `p` along inward normal `n`, marching
-/// at most `limit`. Returns `limit` when the solid is at least `limit` thick.
-fn inward_thickness(vol: &Volume, p: Vec3, n: Vec3, limit: f32, dt: f32) -> f32 {
+/// Thickness (in world units) of the solid at world point `p` along inward direction `dir`,
+/// marching at most `limit`. Returns `(thickness, void)`: `limit` when the solid is at least
+/// `limit` thick; `void` is true when the ray finds solid again behind an air gap after its
+/// first exit.
+fn inward_ray(vol: &Volume, p: Vec3, dir: Vec3, limit: f32, dt: f32) -> (f32, bool) {
     // Surface cells near the zero level can sit slightly outside the solid, so first step in
     // until the ray enters the solid, then measure to where it exits on the far side.
     let mut t = 0.0f32;
     let mut inside_at: Option<f32> = None;
+    let mut exited = false;
+    let mut thickness = limit;
+    let mut void = false;
     while t < limit {
-        let d = vol.sample_world(p - n * t);
-        if d < 0.0 {
-            inside_at = Some(t);
-        } else if let Some(lo) = inside_at {
-            let mut lo = lo;
-            let mut hi = t;
-            for _ in 0..12 {
-                let mid = 0.5 * (lo + hi);
-                if vol.sample_world(p - n * mid) >= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
+        let d = vol.sample_world(p - dir * t);
+        if !exited {
+            if d < 0.0 {
+                inside_at = Some(t);
+            } else if let Some(lo) = inside_at {
+                let mut lo = lo;
+                let mut hi = t;
+                for _ in 0..12 {
+                    let mid = 0.5 * (lo + hi);
+                    if vol.sample_world(p - dir * mid) >= 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
                 }
+                thickness = hi.min(limit);
+                exited = true;
+                // Keep marching past the first exit to detect a solid re-entry behind air.
+                t = hi;
             }
-            return hi.min(limit);
+        } else if d < 0.0 {
+            void = true;
+            break;
         }
         t += dt;
     }
-    limit
+    (thickness, void)
+}
+
+/// Orthonormal tangent basis around a unit normal.
+fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
+    let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let t1 = n.cross(helper).normalize();
+    let t2 = n.cross(t1).normalize();
+    (t1, t2)
 }
 
 type ThicknessResult = Result<(ThicknessReport, Vec<([i32; 3], u8)>), String>;
@@ -310,6 +502,7 @@ pub fn check_thickness(vol: &Volume, opts: &ThicknessOptions, mark: bool) -> Thi
         p: [i32; 3],
         thickness: f32,
         cavity: bool,
+        void: bool,
     }
 
     let samples: Vec<Sample> = threads::map_chunks(&coords, |chunk| {
@@ -342,11 +535,31 @@ pub fn check_thickness(vol: &Volume, opts: &ThicknessOptions, mark: bool) -> Thi
                             + vol.sample_grid_f([p[0], p[1], p[2] + 1])
                             + vol.sample_grid_f([p[0], p[1], p[2] - 1]);
                         let cavity = -(sum - 6.0 * f) * res * 0.5;
-                        let thickness = inward_thickness(vol, world, n, limit, dt);
+                        // One ray along the normal plus rays on a cone around it; the
+                        // measured thickness is the least of them and a void is reported
+                        // when any ray finds solid again behind an air gap.
+                        let (t1, t2) = tangent_basis(n);
+                        let cone = opts.cone_deg.to_radians();
+                        let rays = opts.rays.max(1) as usize;
+                        let mut thickness = limit;
+                        let mut void = false;
+                        for r in 0..rays {
+                            let dir = if r == 0 || cone <= 0.0 {
+                                n
+                            } else {
+                                let az = std::f32::consts::TAU * (r - 1) as f32 / (rays - 1) as f32;
+                                (n * cone.cos() + (t1 * az.cos() + t2 * az.sin()) * cone.sin())
+                                    .normalize()
+                            };
+                            let (th, v) = inward_ray(vol, world, dir, limit, dt);
+                            thickness = thickness.min(th);
+                            void |= v;
+                        }
                         out.push(Sample {
                             p,
                             thickness,
                             cavity: cavity > cavity_threshold,
+                            void,
                         });
                     }
                 }
@@ -358,6 +571,8 @@ pub fn check_thickness(vol: &Volume, opts: &ThicknessOptions, mark: bool) -> Thi
         res,
         min_thickness: opts.min_thickness,
         cavity_threshold: opts.cavity_threshold,
+        rays: opts.rays,
+        cone_deg: opts.cone_deg,
         cells_checked: samples.len(),
         ..Default::default()
     };
@@ -372,6 +587,7 @@ pub fn check_thickness(vol: &Volume, opts: &ThicknessOptions, mark: bool) -> Thi
     let mut min_measured = limit;
     for s in &samples {
         report.cavity_cells += usize::from(s.cavity);
+        report.void_cells += usize::from(s.void);
         sum += s.thickness as f64;
         let thin = s.thickness < limit - eps;
         if thin {
@@ -451,17 +667,19 @@ pub fn check_thickness(vol: &Volume, opts: &ThicknessOptions, mark: bool) -> Thi
 }
 
 impl SculptDoc {
-    /// Extract a new shell subtool from the masked or painted region of the active level. The
-    /// new subtool becomes active; undo removes it. `triangles` is filled by the caller when a
-    /// mesh count is needed (the core does not depend on `gouge-mesh`).
+    /// Extract a new shell subtool from the masked or painted region of the active level,
+    /// carrying over the protection mask, colour, polygroups and active-level layers when
+    /// `opts.copy` is true. The new subtool becomes active; undo removes it in one step.
     pub fn extract_shell(&mut self, opts: &ShellOptions) -> Result<ShellStats, String> {
         let base = self.volume.clone();
-        let (shell, stats) = build_shell(&base, opts)?;
+        let level = self.active_level();
+        let layers: Vec<Layer> = self.active_layers().0.to_vec();
         let info = self.subtools_info();
         let material = info.subtools[info.active].material.clone();
         let count = info.count;
         let name = format!("shell {count}");
-        self.add_subtool(&name, shell, &material)?;
+        let (shell, stats, new_layers) = build_shell_full(&base, opts, &layers, level)?;
+        self.add_subtool_with_layers(&name, shell, &material, new_layers)?;
         Ok(stats)
     }
 

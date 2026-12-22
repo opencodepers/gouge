@@ -10,7 +10,7 @@ use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
     provider_blockout, save_doc, write_bake_files, BakeFormat, BakeOptions, BakeView, BlockoutInfo,
-    BrushParams, CurveEdit, CurvePoint, DeformAxis, DeformerKind, Falloff, FalloffCurve,
+    BrushParams, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind, Falloff, FalloffCurve,
     NormalSpace, ShellOptions, ShellSource, SplineCurve, Symmetry, ThicknessOptions, UvBakeOptions,
     UvLayout, UvOptions, CURVE_DEFAULT_SAMPLES, PROMPT_PRESETS, SHAPE_NAMES,
 };
@@ -177,7 +177,8 @@ pub fn tool_definitions() -> Value {
                     "symmetry_y": {"type": "boolean", "description": "Override the document Y mirror for this stroke."},
                     "symmetry_z": {"type": "boolean", "description": "Override the document Z mirror for this stroke."},
                     "radial": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Override the document radial symmetry count around the Y axis for this stroke (1 = off)."},
-                    "lazy": {"type": "number", "minimum": 0, "default": 0, "description": "Lazy mouse radius in world units: the brush stays this far behind the cursor (0 = off)."}
+                    "lazy": {"type": "number", "minimum": 0, "default": 0, "description": "Lazy mouse radius in world units: the brush stays this far behind the cursor (0 = off)."},
+                    "clip_mode": {"type": "string", "enum": ["plane", "stroke"], "default": "plane", "description": "Clip-curve mode: 'plane' cuts the whole solid along the fitted half-space; 'stroke' applies dabs along the path (falloff inside the dab radius, works with dynamic topology, symmetry and layers)."}
                 },
                 "required": ["points"]
             }
@@ -866,30 +867,33 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "bake_deformers",
-            "description": "Bake the deformer list into the active level: the field is resampled at the inverse-mapped grid points, the deformers are cleared and higher multires levels are dropped (like a remesh). Undoable in one step.",
+            "description": "Bake the deformer list into the subtool: the active level and every higher multires level are resampled at the inverse-mapped grid points on their own grids, sculpt layer deltas are resampled the same way, the deformers are cleared and all higher multires levels are kept. Reports levels_baked, higher_levels_kept and layers_resampled. Undoable in one step.",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "extract_shell",
-            "description": "Create a new shell subtool from a masked or painted region of the active level: the selected cells keep the original outer surface and get a back surface `thickness` world units below it, with `smooth` Laplacian passes at the region border. The new subtool becomes active. Undoable.",
+            "description": "Create a new shell subtool from a masked or painted region of the active level: the selected cells keep the original outer surface and get a back surface `thickness` world units below it, with `smooth` Laplacian passes at the region border. With `copy` (default true) the shell also carries the protection mask, polypaint colour, polygroups and the active level's sculpt layers of the source. The new subtool becomes active. Undoable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "thickness": {"type": "number", "minimum": 0.005, "maximum": 0.5, "default": 0.05, "description": "Shell thickness in world units (1 unit = 100 mm)."},
                     "smooth": {"type": "integer", "minimum": 0, "maximum": 4, "default": 1, "description": "Laplacian smoothing passes on the new shell."},
-                    "source": {"type": "string", "enum": ["mask", "paint", "any"], "default": "mask", "description": "Region source: protection mask, polypaint, or either."}
+                    "source": {"type": "string", "enum": ["mask", "paint", "any"], "default": "mask", "description": "Region source: protection mask, polypaint, or either."},
+                    "copy": {"type": "boolean", "default": true, "description": "Copy mask, colour, polygroups and active-level sculpt layers onto the shell."}
                 }
             }
         },
         {
             "name": "thickness_check",
-            "description": "Check thickness and cavity on the active level: samples surface cells, marches inward along the normal up to `min_thickness`, and reports thin cells, concave cavity cells, measured thickness and connected thin regions. Pass `mark: true` to paint the thin cells into the protection mask as one undo step.",
+            "description": "Check thickness and cavity on the active level: samples surface cells, casts `rays` rays per cell (one along the inward normal plus rays on a cone of `cone_deg` around it), marches each up to `min_thickness` and takes the minimum as the thickness, then reports thin cells, concave cavity cells, void cells (solid again behind an air gap after the first exit), measured thickness and connected thin regions. Pass `mark: true` to paint the thin cells into the protection mask as one undo step.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "min_thickness": {"type": "number", "minimum": 0.005, "maximum": 0.5, "default": 0.04, "description": "Minimum thickness in world units."},
                     "cavity_threshold": {"type": "number", "minimum": 0, "maximum": 100, "default": 1.0, "description": "Concave curvature threshold in inverse world units."},
                     "max_regions": {"type": "integer", "minimum": 1, "maximum": 256, "default": 16, "description": "Largest thin regions listed."},
+                    "rays": {"type": "integer", "minimum": 1, "maximum": 9, "default": 5, "description": "Rays per surface cell: 1 normal ray plus rays - 1 on the cone."},
+                    "cone_deg": {"type": "number", "minimum": 0, "maximum": 60, "default": 30, "description": "Half-angle of the ray cone in degrees (0 = normal ray only)."},
                     "mark": {"type": "boolean", "default": false, "description": "Mask the thin surface cells."}
                 }
             }
@@ -2547,6 +2551,7 @@ impl Server {
                     thickness,
                     smooth,
                     source,
+                    copy: args.get("copy").and_then(Value::as_bool).unwrap_or(true),
                 };
                 let (stats, subtool, undo_depth, triangles) = {
                     let doc = self.doc()?;
@@ -2580,6 +2585,12 @@ impl Server {
                         .get("max_regions")
                         .and_then(Value::as_u64)
                         .unwrap_or(16) as usize,
+                    rays: args
+                        .get("rays")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5)
+                        .min(255) as u8,
+                    cone_deg: args.get("cone_deg").and_then(Value::as_f64).unwrap_or(30.0) as f32,
                 };
                 let mark = args.get("mark").and_then(Value::as_bool).unwrap_or(false);
                 let (report, undo_depth) = {
@@ -3289,6 +3300,11 @@ fn stroke_params(args: &Value, doc_symmetry: Symmetry) -> Result<BrushParams, St
         );
     }
     let curve = stroke_curve(args)?;
+    let clip_mode = match args.get("clip_mode").and_then(Value::as_str) {
+        Some(name) => ClipMode::parse(name)
+            .ok_or_else(|| format!("unknown clip mode '{name}' (plane or stroke)"))?,
+        None => ClipMode::Plane,
+    };
     Ok(BrushParams {
         kind,
         radius: args.get("radius").and_then(Value::as_f64).unwrap_or(0.1) as f32,
@@ -3318,6 +3334,7 @@ fn stroke_params(args: &Value, doc_symmetry: Symmetry) -> Result<BrushParams, St
             .unwrap_or(0.0)
             .max(0.0) as f32,
         curve,
+        clip_mode,
     })
 }
 

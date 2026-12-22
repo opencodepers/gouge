@@ -322,10 +322,13 @@ fn v15_shell_extraction_and_thickness_check() {
     assert!(cells.len() > 100, "mask cells: {}", cells.len());
     doc.paint_mask_cells(&cells).unwrap();
 
+    // v1.5.0 behaviour: no attribute copy, so the shell starts with an empty mask and the
+    // later Mark thin cells check records its own undo step (v1.6.0 copies by default).
     let opts = ShellOptions {
         thickness: 0.08,
         smooth: 2,
         source: ShellSource::Mask,
+        copy: false,
     };
     opts.validate().unwrap();
     let stats = doc.extract_shell(&opts).unwrap();
@@ -382,6 +385,8 @@ fn v15_shell_extraction_and_thickness_check() {
         min_thickness: 0.35,
         cavity_threshold: 1.0,
         max_regions: 8,
+        rays: 5,
+        cone_deg: 30.0,
     };
     thin_opts.validate().unwrap();
     let report = shell_doc.thickness_check(&thin_opts, false).unwrap();
@@ -400,6 +405,8 @@ fn v15_shell_extraction_and_thickness_check() {
         min_thickness: 0.02,
         cavity_threshold: 1.0,
         max_regions: 8,
+        rays: 5,
+        cone_deg: 30.0,
     };
     let r2 = doc.thickness_check(&sphere_opts, false).unwrap();
     assert!(r2.cells_checked > 100);

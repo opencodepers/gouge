@@ -686,3 +686,43 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** The inspector tab grid becomes 4 columns by 2 rows: Sculpt, Paint, UV, Topology / Deform, Shell, Subtools, Export. The Deform tab holds kind, axis and strength controls, add/update, the deformer row list (select and remove), bake and clear. The Shell tab holds region, thickness (units and mm), smooth, extract and the result line, then minimum thickness, cavity threshold, mark, check and the report. Both use existing theme tokens, Octicon icons (`sparkle`, `tab`, `zoom-out`, `zoom-in`, `split-view`, `square`, `check`, `plus`, `trash`, `download`, `shield`, `package`) and hover tooltips. The brush rail grows to 17 buttons.
 
 **Consequences.** All controls of both new tabs and the 17-brush rail are inside y 70..855 at 1440 x 900 without scrolling; `crates/gouge-app/tests/v15.rs` clicks every new control with real pointer events and asserts the rectangles. Existing tests that clicked old tab coordinates now read the recorded tab rectangles. Showcase screenshots of the new tabs use 1440 x 900.
+
+## D-87: Clip curve gets a dab-based Stroke mode next to the whole-solid Plane mode
+
+**Context.** v1.5.0 Clip curve cut the whole solid from one fitted plane and skipped dabs and dynamic topology, so a user could not trim a swath along a curved stroke or use it on a refined grid.
+
+**Decision.** `ClipMode::{Plane, Stroke}` in `BrushParams.clip_mode` (default Plane), exposed as `StrokeSpec.clip_mode`, CLI `--clip-mode`, batch and MCP `clip_mode`, and the Sculpt tab Cut row. Stroke mode runs the normal dab pipeline: the snapped path is dabbed at the normal spacing, `fit_clip_plane` fits one Newell plane to the whole path and each dab carries its plane; `compute_block` cuts the half-space on the strength-sign side inside the dab radius with weight `fall * (1 - mask)`. Symmetry mirrors and rotates the plane for each image, the stroke keeps its dab list for redo, dynamic topology runs and layers are resampled. The live preview ignores an incomplete collinear path while the mouse is down; `apply_stroke` validates the path first.
+
+**Consequences.** Plane mode is unchanged and still has `dabs: 0` and higher-level snapshots. Stroke mode cuts only inside the dab radius along the path (a swath on one global fitted plane), not a mesh boolean or a split. No format change: clip mode is a stroke parameter.
+
+## D-88: Bake resamples every multires level instead of dropping higher levels
+
+**Context.** v1.5.0 `bake_deformers` dropped higher levels like a remesh, so baking deformers lost multires detail.
+
+**Decision.** `bake_deformers` resamples the active level and every higher level on its own grid through `inverse_deform_point`, resamples active-level layers on affected levels through `delta_sample`, updates layer bases and clears the deformer list in one subtool snapshot. `DeformerBakeStats` reports `levels_baked`, `higher_levels_kept` and `layers_resampled`.
+
+**Consequences.** All levels survive a bake. A bake is still a grid resample of the field: detail finer than a level's voxel size is lost and the baked mesh differs slightly from the live deformed mesh; the bend inverse stays a small-angle series below strength 0.001. Undo restores levels, layers and deformers.
+
+## D-89: Shell extraction copies attributes on the shell band, opt-out
+
+**Context.** A shell extracted from a masked or painted region lost its mask, colour, polygroups and layers, so users had to repaint them.
+
+**Decision.** `ShellOptions.copy` defaults to true. `build_shell_full` copies mask, colour and polygroup cells onto the shell band cells (`|f| < BAND`) and resamples active-level layer deltas onto the shell grid, clamped to the band. `add_subtool_with_layers` adds the subtool and its layers in one undo step. `ShellStats` reports `copy`, `masks_copied`, `color_cells`, `groups_copied`, `layers_copied`. Editor toggle **Copy attributes**, CLI `--no-copy`, batch and MCP `copy` opt out.
+
+**Consequences.** Copied masks protect the matching band cells; Mark thin cells on a shell copied from a fully masked source reports thin cells but adds no new mask blocks because those cells are already masked. UV layouts, curves and deformers are not copied; layers are the source's active-level layers only.
+
+## D-90: Thickness check traces several cone rays and reports void cells
+
+**Context.** The v1.5.0 check traced one normal ray, so a thin spot off the normal or a hollow wall with solid behind it could be missed.
+
+**Decision.** `ThicknessOptions` gains `rays` (1..=9, default 5) and `cone_deg` (0..=60, default 30). The normal ray plus `rays - 1` rays on the cone are traced (deterministic azimuths); the reported thickness is the minimum over rays. `inward_ray` keeps marching after leaving the wall and flags a void when it re-enters solid. `ThicknessReport` adds `rays`, `cone_deg` and `void_cells`; validation rejects out-of-range values. Editor Shell tab has Rays and Cone fields and the report line shows rays, cone and void cells.
+
+**Consequences.** The default check is slower than a single ray and reports at least as many thin cells. Because cone rays are local, a grazing ray on a curved thin shell can leave the wall and hit the same shell again, so `void_cells` can be non-zero on a closed sphere shell; it is a re-entry counter, not a watertight test. `--rays 1 --cone-deg 0` reproduces the v1.5.0 single-ray check.
+
+## D-91: Format stays version 9 in v1.6.0
+
+**Context.** v1.6.0 adds clip mode, bake stats, shell copy and thickness options, all of which are operation parameters or results.
+
+**Decision.** No new persisted document state is added. `.gouge` format version stays 9 and the payload is byte-for-byte unchanged.
+
+**Consequences.** v1.5.0 and v1.6.0 files are interchangeable; no migration code.

@@ -8,8 +8,8 @@
 //!   resamples that volume again, which is deterministic.
 
 use crate::brush::{
-    apply_dab, surface_normal, BrushKind, BrushParams, Dab, EditCtx, Falloff, FalloffCurve,
-    Symmetry,
+    apply_dab, surface_normal, BrushKind, BrushParams, ClipMode, Dab, EditCtx, Falloff,
+    FalloffCurve, Symmetry,
 };
 use crate::curve::SplineCurve;
 use crate::deform::{
@@ -80,6 +80,10 @@ pub struct StrokeSpec {
     /// Required when `falloff` is `"curve"`; ignored by the named presets.
     #[serde(default)]
     pub falloff_curve: Vec<[f32; 2]>,
+    /// Clip-curve mode: `"plane"` (whole-solid half-space cut, default) or `"stroke"` (dabs
+    /// along the path). Ignored by every other brush.
+    #[serde(default)]
+    pub clip_mode: Option<String>,
     pub strokes: Vec<StrokePath>,
 }
 
@@ -97,6 +101,7 @@ impl Default for StrokeSpec {
             radial: None,
             lazy: None,
             falloff_curve: Vec::new(),
+            clip_mode: None,
             strokes: Vec::new(),
         }
     }
@@ -390,6 +395,13 @@ pub struct DeformerBakeStats {
     pub deformers_baked: usize,
     pub active_blocks: usize,
     pub memory_bytes: usize,
+    /// Number of multires levels (active level and higher) resampled into the deformed
+    /// shape (0 when the deformers were the identity and nothing changed).
+    pub levels_baked: usize,
+    /// Number of higher multires levels kept (never dropped by the bake).
+    pub higher_levels_kept: usize,
+    /// Number of sculpt layers (active level and higher) carried through the bake.
+    pub layers_resampled: usize,
 }
 
 /// Result of a mask operation.
@@ -1270,12 +1282,14 @@ impl SculptDoc {
     /// number of refinement steps (each doubles the resolution).
     pub fn prepare_dynamic_topology(&mut self, params: &BrushParams) -> Result<u32, String> {
         let opts = self.dyn_topo.clone();
-        if !opts.enabled
-            || matches!(
-                params.kind,
-                BrushKind::Mask | BrushKind::Unmask | BrushKind::ClipCurve
-            )
-        {
+        let excluded = match params.kind {
+            BrushKind::Mask | BrushKind::Unmask => true,
+            // Only the whole-solid plane cut skips refinement; the stroke mode runs through
+            // the dab pipeline and refines like any other brush.
+            BrushKind::ClipCurve => params.clip_mode == ClipMode::Plane,
+            _ => false,
+        };
+        if !opts.enabled || excluded {
             return Ok(0);
         }
         let limit = opts.max_res.min(MAX_LEVEL_RES);
@@ -1436,81 +1450,136 @@ impl SculptDoc {
         Ok(after)
     }
 
-    /// Bake the deformer list into the active level: the field is resampled at the inverse-mapped
-    /// grid points, the deformers are cleared and higher multires levels are dropped (like a
-    /// remesh). Undo restores everything in one step.
+    /// Bake the deformer list into the subtool: the active level and every higher multires
+    /// level are resampled at the inverse-mapped grid points (each on its own grid), their
+    /// sculpt layer deltas are resampled the same way, the deformers are cleared and all
+    /// higher levels are kept. Undo restores everything in one step.
     pub fn bake_deformers(&mut self) -> Result<DeformerBakeStats, String> {
         let deformers = self.deformers().to_vec();
         if deformers.is_empty() {
             return Err("no deformers to bake".to_owned());
         }
+        let level = self.active_level;
         let base = self.volume.clone();
         let (lo, hi) = base
             .bounds()
             .ok_or_else(|| "bake deformers: active level has no surface".to_owned())?;
         let frame = DeformFrame::from_bounds(lo, hi);
-        let coords = base.active_coords();
         let identity = deformers_are_identity(&deformers);
-        let results: Vec<(BCoord, [f32; BLOCK_POINTS])> = if identity {
-            Vec::new()
-        } else {
-            let vol = &base;
-            threads::map_chunks(&coords, |chunk| {
-                let mut out = Vec::with_capacity(chunk.len());
-                for &b in chunk {
-                    let basep = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
-                    let mut arr = [crate::volume::BAND; BLOCK_POINTS];
-                    for lx in 0..9 {
-                        for ly in 0..9 {
-                            for lz in 0..9 {
-                                let p = [basep[0] + lx, basep[1] + ly, basep[2] + lz];
-                                let w = vol.grid_to_world(Vec3::new(
-                                    p[0] as f32,
-                                    p[1] as f32,
-                                    p[2] as f32,
-                                ));
-                                let src = inverse_deform_point(w, &deformers, &frame);
-                                let v = vol
-                                    .sample_world(src)
-                                    .clamp(-crate::volume::BAND, crate::volume::BAND);
-                                arr[li(lx, ly, lz)] = v;
+        let old_levels: Vec<Volume> = self.levels[level..].to_vec();
+        let resample = |src: &Volume| -> Volume {
+            if identity {
+                return src.clone();
+            }
+            let coords = src.active_coords();
+            let results: Vec<(BCoord, [f32; BLOCK_POINTS])> =
+                threads::map_chunks(&coords, |chunk| {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for &b in chunk {
+                        let basep = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                        let mut arr = [crate::volume::BAND; BLOCK_POINTS];
+                        for lx in 0..9 {
+                            for ly in 0..9 {
+                                for lz in 0..9 {
+                                    let p = [basep[0] + lx, basep[1] + ly, basep[2] + lz];
+                                    let w = src.grid_to_world(Vec3::new(
+                                        p[0] as f32,
+                                        p[1] as f32,
+                                        p[2] as f32,
+                                    ));
+                                    let src_p = inverse_deform_point(w, &deformers, &frame);
+                                    let v = src
+                                        .sample_world(src_p)
+                                        .clamp(-crate::volume::BAND, crate::volume::BAND);
+                                    arr[li(lx, ly, lz)] = v;
+                                }
                             }
                         }
+                        if arr.iter().any(|v| *v < crate::volume::BAND) {
+                            out.push((b, arr));
+                        }
                     }
-                    if arr.iter().any(|v| *v < crate::volume::BAND) {
-                        out.push((b, arr));
-                    }
-                }
-                out
-            })
-        };
-        let mut baked = if identity {
-            base.clone()
-        } else {
-            let mut v = Volume::new(base.res, base.origin);
+                    out
+                });
+            let mut v = Volume::new(src.res, src.origin);
             for (b, arr) in results {
                 v.put_block(b, arr);
             }
             v
         };
-        if identity {
-            baked = base.clone();
+        let new_levels: Vec<Volume> = old_levels.iter().map(resample).collect();
+        // Layers on the baked levels follow the same inverse map; lower-level layers keep
+        // their grids untouched.
+        let old_layers: Vec<Layer> = self.subtools[self.active_subtool].layers.clone();
+        let mut layers_resampled = 0usize;
+        let mut new_layers: Vec<Layer> = Vec::with_capacity(old_layers.len());
+        for layer in old_layers {
+            if layer.level < level || layer.level >= level + old_levels.len() {
+                new_layers.push(layer);
+                continue;
+            }
+            let mut nl = layer.clone();
+            if !identity {
+                let idx = layer.level - level;
+                let new_vol = &new_levels[idx];
+                let old_vol = &old_levels[idx];
+                let mut deltas: BTreeMap<BCoord, [f32; BLOCK_POINTS]> = BTreeMap::new();
+                for b in new_vol.active_coords() {
+                    let basep = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                    let mut arr = [0.0f32; BLOCK_POINTS];
+                    let mut any = false;
+                    for lx in 0..9 {
+                        for ly in 0..9 {
+                            for lz in 0..9 {
+                                let p = [basep[0] + lx, basep[1] + ly, basep[2] + lz];
+                                let w = new_vol.grid_to_world(Vec3::new(
+                                    p[0] as f32,
+                                    p[1] as f32,
+                                    p[2] as f32,
+                                ));
+                                let inv = inverse_deform_point(w, &deformers, &frame);
+                                let g = old_vol.world_to_grid(inv);
+                                let dv = delta_sample(&layer.deltas, g);
+                                if dv != 0.0 {
+                                    arr[li(lx, ly, lz)] = dv;
+                                    any = true;
+                                }
+                            }
+                        }
+                    }
+                    if any {
+                        deltas.insert(b, arr);
+                    }
+                }
+                nl.deltas = deltas;
+            }
+            layers_resampled += 1;
+            new_layers.push(nl);
         }
-        let active_blocks = baked.block_count();
-        let memory = baked.stats().memory_bytes;
+        let active_blocks = new_levels[0].block_count();
+        let memory: usize = new_levels.iter().map(|v| v.stats().memory_bytes).sum();
         let (before, before_active) = self.snapshot_subtools();
-        let level = self.active_level;
-        self.levels[level] = baked;
-        self.levels.truncate(level + 1);
-        self.prune_layers_from(level + 1);
-        self.subtools[self.active_subtool].deformers.clear();
+        let level_count = new_levels.len();
+        for (k, nv) in new_levels.into_iter().enumerate() {
+            self.levels[level + k] = nv;
+        }
+        {
+            let st = &mut self.subtools[self.active_subtool];
+            st.deformers.clear();
+            st.layers = new_layers;
+            st.layer_bases.clear();
+        }
         self.active_level = level;
         self.sync_active();
+        self.refresh_all_layer_bases();
         self.change_subtools("bake deformers", before, before_active, memory);
         Ok(DeformerBakeStats {
             deformers_baked: deformers.len(),
             active_blocks,
             memory_bytes: memory,
+            levels_baked: if identity { 0 } else { level_count },
+            higher_levels_kept: level_count.saturating_sub(1),
+            layers_resampled,
         })
     }
 
@@ -1620,24 +1689,7 @@ impl SculptDoc {
         points: &[Vec3],
         keep_positive: bool,
     ) -> Result<StrokeStats, String> {
-        if points.len() < 2 {
-            return Err("clip curve needs at least two points".to_owned());
-        }
-        let mut c = Vec3::ZERO;
-        for p in points {
-            c += *p;
-        }
-        c /= points.len() as f32;
-        let mut n = Vec3::ZERO;
-        for i in 0..points.len() - 1 {
-            n += (points[i] - c).cross(points[i + 1] - c);
-        }
-        if n.length_squared() < 1e-12 {
-            return Err(
-                "clip curve points are collinear: draw a curved stroke to define the cutting plane"
-                    .to_owned(),
-            );
-        }
+        let (c, n) = fit_clip_plane(points)?;
         self.clip_plane(c, n, keep_positive)
     }
 
@@ -2005,7 +2057,12 @@ impl SculptDoc {
         points: &[Vec3],
     ) -> Result<StrokeStats, String> {
         if params.kind == BrushKind::ClipCurve {
-            return self.clip_curve_points(points, params.strength >= 0.0);
+            if params.clip_mode == ClipMode::Plane {
+                return self.clip_curve_points(points, params.strength >= 0.0);
+            }
+            // Validate the path up front: the interactive preview tolerates an incomplete
+            // path while the mouse is down, a one-shot stroke does not.
+            fit_clip_plane(points)?;
         }
         let mut session = self.begin_stroke(params, points)?;
         self.step_stroke(&mut session, points)?;
@@ -2090,7 +2147,9 @@ impl SculptDoc {
     /// Commit an interactive stroke as one undo step. `points` is the final point list; any dabs
     /// still missing (the tip dab) are applied here so the result equals `apply_stroke`.
     pub fn finish_stroke(&mut self, mut session: StrokeSession, points: &[Vec3]) -> StrokeStats {
-        if session.params.kind == BrushKind::ClipCurve {
+        if session.params.kind == BrushKind::ClipCurve
+            && session.params.clip_mode == ClipMode::Plane
+        {
             return self
                 .clip_curve_points(points, session.params.strength >= 0.0)
                 .unwrap_or(StrokeStats {
@@ -2235,6 +2294,11 @@ impl SculptDoc {
         if spec.strokes.is_empty() {
             return Err("stroke spec has no strokes".to_owned());
         }
+        let clip_mode = match &spec.clip_mode {
+            Some(name) => ClipMode::parse(name)
+                .ok_or_else(|| format!("unknown clip mode '{name}' (plane or stroke)"))?,
+            None => ClipMode::Plane,
+        };
         let saved = self.symmetry();
         if let Some(sym) = spec.symmetry_x {
             self.symmetry_x = sym;
@@ -2268,6 +2332,7 @@ impl SculptDoc {
                 radial: self.radial,
                 lazy: spec.lazy.unwrap_or(0.0).max(0.0),
                 curve,
+                clip_mode,
             };
             let pts: Vec<Vec3> = path.points.iter().map(|p| Vec3::from_array(*p)).collect();
             out.push(self.apply_stroke(&params, &pts)?);
@@ -2486,6 +2551,50 @@ impl SculptDoc {
         });
         let idx = self.subtools.len() - 1;
         self.load_active(idx);
+        self.change_subtools(
+            &format!("add subtool {name}"),
+            before,
+            before_active,
+            memory,
+        );
+        Ok(self.subtools_info())
+    }
+
+    /// Add a new subtool from a volume and a set of layers (all on level 0) and make it active.
+    /// Undoable in one step.
+    pub(crate) fn add_subtool_with_layers(
+        &mut self,
+        name: &str,
+        volume: Volume,
+        material: &str,
+        layers: Vec<Layer>,
+    ) -> Result<SubtoolsInfo, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("subtool name must not be empty".to_owned());
+        }
+        let (before, before_active) = self.snapshot_subtools();
+        let memory: usize = volume.stats().memory_bytes
+            + layers
+                .iter()
+                .map(|l| l.deltas.len() * BLOCK_POINTS * 4 + l.name.len() + 64)
+                .sum::<usize>();
+        self.subtools.push(SubTool {
+            name: name.to_owned(),
+            levels: vec![volume],
+            active_level: 0,
+            visible: true,
+            material: material.to_owned(),
+            layers,
+            active_layer: None,
+            uv: None,
+            curves: Vec::new(),
+            deformers: Vec::new(),
+            layer_bases: BTreeMap::new(),
+        });
+        let idx = self.subtools.len() - 1;
+        self.load_active(idx);
+        self.refresh_all_layer_bases();
         self.change_subtools(
             &format!("add subtool {name}"),
             before,
@@ -4060,6 +4169,30 @@ fn remesh_volume(old: &Volume, opts: &RemeshOptions) -> Result<Volume, String> {
     remesh_volume_detail(old, opts).map(|(v, _, _)| v)
 }
 
+/// Fit the cutting plane to a world-space stroke path: centroid and Newell normal. Needs at
+/// least two points and a non-degenerate turn (collinear points are an error).
+fn fit_clip_plane(points: &[Vec3]) -> Result<(Vec3, Vec3), String> {
+    if points.len() < 2 {
+        return Err("clip curve needs at least two points".to_owned());
+    }
+    let mut c = Vec3::ZERO;
+    for p in points {
+        c += *p;
+    }
+    c /= points.len() as f32;
+    let mut n = Vec3::ZERO;
+    for i in 0..points.len() - 1 {
+        n += (points[i] - c).cross(points[i + 1] - c);
+    }
+    if n.length_squared() < 1e-12 {
+        return Err(
+            "clip curve points are collinear: draw a curved stroke to define the cutting plane"
+                .to_owned(),
+        );
+    }
+    Ok((c, n.normalize()))
+}
+
 /// Build the dab list for one stroke (already mirrored for X symmetry).
 fn stroke_dabs_for(
     vol: &Volume,
@@ -4089,9 +4222,24 @@ fn stroke_dabs_impl(
     if points.is_empty() {
         return Err("stroke has no points".to_owned());
     }
-    if params.kind == BrushKind::ClipCurve {
-        return Ok(Vec::new());
-    }
+    let clip_plane = if params.kind == BrushKind::ClipCurve {
+        if params.clip_mode != ClipMode::Stroke {
+            return Ok(Vec::new());
+        }
+        match fit_clip_plane(points) {
+            Ok(plane) => Some(plane),
+            Err(e) => {
+                // Preview dabs tolerate a growing path (one point at mouse down, two still
+                // collinear points before the stroke turns); the finished stroke reports it.
+                if with_tip {
+                    return Err(e);
+                }
+                return Ok(Vec::new());
+            }
+        }
+    } else {
+        None
+    };
     let grid_radius = (params.radius * vol.res).max(1.0);
     let strength = params.strength.clamp(-1.0, 1.0);
     let lazy = params.lazy.max(0.0);
@@ -4121,10 +4269,18 @@ fn stroke_dabs_impl(
     let push = |dabs: &mut Vec<Dab>, c_world: Vec3, n_world: Vec3, delta_world: Vec3| {
         let n_src = if params.kind == BrushKind::Planar {
             planar_n
+        } else if let Some((_, pn)) = clip_plane {
+            pn
         } else {
             n_world
         };
-        for (c, n, d) in sym.transform(c_world, n_src, delta_world) {
+        // Mirror and radial copies also mirror the fitted plane for clip-curve dabs.
+        let plane_images = clip_plane.map(|(pc, pn)| sym.transform(pc, pn, Vec3::ZERO));
+        for (k, (c, n, d)) in sym
+            .transform(c_world, n_src, delta_world)
+            .into_iter()
+            .enumerate()
+        {
             let center = vol.world_to_grid(c);
             let normal = if n.length_squared() > 1e-10 {
                 n.normalize()
@@ -4135,6 +4291,13 @@ fn stroke_dabs_impl(
             let plane = if params.kind == BrushKind::Planar {
                 let q = normal * planar_k;
                 Some((vol.world_to_grid(q), normal))
+            } else if let Some((pc, _)) = clip_plane {
+                let pp = plane_images
+                    .as_ref()
+                    .and_then(|v| v.get(k))
+                    .map(|x| x.0)
+                    .unwrap_or(pc);
+                Some((vol.world_to_grid(pp), normal))
             } else {
                 None
             };
@@ -4289,7 +4452,7 @@ pub fn smooth_volume(old: &Volume) -> Volume {
 
 /// Trilinear sample of a sparse layer delta field at an old-grid point. Points outside the
 /// stored delta blocks are zero.
-fn delta_sample(deltas: &BTreeMap<BCoord, [f32; BLOCK_POINTS]>, g: Vec3) -> f32 {
+pub(crate) fn delta_sample(deltas: &BTreeMap<BCoord, [f32; BLOCK_POINTS]>, g: Vec3) -> f32 {
     let x0 = g.x.floor();
     let y0 = g.y.floor();
     let z0 = g.z.floor();

@@ -110,6 +110,42 @@ impl std::fmt::Display for BrushKind {
     }
 }
 
+/// How the clip-curve brush cuts the solid. `Plane` cuts the whole solid along the half-space
+/// of the plane fitted to the stroke path (the original v1.5 behaviour). `Stroke` applies dabs
+/// along the path: only the cells inside each dab radius are pulled to the same fitted plane,
+/// with the brush falloff and the protection mask, so it works with dynamic topology, layers,
+/// symmetry and the normal stroke pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipMode {
+    #[default]
+    Plane,
+    Stroke,
+}
+
+impl ClipMode {
+    pub const ALL: [ClipMode; 2] = [ClipMode::Plane, ClipMode::Stroke];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ClipMode::Plane => "plane",
+            ClipMode::Stroke => "stroke",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ClipMode> {
+        ClipMode::ALL
+            .iter()
+            .copied()
+            .find(|m| m.name().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+impl std::fmt::Display for ClipMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// Number of samples in a custom falloff curve table. The table is piecewise linear, so a
 /// curve given as points evaluates to the same weight in the core, the CLI, the MCP server and
 /// the editor.
@@ -384,6 +420,9 @@ pub struct BrushParams {
     pub lazy: f32,
     /// Custom falloff table used when `falloff` is [`Falloff::Curve`].
     pub curve: FalloffCurve,
+    /// Clip-curve mode: whole-solid plane cut (`Plane`, default) or dabs along the path
+    /// (`Stroke`). Ignored by every other brush.
+    pub clip_mode: ClipMode,
 }
 
 impl Default for BrushParams {
@@ -400,6 +439,7 @@ impl Default for BrushParams {
             radial: 1,
             lazy: 0.0,
             curve: FalloffCurve::default(),
+            clip_mode: ClipMode::Plane,
         }
     }
 }
@@ -834,10 +874,22 @@ fn compute_block(
                         let k = (fall * dab.strength.abs() * 0.85 * (1.0 - mask)).clamp(0.0, 0.95);
                         f_old + (plane - f_old) * k
                     }
-                    BrushKind::Grab
-                    | BrushKind::Mask
-                    | BrushKind::Unmask
-                    | BrushKind::ClipCurve => f_old,
+                    BrushKind::ClipCurve => {
+                        // Cut to the half-space of the plane fitted to the whole stroke path,
+                        // only inside the dab reach: full cut at the centre, fading to no cut
+                        // at the rim, and blocked by the protection mask. Positive strength
+                        // keeps the side the fitted normal points to; negative keeps the other.
+                        let Some((po, pn)) = dab.plane else {
+                            arr[i] = f_old;
+                            continue;
+                        };
+                        let s = (pv - po).dot(pn);
+                        let bound = if dab.strength >= 0.0 { -s } else { s };
+                        let clipped = f_old.max(bound);
+                        let k = (fall * (1.0 - mask)).clamp(0.0, 1.0);
+                        f_old + (clipped - f_old) * k
+                    }
+                    BrushKind::Grab | BrushKind::Mask | BrushKind::Unmask => f_old,
                 };
                 arr[i] = f_new.clamp(-BAND, BAND);
             }

@@ -39,6 +39,11 @@ struct Args {
     thickness_check: bool,
     thin_min: Option<f32>,
     mark_thin: bool,
+    brush: Option<String>,
+    clip_mode: Option<String>,
+    no_shell_copy: bool,
+    rays: Option<u8>,
+    cone_deg: Option<f32>,
 }
 
 fn next_arg(items: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
@@ -91,6 +96,11 @@ fn parse_args() -> Result<Args, String> {
         thickness_check: false,
         thin_min: None,
         mark_thin: false,
+        brush: None,
+        clip_mode: None,
+        no_shell_copy: false,
+        rays: None,
+        cone_deg: None,
     };
     let mut items = std::env::args().skip(1).peekable();
     while let Some(item) = items.next() {
@@ -149,6 +159,23 @@ fn parse_args() -> Result<Args, String> {
                 args.thin_min = Some(v);
             }
             "--mark-thin" => args.mark_thin = true,
+            "--brush" => args.brush = Some(next_arg(&mut items, "--brush")?),
+            "--clip-mode" => args.clip_mode = Some(next_arg(&mut items, "--clip-mode")?),
+            "--no-shell-copy" => args.no_shell_copy = true,
+            "--rays" => {
+                args.rays = Some(
+                    next_arg(&mut items, "--rays")?
+                        .parse()
+                        .map_err(|_| "--rays must be an integer from 1 to 9".to_owned())?,
+                )
+            }
+            "--cone-deg" => {
+                args.cone_deg = Some(
+                    next_arg(&mut items, "--cone-deg")?
+                        .parse()
+                        .map_err(|_| "--cone-deg must be a number".to_owned())?,
+                )
+            }
             "--bake" => args.bake = Some(PathBuf::from(next_arg(&mut items, "--bake")?)),
             "--theme" => args.theme = next_arg(&mut items, "--theme")?,
             "--unwrap" => args.unwrap = true,
@@ -205,6 +232,11 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --thickness-check With --screenshot, run the thickness and cavity check first\n\
   --thin-min F      Minimum thickness for the check in world units (default 0.04)\n\
   --mark-thin       With --thickness-check, mask the thin cells\n\
+  --rays N          Thickness check rays per surface cell, 1 to 9 (default 5)\n\
+  --cone-deg F      Thickness check ray cone half-angle in degrees, 0 to 60 (default 30)\n\
+  --no-shell-copy   With --shell, do not copy mask, colour, polygroups and layers\n\
+  --brush NAME      Select a brush before the screenshot (e.g. clip-curve)\n\
+  --clip-mode MODE  Clip-curve mode: plane (default) or stroke\n\
   --curve [PTS]     With --screenshot: bare --curve opens the falloff curve editor;\n\
                     --curve \"x,y,z;x,y,z\" draws a surface curve through those world points\n\
   --curve-closed    With --curve PTS, close the surface curve\n\
@@ -270,6 +302,11 @@ fn main() -> ExitCode {
             thickness_check: args.thickness_check,
             thin_min: args.thin_min,
             mark_thin: args.mark_thin,
+            brush: args.brush.clone(),
+            clip_mode: args.clip_mode.clone(),
+            no_shell_copy: args.no_shell_copy,
+            rays: args.rays,
+            cone_deg: args.cone_deg,
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,

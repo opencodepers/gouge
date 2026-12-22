@@ -13,7 +13,7 @@ use gouge_core::brush::{BrushKind, CURVE_MAX_POINTS};
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::{
     bake_maps, build_shape, load_doc, sample_curve, save_doc, voxelize_mesh, write_bake_files,
-    BakeFormat, BakeOptions, BakeView, BrushParams, CurveEdit, CurvePoint, DeformAxis,
+    BakeFormat, BakeOptions, BakeView, BrushParams, ClipMode, CurveEdit, CurvePoint, DeformAxis,
     DeformerKind, DynamicTopology, Falloff, FalloffCurve, NormalSpace, ShellSource, SplineCurve,
     ThicknessReport, UvBakeOptions, UvLayout, UvOptions, SHAPE_NAMES, UV_MAP_NAMES,
 };
@@ -141,7 +141,7 @@ fn brush_hint(kind: BrushKind) -> &'static str {
         BrushKind::TrimOuter => "Trim outer: cuts every peak above the tangent plane.",
         BrushKind::TrimInner => "Trim inner: fills every valley below the tangent plane.",
         BrushKind::ClipCurve => {
-            "Clip curve: drag a curved stroke; the solid is cut along the plane fitted to it. Negative strength keeps the other side."
+            "Clip curve: drag a curved stroke; the solid is cut along the plane fitted to it. Plane cuts the whole solid, Stroke cuts inside the dab radius (works with dynamic topology). Negative strength keeps the other side."
         }
         BrushKind::FlattenPlane => {
             "Flatten by plane: pulls both sides to the exact tangent plane through the brush (no averaged offset)."
@@ -512,13 +512,18 @@ pub struct EditorApp {
     deform_axis: DeformAxis,
     deform_strength: f32,
     deform_selected: Option<usize>,
+    // ---- v1.6: clip-curve mode (Sculpt tab)
+    clip_mode: ClipMode,
     // ---- v1.5: shell extraction and thickness check (Shell tab)
     shell_thickness: f32,
     shell_smooth: u32,
     shell_source: ShellSource,
+    shell_copy: bool,
     shell_result: Option<String>,
     thin_min: f32,
     thin_cavity: f32,
+    thin_rays: u8,
+    thin_cone: f32,
     thin_mark: bool,
     thin_report: Option<ThicknessReport>,
 }
@@ -669,12 +674,16 @@ impl EditorApp {
             deform_axis: DeformAxis::Y,
             deform_strength: 0.5,
             deform_selected: None,
+            clip_mode: ClipMode::Plane,
             shell_thickness: 0.05,
             shell_smooth: 1,
             shell_source: ShellSource::Mask,
+            shell_copy: true,
             shell_result: None,
             thin_min: 0.04,
             thin_cavity: 1.0,
+            thin_rays: 5,
+            thin_cone: 30.0,
             thin_mark: false,
             thin_report: None,
         }
@@ -1828,7 +1837,46 @@ impl EditorApp {
             radial: sym.radial,
             lazy: self.lazy,
             curve: self.curve(),
+            clip_mode: self.clip_mode,
         }
+    }
+
+    /// Clip-curve mode selected in the Sculpt tab.
+    pub fn clip_mode(&self) -> ClipMode {
+        self.clip_mode
+    }
+
+    /// Select the clip-curve mode (`plane` or `stroke`).
+    pub fn set_clip_mode(&mut self, mode: ClipMode) {
+        self.clip_mode = mode;
+    }
+
+    /// True when shell extraction copies mask, colour, polygroups and layers.
+    pub fn shell_copy_enabled(&self) -> bool {
+        self.shell_copy
+    }
+
+    /// Turn copying of mask, colour, polygroups and layers onto a shell on or off.
+    pub fn set_shell_copy(&mut self, copy: bool) {
+        self.shell_copy = copy;
+    }
+
+    /// Rays and cone angle of the Shell tab thickness check.
+    pub fn thin_ray_options(&self) -> (u8, f32) {
+        (self.thin_rays, self.thin_cone)
+    }
+
+    /// Set rays (1 to 9) and cone angle in degrees (0 to 60) of the thickness check.
+    pub fn set_thin_ray_options(&mut self, rays: u8, cone_deg: f32) -> Result<(), String> {
+        gouge_core::ThicknessOptions {
+            rays,
+            cone_deg,
+            ..Default::default()
+        }
+        .validate()?;
+        self.thin_rays = rays;
+        self.thin_cone = cone_deg;
+        Ok(())
     }
 
     /// The custom falloff curve from the editor control points.
@@ -1845,6 +1893,11 @@ impl EditorApp {
     /// Current brush kind.
     pub fn brush_kind(&self) -> BrushKind {
         self.brush
+    }
+
+    /// Select the active brush kind.
+    pub fn set_brush_kind(&mut self, kind: BrushKind) {
+        self.brush = kind;
     }
 
     /// Screen rectangle of the falloff curve canvas from the last frame, when the curve is open.
@@ -2293,8 +2346,12 @@ impl EditorApp {
                 self.set_status(
                     StatusKind::Good,
                     format!(
-                        "Baked {} deformer(s) into the active level ({} blocks).",
-                        stats.deformers_baked, stats.active_blocks
+                        "Baked {} deformer(s) into {} level(s), {} higher kept, {} layer(s) resampled ({} blocks).",
+                        stats.deformers_baked,
+                        stats.levels_baked,
+                        stats.higher_levels_kept,
+                        stats.layers_resampled,
+                        stats.active_blocks
                     ),
                 );
                 self.request_mesh();
@@ -2318,6 +2375,7 @@ impl EditorApp {
             thickness,
             smooth,
             source,
+            ..Default::default()
         }
         .validate()?;
         self.shell_thickness = thickness;
@@ -2337,6 +2395,7 @@ impl EditorApp {
             min_thickness,
             cavity_threshold,
             max_regions: 16,
+            ..Default::default()
         }
         .validate()?;
         self.thin_min = min_thickness;
@@ -2361,6 +2420,7 @@ impl EditorApp {
             thickness: self.shell_thickness,
             smooth: self.shell_smooth,
             source: self.shell_source,
+            copy: self.shell_copy,
         };
         let Some(doc) = &mut self.doc else {
             self.set_status(StatusKind::Warn, "Create a sculpt first.");
@@ -2369,14 +2429,26 @@ impl EditorApp {
         match doc.extract_shell(&opts) {
             Ok(stats) => {
                 let index = doc.active_subtool();
+                let copied = if stats.copy {
+                    format!(
+                        " Copied {} mask, {} colour and {} group cells, {} layer(s).",
+                        stats.masks_copied,
+                        stats.color_cells,
+                        stats.groups_copied,
+                        stats.layers_copied
+                    )
+                } else {
+                    String::new()
+                };
                 let text = format!(
-                    "Shell subtool {} from {}: {:.3} units ({:.1} mm), {} blocks, {} region cells.",
+                    "Shell subtool {} from {}: {:.3} units ({:.1} mm), {} blocks, {} region cells.{}",
                     index,
                     stats.source.name(),
                     stats.thickness,
                     stats.thickness_mm,
                     stats.active_blocks,
-                    stats.region_cells
+                    stats.region_cells,
+                    copied
                 );
                 self.shell_result = Some(text.clone());
                 self.set_status(StatusKind::Good, text);
@@ -2396,6 +2468,8 @@ impl EditorApp {
             min_thickness: self.thin_min,
             cavity_threshold: self.thin_cavity,
             max_regions: 16,
+            rays: self.thin_rays,
+            cone_deg: self.thin_cone,
         };
         let mark = self.thin_mark;
         let Some(doc) = &mut self.doc else {
@@ -2406,17 +2480,26 @@ impl EditorApp {
             Ok(report) => {
                 let text = if report.thin_cells == 0 {
                     format!(
-                        "Thickness check: {} cells, no thin cells below {:.3} units ({} cavity cells, {:.1} ms).",
-                        report.cells_checked, report.min_thickness, report.cavity_cells, report.ms
+                        "Thickness check ({} rays, {} deg cone): {} cells, no thin cells below {:.3} units ({} cavity cells, {} void cells, {:.1} ms).",
+                        report.rays,
+                        report.cone_deg,
+                        report.cells_checked,
+                        report.min_thickness,
+                        report.cavity_cells,
+                        report.void_cells,
+                        report.ms
                     )
                 } else {
                     format!(
-                        "Thickness check: {} thin of {} cells ({:.1}%) in {} region(s); cavity cells {}, min {:.4} units{}.",
+                        "Thickness check ({} rays, {} deg cone): {} thin of {} cells ({:.1}%) in {} region(s); cavity cells {}, void cells {}, min {:.4} units{}.",
+                        report.rays,
+                        report.cone_deg,
                         report.thin_cells,
                         report.cells_checked,
                         report.thin_percent,
                         report.region_count,
                         report.cavity_cells,
+                        report.void_cells,
                         report.min_measured,
                         if report.masked_cells > 0 {
                             format!("; masked {} cells", report.masked_cells)
@@ -2611,7 +2694,7 @@ impl EditorApp {
             ui.horizontal(|ui| {
                 let r = theme::action_button(ui, "package", "Bake to mesh", false, has_doc)
                     .on_hover_text(
-                        "Write the deformers into the active level and clear the list (drops higher multires levels; undo restores)",
+                        "Write the deformers into the active and higher multires levels, keeping higher levels and resampling layer deltas (undo restores)",
                     );
                 self.control_rects.insert("deform_bake", r.rect);
                 if r.clicked() {
@@ -2696,11 +2779,14 @@ impl EditorApp {
             {
                 self.shell_smooth = smooth.clamp(0, 4);
             }
-            ui.label(
-                RichText::new("passes at the region wall")
-                    .size(11.5)
-                    .color(theme::muted()),
-            );
+            let r = compact_segment_button(ui, "Copy attributes", self.shell_copy)
+                .on_hover_text(
+                    "Copy the protection mask, polypaint colour, polygroups and active-level sculpt layers onto the shell",
+                );
+            self.control_rects.insert("shell_copy", r.rect);
+            if r.clicked() {
+                self.shell_copy = !self.shell_copy;
+            }
         });
         ui.add_space(4.0);
         let r = theme::action_button(ui, "download", "Extract shell", false, has_doc)
@@ -2765,6 +2851,27 @@ impl EditorApp {
             }
             ui.label(RichText::new("per unit").size(11.5).color(theme::muted()));
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Rays").size(12.0).color(theme::muted()));
+            let mut rays = self.thin_rays;
+            let r = ui
+                .add(egui::DragValue::new(&mut rays).range(1..=9).speed(0.1))
+                .on_hover_text("Rays per surface cell: 1 normal ray plus rays - 1 on a cone around it (1 to 9)");
+            self.control_rects.insert("thin_rays", r.rect);
+            if r.changed() {
+                self.thin_rays = rays.clamp(1, 9);
+            }
+            ui.label(RichText::new("Cone").size(12.0).color(theme::muted()));
+            let mut cone = self.thin_cone;
+            let r = ui
+                .add(egui::DragValue::new(&mut cone).range(0.0..=60.0).speed(0.5))
+                .on_hover_text("Half-angle of the ray cone in degrees (0 to 60; 0 = normal ray only)");
+            self.control_rects.insert("thin_cone", r.rect);
+            if r.changed() {
+                self.thin_cone = cone.clamp(0.0, 60.0);
+            }
+            ui.label(RichText::new("deg").size(11.5).color(theme::muted()));
+        });
         ui.add_space(4.0);
         let r = compact_segment_button(ui, "Mark thin cells", self.thin_mark)
             .on_hover_text("Write the thin surface cells into the protection mask (one undo step)");
@@ -2794,11 +2901,16 @@ impl EditorApp {
                 rep.thin_percent
             )));
             ui.label(mono(format!(
-                "cavity {} · thin+cavity {} · min {:.4} · mean {:.4}",
+                "cavity {} · thin+cavity {} · void {} · {} rays · {} deg",
                 theme::fmt_count(rep.cavity_cells),
                 theme::fmt_count(rep.thin_cavity_cells),
-                rep.min_measured,
-                rep.mean_thickness
+                theme::fmt_count(rep.void_cells),
+                rep.rays,
+                rep.cone_deg
+            )));
+            ui.label(mono(format!(
+                "min {:.4} · mean {:.4}",
+                rep.min_measured, rep.mean_thickness
             )));
             ui.label(mono(format!("thin regions: {}", rep.region_count)));
             for (i, region) in rep.thin_regions.iter().take(3).enumerate() {
@@ -4251,6 +4363,31 @@ impl EditorApp {
                             }
                         }
                     });
+                    if self.brush == BrushKind::ClipCurve {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Cut").size(12.0).color(theme::muted()));
+                            for mode in ClipMode::ALL {
+                                let r = compact_segment_button(ui, mode.name(), self.clip_mode == mode)
+                                    .on_hover_text(match mode {
+                                        ClipMode::Plane => {
+                                            "Cut the whole solid along the plane fitted to the stroke path (one undo step)"
+                                        }
+                                        ClipMode::Stroke => {
+                                            "Cut only inside each dab radius along the path; works with dynamic topology, symmetry and layers"
+                                        }
+                                    });
+                                let key = match mode {
+                                    ClipMode::Plane => "clip_mode_plane",
+                                    ClipMode::Stroke => "clip_mode_stroke",
+                                };
+                                self.control_rects.insert(key, r.rect);
+                                if r.clicked() {
+                                    self.clip_mode = mode;
+                                }
+                            }
+                        });
+                    }
                     if self.falloff == Falloff::Curve {
                         ui.add_space(6.0);
                         self.ui_curve_editor(ui);
