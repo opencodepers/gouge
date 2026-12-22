@@ -30,11 +30,13 @@ jobs:
         run: cargo build --release --locked -p gouge-cli -p gouge-app
       - name: Render showcase images
         run: bash scripts/build-showcase.sh assets/showcase
+      - name: Render v1.5.0 showcase images
+        run: bash scripts/build-v15-showcase.sh
       - name: Commit fonts and showcase images
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add crates/gouge-app/assets/fonts assets/showcase
+          git add crates/gouge-app/assets/fonts assets/showcase examples/renders
           if git diff --cached --quiet; then
             echo "Assets are unchanged."
           else
