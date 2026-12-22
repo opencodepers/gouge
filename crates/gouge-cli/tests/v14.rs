@@ -552,6 +552,9 @@ fn v14_mask_export_and_import_through_uv() {
         dir.join("missing.png").to_str().unwrap(),
     ]);
     assert!(err.contains("cannot read"), "{err}");
+    // Clear the imported mask first: Draw is mask-aware, so a fully masked mesh would not move
+    // and the layout would stay valid.
+    run_ok(&["mask-clear", d2]);
     run_ok(&[
         "brush",
         d2,
