@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `1.3.0` |
+| Server version | `1.5.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -315,7 +315,7 @@ All mutating tools autosave when the document has a path, are undoable where the
 - `apply_stroke`, `apply_stroke_spec`, `add_curve` and `apply_curve` honour dynamic topology: stroke statistics add `dyn_topo_steps` and `dyn_topo_res`.
 - `render_viewport` adds `preview` (default false), `cavity` (0..1, default 0.7) and `curvature` (0..1, default 0.6): the material preview shades with mesh-derived cavity and curvature.
 - `sculpt_info` adds `curve_count` and `dynamic_topology` (`enabled`, `min_radius_voxels`, `max_res`, `max_steps`).
-- **72 tools in total**; server version `1.4.0`.
+- **79 tools in total**; server version `1.5.0`.
 
 ### Blockout tools (v0.6.0)
 
@@ -367,6 +367,14 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sculpt_info","arguments":{}}}' \
   | gouge mcp
 ```
+
+### v1.5.0 tools (hard-surface strokes, deformers, shell extraction, thickness check)
+
+- `apply_stroke` and `apply_stroke_spec` accept the six hard-surface brush names `hpolish`, `planar`, `trim-outer`, `trim-inner`, `clip-curve` and `flatten-plane`; `list_brushes` lists all 17 brushes. `clip-curve` returns `dabs: 0`, cuts the active level along the plane fitted to the stroke points (negative strength keeps the other side) and propagates to higher multires levels as one undo step.
+- `add_deformer {kind, axis = "y", strength}` adds a `bend`, `twist`, `taper` or `squash` deformer along `x`, `y` or `z` (strength -1..=1) to the active subtool and returns `deformers` and `undo_depth`. `set_deformer {index, kind?, axis?, strength?}`, `remove_deformer {index}`, `list_deformers {}` (returns `count`, `deformers`, `undo_depth`) and `bake_deformers {}` (returns `deformers_baked`, `active_blocks`, `memory_bytes`, `undo_depth`) manage the list; all are undoable. Deformers stay non-destructive, apply to every extracted mesh (`triangles`, `export_mesh`, `render_viewport`, `sculpt_info`) and survive save/open in format v9. Bake resamples the active level at inverse-mapped points and clears the list (drops higher multires levels; undo restores).
+- `extract_shell {thickness = 0.05, smooth = 1, source = "mask"|"paint"|"any"}` builds a new shell subtool from the selected region of the active level; returns `source`, `thickness`, `thickness_mm`, `smooth`, `region_cells`, `active_blocks`, `memory_bytes`, `bounds`, `subtool`, `triangles`, `undo_depth`. It fails when the region is empty.
+- `thickness_check {min_thickness = 0.04, cavity_threshold = 1.0, max_regions = 16, mark = false}` samples surface cells, marches inward along the normal and returns `res`, `min_thickness`, `cavity_threshold`, `cells_checked`, `thin_cells`, `thin_percent`, `cavity_cells`, `thin_cavity_cells`, `min_measured`, `mean_thickness`, `region_count`, `thin_regions` (`cells`, `center`, `min_thickness`, `cavity_cells`), `masked_cells`, `ms` and `undo_depth`. With `mark: true` the thin cells are written into the protection mask as one undo step.
+- **79 tools in total**; server version `1.5.0`. Tests in `crates/gouge-mcp/tests/v15.rs` cover the tool schemas, all six brushes through `apply_stroke` with undo, the deformer lifecycle, shell extraction, the thickness check and its mark step.
 
 ## Error behaviour
 

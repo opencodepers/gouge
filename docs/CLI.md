@@ -786,3 +786,31 @@ gouge-editor --version
 - Without `--screenshot`, the app opens a native window with the wgpu backend. Open, Save, Import and Export use the native file dialogs (`rfd`; on Linux through the XDG desktop portal). Drop a `.gouge` document or an `.obj` mesh onto the window to open it.
 - Mesh extraction runs on a worker thread while the viewport keeps drawing. A spinner chip in the viewport and "Extracting mesh" in the status bar show when it is busy. Left-drag strokes only compute the dabs that are new. Until the new mesh arrives you see the mesh from before the stroke.
 - The **Subtools** tab starts with a **Blockout** section (v0.6.0: prompt, optional image path, seed, resolution, smooth passes, Mirror X, Hosted (Stability), Run blockout, preset hint, result line with bounds/blocks/cells/triangles) above the subtool list, and ends with the **Morph layers** section (v1.0.0): one row per layer (select button, mute checkbox, strength drag value, **B** bake, **x** remove), **Add layer** and **Base** buttons, and a hint line; the Add layer button sits at y = 714..730 at 1440 x 900, inside the viewport without scrolling. Run blockout starts a new document when none is open, or adds a new active subtool to the open document as one undo step. On the **Sculpt** tab, a **Symmetry** row (X, Y, Z toggle buttons and a Radial drag value 1 to 16) and a **Lazy mouse** slider (0 to 0.20) sit between Falloff and Multires, replacing the old Mirror X checkbox. Along the viewport bottom-left are camera preset buttons (**Front**, **3/4**, **Side**, **Back**, **Top**) and a **Wire** toggle for the wireframe overlay; the control hints sit one row above them. With no text field focused, `[` and `]` scale the brush radius by 0.9 and 1.1, and `,` and `.` change strength by -0.05 and +0.05. Choosing a material swatch also stores that material on the active subtool. The inspector has a **Multires** section (active level readout `level / highest · v/unit`, Subdivide, Up, Down, Delete higher), a **Remesh** section (voxels per unit or millimetres, 0 to 3 smoothing passes, Snap to voxel grid, Project detail, Fill small holes, last-remesh summary) and an **Export** section (Decimate slider 5% to 100%, off at 100%, and a Quad-dominant toggle for OBJ and PLY). The PLY and Export buttons use these export settings. The document panel shows the level, voxel size in mm, undo memory and the last extraction time. Invalid level steps (Up at the top, Down at the base, Delete higher with no higher level) report in the status bar.
+
+## v1.5.0 hard-surface brushes, deformers, shell extraction and the thickness check
+
+### `gouge deform PATH [--list] [--kind KIND --axis AXIS --strength S] [--set INDEX] [--remove INDEX] [--clear] [--bake] [--json]`
+
+Lists, adds, edits, removes or bakes non-destructive deformers on the active subtool. `KIND` is `bend`, `twist`, `taper` or `squash`; `AXIS` is `x`, `y` or `z`; strength is -1 to 1 (0 is the identity). `--set INDEX` changes the deformer with `--strength`, `--axis` and/or `--kind`; `--remove INDEX` removes one; `--clear` removes all; `--bake` resamples the active level at inverse-mapped grid points, clears the list and drops higher multires levels (undo restores both). Every add/set/remove/clear/bake is one undo step. JSON: `action` (`list`, `add`, `set`, `remove`, `clear` or `bake`), `deformers` (list action) or `baked` (bake action), `undo_depth`, `saved_bytes`, `history_bytes`, `ms`; bake adds `active_blocks` and `memory_bytes`. `gouge info` and `gouge subtools` report the deformers, and `info`, `export` and `render` apply them to the extracted mesh.
+
+### `gouge extract-shell PATH [--thickness 0.08] [--smooth 2] [--source mask|paint|any] [--json]`
+
+Builds a new shell subtool from the selected region of the active level: cells whose protection mask is above zero (`mask`), cells with polypaint (`paint`) or either (`any`). The outer surface stays and a back surface sits `thickness` world units (1 unit = 100 mm) below it, with `smooth` Laplacian passes (0 to 4) at the region wall. The new subtool becomes active; undo removes it. An empty region is an error. JSON: `source`, `thickness`, `thickness_mm`, `smooth`, `region_cells`, `active_blocks`, `memory_bytes`, `bounds`, `subtool`, `triangles`, `vertices`, `undo_depth`, `ms`, `saved_bytes`.
+
+### `gouge thickness-check PATH [--min-thickness 0.04] [--cavity-threshold 1.0] [--max-regions 16] [--mark] [--json]`
+
+Samples surface cells of the active level, marches inward along the gradient normal up to the minimum thickness and reports cells that are thinner, which of those are concave (cavity curvature above the threshold), the smallest and mean measured thickness and connected thin regions (largest first). With `--mark` the thin surface cells are written into the protection mask as one undo step. JSON: `res`, `min_thickness`, `cavity_threshold`, `cells_checked`, `thin_cells`, `thin_percent`, `cavity_cells`, `thin_cavity_cells`, `min_measured`, `mean_thickness`, `region_count`, `thin_regions` (each `cells`, `center`, `min_thickness`, `cavity_cells`), `masked_cells`, `undo_depth`, `ms`, `saved`.
+
+### Batch steps added in v1.5.0
+
+```json
+{"cmd": "deform", "action": "add|set|remove|clear|bake|list", "index": 0, "kind": "bend", "axis": "x", "strength": 0.4}
+{"cmd": "extract_shell", "thickness": 0.08, "smooth": 2, "source": "mask"}
+{"cmd": "thickness_check", "min_thickness": 0.3, "cavity_threshold": 1.0, "max_regions": 8, "mark": true}
+```
+
+The `brush` step and `gouge brush --brush` accept `hpolish`, `planar`, `trim-outer`, `trim-inner`, `clip-curve` and `flatten-plane`. Curves, deformers and shell extraction switch the active subtool or keep it as documented above; `extract_shell` makes the new shell subtool active.
+
+### `gouge-editor` screenshot flags (v1.5.0)
+
+`--tab deform`, `--tab shell`, `--deform "kind:axis:strength"` (repeatable), `--shell "thickness,smooth,source"`, `--thickness-check`, `--thin-min F`, `--mark-thin`. Screenshot apply order: open/demo, view, tab, preview, dynamic topology, surface curve, deformers, shell, thickness check, falloff curve.

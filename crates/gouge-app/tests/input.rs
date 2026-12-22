@@ -501,7 +501,11 @@ fn v05_editor_paint_mask_insert_and_tabs_at_900_px() {
 
     // The inspector opens on Sculpt. A real pointer click on the Paint tab switches to it.
     assert_eq!(app.inspector_tab(), "sculpt");
-    let tab = Pos2::new(1296.0, 80.0);
+    let tab = app
+        .control_rects
+        .get("tab_paint")
+        .expect("Paint tab is drawn")
+        .center();
     frame(&mut app, &ctx, vec![Event::PointerMoved(tab)]);
     frame(
         &mut app,
@@ -688,9 +692,13 @@ fn v06_editor_blockout_controls_and_run_at_900_px() {
     let mut app = EditorApp::new();
     frame(&mut app, &ctx, vec![]);
 
-    // Blockout lives in the Subtools tab (second row, middle column of the six-tab grid).
+    // Blockout lives in the Subtools tab (second row of the tab grid).
     // A real pointer click on the Subtools tab switches to it.
-    let tab = Pos2::new(1296.0, 112.0);
+    let tab = app
+        .control_rects
+        .get("tab_subtools")
+        .expect("Subtools tab is drawn")
+        .center();
     frame(&mut app, &ctx, vec![Event::PointerMoved(tab)]);
     for pressed in [true, false] {
         frame(

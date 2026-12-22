@@ -1,6 +1,78 @@
 # Performance
 
-This page records what was measured for v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v1.5.0, v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v1.5.0 on the build VM (measured 2026-12-22)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, **Intel Xeon E-2386G CPU @ 3.50 GHz, 4 vCPUs visible** (`lscpu CPU(s): 4`), **7,936 MiB RAM (7.9 GiB)**, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)` (software Vulkan; every render number below is a CPU / llvmpipe number), `gouge 1.5.0` and `gouge-editor 1.5.0` release binaries (`cargo build --release --locked -p gouge-cli -p gouge-app`). Script: `scripts/bench-v15.sh` (default threads = all cores the VM reports; times are one run on the shared VM and vary by a few ms between runs). The VM type is shared: earlier v1.4.0 notes reported 2 vCPUs and 3.9 GiB, this session reported 4 vCPUs and 7.9 GiB.
+
+### Hard-surface brushes (release binary): sphere res 64 with a draw bump, head res 64 with a clay bump and a carved dent
+
+Each row starts from a fresh document with the bump or dent already in place, exports the OBJ before the stroke, applies one stroke of the named brush at the stated radius and strength 1.0, and exports the OBJ after. `mesh_changed` compares the two OBJ files (SHA-256); every listed stroke changes the extracted mesh. `stroke_ms` is the in-process stroke time from the JSON report, `extract_ms` is the mesh extraction the CLI reports for the saved document, `undo_depth` is 1 (one undo step; undo restores the volume in the core and CLI tests).
+
+| Brush | Shape / res | Vertices before | Triangles before | Vertices after | Triangles after | Mesh changed | Dabs | Blocks changed | Stroke ms | Extract ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `hpolish` | sphere 64, radius 0.18 | 19,838 | 39,672 | 19,344 | 38,684 | yes | 6 | 64 | 15.57 | 30.10 |
+| `planar` | sphere 64, radius 0.18 | 19,838 | 39,672 | 19,416 | 38,828 | yes | 6 | 66 | 11.33 | 17.57 |
+| `trim-outer` | sphere 64, radius 0.18 | 19,838 | 39,672 | 19,324 | 38,644 | yes | 6 | 48 | 6.82 | 25.27 |
+| `trim-inner` | sphere 64, radius 0.18 | 19,838 | 39,672 | 19,842 | 39,680 | yes | 6 | 46 | 29.86 | 10.54 |
+| `flatten-plane` | sphere 64, radius 0.18 | 19,838 | 39,672 | 19,352 | 38,700 | yes | 6 | 64 | 42.18 | 24.43 |
+| `clip-curve` | sphere 64, radius 0.18, 4-point curve | 19,838 | 39,672 | 11,652 | 23,106 | yes | 0 | 294 | 5.63 | 18.60 |
+| `hpolish` | head 64, radius 0.10 | 23,350 | 46,692 | 23,866 | 47,732 | yes | 9 | 16 | 4.53 | 15.85 |
+| `planar` | head 64, radius 0.10 | 23,350 | 46,692 | 23,732 | 47,452 | yes | 9 | 16 | 3.08 | 48.19 |
+| `trim-outer` | head 64, radius 0.10 | 23,350 | 46,692 | 23,873 | 47,748 | yes | 9 | 16 | 2.45 | 24.48 |
+| `trim-inner` | head 64, radius 0.10 | 23,350 | 46,692 | 23,350 | 46,692 | yes | 5 | 12 | 2.22 | 43.92 |
+| `flatten-plane` | head 64, radius 0.10 | 23,350 | 46,692 | 23,836 | 47,668 | yes | 9 | 16 | 2.44 | 20.12 |
+| `clip-curve` | head 64, radius 0.10, 4-point curve (350 path dabs) | 23,350 | 46,692 | 13,802 | 27,390 | yes | 0 | 350 | 12.42 | 6.81 |
+
+`clip-curve` removes geometry in one cut along the plane fitted to the stroke: the sphere drops from 39,672 to 23,106 triangles and the head from 46,692 to 27,390. `trim-inner` on the head fills the carved dent (12 blocks change, mesh bytes change) but the vertex and triangle counts happen to stay the same; every other row changes at least one count. Stroke times are in-process; the CLI call around them adds load, extraction and save (roughly 40 to 90 ms per call in this run, dominated by extraction and file I/O).
+
+### Deformers (release binary): head res 64, non-destructive modifiers then bake
+
+| Run | Result |
+| --- | --- |
+| Base head res 64 | 23,332 vertices, 46,660 triangles, 0 deformers |
+| Add bend x +0.40 | count 1, 33.46 ms CLI call (load, edit, save) |
+| Add twist y +0.50 | count 2, 9.67 ms |
+| Add taper y +0.30 | count 3, 10.47 ms |
+| Add squash z -0.20 | count 4, 9.93 ms |
+| With 4 live deformers | mesh stays 23,332 vertices / 46,660 triangles; exported OBJ moved by centroid shift 0.0376, max bounds shift 0.1004 world units; field untouched |
+| Edit deformer 0 to twist y +0.60 | 12.01 ms CLI call (list change only) |
+| Bake 4 deformers | 149.86 ms CLI call, 4 deformers baked, 582 active blocks written; mesh 22,320 vertices / 43,974 triangles; deformers cleared; undo restores the list and field |
+| Baked mesh against live deformed mesh | centroid differs by 0.0294 world units (bake resamples the grid, so topology and vertex count change slightly) |
+
+Deformers are list edits: adding or changing one does not resample the field. The cost appears when the mesh is extracted (same extraction as without deformers plus one vertex map) and when the list is baked (one resample of the active level; 582 blocks at res 64 cost 149.86 ms including load, resample, save and mesh extraction for the report).
+
+### Shell extraction and the thickness check (release binary): sphere res 64 (and 48), masked top cap, blurred once
+
+| Run | Region cells | Blocks | Vertices | Triangles | Mesh ms |
+| --- | --- | --- | --- | --- | --- |
+| res 48, thickness 0.05, smooth 0 | 1,498 | 24 | 1,200 | 2,396 | 2.31 |
+| res 48, thickness 0.05, smooth 2 | 1,498 | 24 | 940 | 1,876 | 26.76 |
+| res 48, thickness 0.10, smooth 1 | 2,954 | 24 | 1,166 | 2,280 | 14.76 |
+| res 48, thickness 0.20, smooth 2 | 2,954 | 24 | 1,122 | 2,192 | 24.43 |
+| res 64, thickness 0.05, smooth 0 | 6,556 | 32 | 2,046 | 4,014 | 4.96 |
+| res 64, thickness 0.05, smooth 2 | 6,556 | 32 | 2,082 | 4,128 | 17.56 |
+| res 64, thickness 0.10, smooth 1 | 6,556 | 32 | 1,970 | 3,862 | 11.57 |
+| res 64, thickness 0.20, smooth 2 | 6,556 | 32 | 1,918 | 3,758 | 16.40 |
+
+Each extraction adds one subtool (`subtools=2`), makes it active and is one undo step. `ms` is the in-process extract time from the JSON report plus mesh extraction/save for the report.
+
+Thickness and cavity check on the extracted 0.05 shell and on the un-shelled sphere:
+
+| Run | Cells checked | Thin cells | Thin % | Cavity cells | Thin + cavity | Regions | Min measured | Mean | ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| res 48 shell 0.05, min 0.04 | 823 | 240 | 29.16 | 0 | 0 | 13 | 0.0228 | 0.0363 | 2.41 |
+| res 48 shell 0.05, min 0.20 | 823 | 819 | 99.51 | 0 | 0 | 1 | 0.0228 | 0.0414 | 4.43 |
+| res 48 shell 0.05, min 0.30 | 823 | 823 | 100.00 | 0 | 0 | 1 | 0.0228 | 0.0417 | 4.38 |
+| res 64 shell 0.05, min 0.04 | 3,130 | 133 | 4.25 | 911 | 116 | 57 | 0.0345 | 0.0399 | 16.20 |
+| res 64 shell 0.05, min 0.20 | 3,130 | 2,961 | 94.60 | 911 | 911 | 6 | 0.0345 | 0.1031 | 52.56 |
+| res 64 shell 0.05, min 0.30 | 3,130 | 3,109 | 99.33 | 911 | 911 | 3 | 0.0345 | 0.1053 | 36.36 |
+| res 64 shell 0.05, mark at min 0.30 | 3,109 masked cells, 37.82 ms, one undo step | | | | | | | | |
+| res 48 sphere (no shell), min 0.04 | 10,946 | 0 | 0 | 0 | 0 | 0 | 0.04 (cap) | 0.04 (cap) | 7.96 |
+| res 64 sphere (no shell), min 0.04 | 19,314 | 0 | 0 | 0 | 0 | 0 | 0.04 (cap) | 0.04 (cap) | 32.45 |
+
+The 0.05 shell is 2.4 voxels thick at res 48 and 3.2 voxels at res 64, so smoothing and quantization leave parts below the requested thickness: 29% of its cells read under 0.04 at res 48 and 4.25% at res 64. The un-shelled sphere (1.0 unit of solid) has no thin cells at 0.04. The check costs 2.4 to 52.6 ms for 823 to 3,130 surface cells on this VM.
 
 ## v1.4.0 on the build VM (measured 2026-12-22)
 

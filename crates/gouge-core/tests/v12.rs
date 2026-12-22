@@ -501,7 +501,7 @@ fn falloff_curve_validates_samples_and_shapes_the_brush_weight() {
 
 #[test]
 fn clay_trim_and_polish_brushes_change_the_field_as_documented() {
-    assert_eq!(BrushKind::ALL.len(), 11);
+    assert_eq!(BrushKind::ALL.len(), 17);
     for name in ["clay", "trim", "polish"] {
         let kind = BrushKind::parse(name).unwrap();
         assert_eq!(kind.name(), name);

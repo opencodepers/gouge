@@ -210,7 +210,7 @@ fn format_v7_round_trips_uv_layouts_per_subtool() {
     let bytes = std::fs::read(&path).unwrap();
     // Header: magic "GOUGE", then the format version as a little-endian u16.
     let version = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
-    assert_eq!(version, 8, "new files use format version 8");
+    assert_eq!(version, 9, "new files use format version 9");
 
     let back = load_doc(&path).unwrap();
     let layout = back.uv_layout().expect("UV layout survives save/load");

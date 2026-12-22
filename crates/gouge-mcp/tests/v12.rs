@@ -59,7 +59,7 @@ fn v12_curve_brushes_masks_levels_and_bake_tools() {
     for tool in ["delete_lower_levels", "blur_mask", "mask_all", "bake_maps"] {
         assert!(names.contains(&tool.to_owned()), "missing {tool}");
     }
-    assert_eq!(names.len(), 72);
+    assert_eq!(names.len(), 79);
     let brush_list = call_ok(&mut server, "list_brushes", json!({}));
     let brushes: Vec<&str> = brush_list["brushes"]
         .as_array()
@@ -67,7 +67,7 @@ fn v12_curve_brushes_masks_levels_and_bake_tools() {
         .iter()
         .map(|b| b.as_str().unwrap())
         .collect();
-    assert_eq!(brushes.len(), 11);
+    assert_eq!(brushes.len(), 17);
     for b in ["clay", "trim", "polish"] {
         assert!(brushes.contains(&b), "brush {b}");
     }

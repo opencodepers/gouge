@@ -9,6 +9,7 @@ use gouge_render::write_png;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
+#[derive(Clone)]
 pub struct ScreenshotOptions {
     pub out: PathBuf,
     pub width: u32,
@@ -53,6 +54,16 @@ pub struct ScreenshotOptions {
     pub export_mask: Option<PathBuf>,
     /// Import a painted mask PNG before the screenshot.
     pub import_mask: Option<PathBuf>,
+    /// Deformers to add before the screenshot, each "kind:axis:strength".
+    pub deform: Vec<String>,
+    /// Extract a shell before the screenshot as "thickness,smooth,source".
+    pub shell: Option<String>,
+    /// Run the thickness check before the screenshot.
+    pub thickness_check: bool,
+    /// Minimum thickness for the thickness check (default 0.04).
+    pub thin_min: Option<f32>,
+    /// Mark thin cells during the thickness check.
+    pub mark_thin: bool,
 }
 
 /// Parse "x,y,z;x,y,z" into world points.
@@ -152,6 +163,62 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
             let mid = (pts.len() - 1) / 2;
             app.set_curve_selected_point(Some(mid));
             app.set_curve_tool("edit");
+        }
+        for spec in &opts.deform {
+            let parts: Vec<&str> = spec.split(':').collect();
+            if parts.len() != 3 {
+                return Err(format!("--deform expects kind:axis:strength, got '{spec}'"));
+            }
+            let kind = gouge_core::DeformerKind::parse(parts[0])
+                .ok_or_else(|| format!("unknown deformer kind '{}'", parts[0]))?;
+            let axis = gouge_core::DeformAxis::parse(parts[1])
+                .ok_or_else(|| format!("unknown deformer axis '{}'", parts[1]))?;
+            let strength: f32 = parts[2]
+                .parse()
+                .map_err(|_| format!("invalid deformer strength '{}'", parts[2]))?;
+            let doc = app.doc_mut().ok_or_else(|| "no document open".to_owned())?;
+            doc.add_deformer(kind, axis, strength)?;
+        }
+        if !opts.deform.is_empty() {
+            app.refresh_after_transform();
+        }
+        if let Some(text) = &opts.shell {
+            let parts: Vec<&str> = text.split(',').collect();
+            if parts.len() != 3 {
+                return Err(format!(
+                    "--shell expects thickness,smooth,source, got '{text}'"
+                ));
+            }
+            let thickness: f32 = parts[0]
+                .parse()
+                .map_err(|_| format!("invalid shell thickness '{}'", parts[0]))?;
+            let smooth: u32 = parts[1]
+                .parse()
+                .map_err(|_| format!("invalid shell smooth '{}'", parts[1]))?;
+            let source = gouge_core::ShellSource::parse(parts[2])
+                .ok_or_else(|| format!("unknown shell source '{}'", parts[2]))?;
+            app.set_shell_options(thickness, smooth, source)?;
+            if !app.do_extract_shell() {
+                return Err(format!(
+                    "extract shell before screenshot failed: {}",
+                    app.status_text()
+                ));
+            }
+        }
+        if opts.thickness_check {
+            if let Some(min) = opts.thin_min {
+                let (cav, _) = app.thin_options();
+                app.set_thin_options(min, cav, opts.mark_thin)?;
+            } else if opts.mark_thin {
+                let (min, cav) = app.thin_options();
+                app.set_thin_options(min, cav, true)?;
+            }
+            if !app.do_thickness_check() {
+                return Err(format!(
+                    "thickness check before screenshot failed: {}",
+                    app.status_text()
+                ));
+            }
         }
         if opts.curve {
             app.set_falloff_curve(&[

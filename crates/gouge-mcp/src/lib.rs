@@ -10,8 +10,9 @@ use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
     provider_blockout, save_doc, write_bake_files, BakeFormat, BakeOptions, BakeView, BlockoutInfo,
-    BrushParams, CurveEdit, CurvePoint, Falloff, FalloffCurve, NormalSpace, SplineCurve, Symmetry,
-    UvBakeOptions, UvLayout, UvOptions, CURVE_DEFAULT_SAMPLES, PROMPT_PRESETS, SHAPE_NAMES,
+    BrushParams, CurveEdit, CurvePoint, DeformAxis, DeformerKind, Falloff, FalloffCurve,
+    NormalSpace, ShellOptions, ShellSource, SplineCurve, Symmetry, ThicknessOptions, UvBakeOptions,
+    UvLayout, UvOptions, CURVE_DEFAULT_SAMPLES, PROMPT_PRESETS, SHAPE_NAMES,
 };
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -106,6 +107,13 @@ pub fn tool_names() -> Vec<&'static str> {
         "refine_topology",
         "export_mask_map",
         "import_mask_map",
+        "add_deformer",
+        "set_deformer",
+        "remove_deformer",
+        "list_deformers",
+        "bake_deformers",
+        "extract_shell",
+        "thickness_check",
     ]
 }
 
@@ -814,11 +822,87 @@ pub fn tool_definitions() -> Value {
             }
         }
     ]);
+    let v15 = json!([
+        {
+            "name": "add_deformer",
+            "description": "Add a non-destructive deformer to the active subtool: bend, twist, taper or squash along axis x, y or z with strength -1 to 1. Deformers stay editable, apply to the extracted mesh (viewport, exports and renders) and are saved in `.gouge` format v9. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["bend", "twist", "taper", "squash"], "description": "Deformer kind."},
+                    "axis": {"type": "string", "enum": ["x", "y", "z"], "default": "y", "description": "Main axis of the deformer."},
+                    "strength": {"type": "number", "minimum": -1, "maximum": 1, "description": "Deformer strength (-1 to 1; 0 is the identity)."}
+                },
+                "required": ["kind", "strength"]
+            }
+        },
+        {
+            "name": "set_deformer",
+            "description": "Change the kind, axis or strength of deformer `index` on the active subtool. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "minimum": 0},
+                    "kind": {"type": "string", "enum": ["bend", "twist", "taper", "squash"]},
+                    "axis": {"type": "string", "enum": ["x", "y", "z"]},
+                    "strength": {"type": "number", "minimum": -1, "maximum": 1}
+                },
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "remove_deformer",
+            "description": "Remove deformer `index` from the active subtool. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"index": {"type": "integer", "minimum": 0}},
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "list_deformers",
+            "description": "List the deformers of the active subtool in order.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "bake_deformers",
+            "description": "Bake the deformer list into the active level: the field is resampled at the inverse-mapped grid points, the deformers are cleared and higher multires levels are dropped (like a remesh). Undoable in one step.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "extract_shell",
+            "description": "Create a new shell subtool from a masked or painted region of the active level: the selected cells keep the original outer surface and get a back surface `thickness` world units below it, with `smooth` Laplacian passes at the region border. The new subtool becomes active. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thickness": {"type": "number", "minimum": 0.005, "maximum": 0.5, "default": 0.05, "description": "Shell thickness in world units (1 unit = 100 mm)."},
+                    "smooth": {"type": "integer", "minimum": 0, "maximum": 4, "default": 1, "description": "Laplacian smoothing passes on the new shell."},
+                    "source": {"type": "string", "enum": ["mask", "paint", "any"], "default": "mask", "description": "Region source: protection mask, polypaint, or either."}
+                }
+            }
+        },
+        {
+            "name": "thickness_check",
+            "description": "Check thickness and cavity on the active level: samples surface cells, marches inward along the normal up to `min_thickness`, and reports thin cells, concave cavity cells, measured thickness and connected thin regions. Pass `mark: true` to paint the thin cells into the protection mask as one undo step.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "min_thickness": {"type": "number", "minimum": 0.005, "maximum": 0.5, "default": 0.04, "description": "Minimum thickness in world units."},
+                    "cavity_threshold": {"type": "number", "minimum": 0, "maximum": 100, "default": 1.0, "description": "Concave curvature threshold in inverse world units."},
+                    "max_regions": {"type": "integer", "minimum": 1, "maximum": 256, "default": 16, "description": "Largest thin regions listed."},
+                    "mark": {"type": "boolean", "default": false, "description": "Mask the thin surface cells."}
+                }
+            }
+        }
+    ]);
     if let (Some(a), Some(b)) = (tools.as_array_mut(), more.as_array()) {
         a.extend(b.iter().cloned());
     }
     if let Some(a) = tools.as_array_mut() {
         if let Some(c) = v14.as_array() {
+            a.extend(c.iter().cloned());
+        }
+        if let Some(c) = v15.as_array() {
             a.extend(c.iter().cloned());
         }
     }
@@ -865,7 +949,7 @@ impl Server {
         let doc = self.doc.as_mut().ok_or_else(|| {
             "No document is open. Call create_document or open_document first.".to_owned()
         })?;
-        let mesh = gouge_mesh::extract_mesh(&doc.volume);
+        let mesh = gouge_mesh::extract_doc_mesh(doc, false);
         let stats = doc.volume.stats();
         let subtools = doc.subtools_info();
         let groups = doc.groups_info();
@@ -894,6 +978,7 @@ impl Server {
             "layer_count": doc.layers_info().layers.len(),
             "layers": doc.layers_info(),
             "curve_count": doc.curves().len(),
+            "deformers": doc.deformers(),
             "dynamic_topology": doc.dynamic_topology(),
             "active_subtool": doc.active_subtool(),
             "subtools": subtools,
@@ -977,9 +1062,11 @@ impl Server {
                 let stats = self.doc()?.apply_stroke(&params, &points)?;
                 self.autosave()?;
                 let mut value = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
-                value["triangles"] =
-                    json!(gouge_mesh::extract_mesh(&self.doc.as_ref().unwrap().volume)
-                        .triangle_count());
+                value["triangles"] = json!(gouge_mesh::extract_doc_mesh(
+                    self.doc.as_ref().unwrap(),
+                    false
+                )
+                .triangle_count());
                 value["undo_depth"] = json!(self.doc.as_ref().unwrap().undo_depth());
                 Ok(value)
             }
@@ -1000,7 +1087,7 @@ impl Server {
                 let doc = self.doc.as_ref().unwrap();
                 Ok(json!({
                     "strokes": stats,
-                    "triangles": gouge_mesh::extract_mesh(&doc.volume).triangle_count(),
+                    "triangles": gouge_mesh::extract_doc_mesh(doc, false).triangle_count(),
                     "undo_depth": doc.undo_depth()
                 }))
             }
@@ -1039,7 +1126,7 @@ impl Server {
                     "remesh": stats,
                     "levels": doc.levels_info(),
                     "history_bytes": doc.history_bytes(),
-                    "triangles": gouge_mesh::extract_mesh(&doc.volume).triangle_count()
+                    "triangles": gouge_mesh::extract_doc_mesh(doc, false).triangle_count()
                 }))
             }
             "subdivide" => {
@@ -1067,7 +1154,7 @@ impl Server {
                 self.autosave()?;
                 Ok(json!({
                     "levels": info,
-                    "triangles": gouge_mesh::extract_mesh(&self.doc.as_ref().unwrap().volume)
+                    "triangles": gouge_mesh::extract_doc_mesh(self.doc.as_ref().unwrap(), false)
                         .triangle_count()
                 }))
             }
@@ -1085,7 +1172,7 @@ impl Server {
                 Ok(json!({
                     "levels": info,
                     "undo_depth": self.doc.as_ref().unwrap().undo_depth(),
-                    "triangles": gouge_mesh::extract_mesh(&self.doc.as_ref().unwrap().volume)
+                    "triangles": gouge_mesh::extract_doc_mesh(self.doc.as_ref().unwrap(), false)
                         .triangle_count()
                 }))
             }
@@ -1941,7 +2028,8 @@ impl Server {
                 self.autosave()?;
                 let mut v = serde_json::to_value(stats).map_err(|e| e.to_string())?;
                 if let Some(doc) = &self.doc {
-                    v["triangles"] = json!(gouge_mesh::extract_mesh(&doc.volume).triangle_count());
+                    v["triangles"] =
+                        json!(gouge_mesh::extract_doc_mesh(doc, false).triangle_count());
                 }
                 Ok(v)
             }
@@ -2029,7 +2117,7 @@ impl Server {
                     .doc
                     .as_ref()
                     .ok_or_else(|| "No document is open after blockout.".to_owned())?;
-                let mesh = gouge_mesh::extract_mesh(&doc.volume);
+                let mesh = gouge_mesh::extract_doc_mesh(doc, false);
                 Ok(json!({
                     "method": info.method,
                     "preset": info.preset,
@@ -2359,6 +2447,148 @@ impl Server {
                 };
                 self.autosave()?;
                 let mut value = value;
+                value["undo_depth"] = json!(undo_depth);
+                Ok(value)
+            }
+            "add_deformer" => {
+                let kind_name = req_str(args, "kind")?;
+                let kind = DeformerKind::parse(&kind_name).ok_or_else(|| {
+                    format!("unknown deformer kind '{kind_name}' (bend, twist, taper or squash)")
+                })?;
+                let axis_name = args.get("axis").and_then(Value::as_str).unwrap_or("y");
+                let axis = DeformAxis::parse(axis_name)
+                    .ok_or_else(|| format!("unknown axis '{axis_name}' (x, y or z)"))?;
+                let strength = args
+                    .get("strength")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "`strength` (number) is required".to_owned())?
+                    as f32;
+                let (list, undo_depth) = {
+                    let doc = self.doc()?;
+                    let list = doc.add_deformer(kind, axis, strength)?;
+                    (list, doc.undo_depth())
+                };
+                self.autosave()?;
+                Ok(json!({ "deformers": list, "undo_depth": undo_depth }))
+            }
+            "set_deformer" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`index` (integer) is required".to_owned())?
+                    as usize;
+                let kind = match args.get("kind").and_then(Value::as_str) {
+                    Some(k) => Some(
+                        DeformerKind::parse(k)
+                            .ok_or_else(|| format!("unknown deformer kind '{k}'"))?,
+                    ),
+                    None => None,
+                };
+                let axis = match args.get("axis").and_then(Value::as_str) {
+                    Some(a) => {
+                        Some(DeformAxis::parse(a).ok_or_else(|| format!("unknown axis '{a}'"))?)
+                    }
+                    None => None,
+                };
+                let strength = args
+                    .get("strength")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32);
+                let (list, undo_depth) = {
+                    let doc = self.doc()?;
+                    let list = doc.set_deformer(index, kind, axis, strength)?;
+                    (list, doc.undo_depth())
+                };
+                self.autosave()?;
+                Ok(json!({ "deformers": list, "undo_depth": undo_depth }))
+            }
+            "remove_deformer" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`index` (integer) is required".to_owned())?
+                    as usize;
+                let (list, undo_depth) = {
+                    let doc = self.doc()?;
+                    let list = doc.remove_deformer(index)?;
+                    (list, doc.undo_depth())
+                };
+                self.autosave()?;
+                Ok(json!({ "deformers": list, "undo_depth": undo_depth }))
+            }
+            "list_deformers" => {
+                let doc = self.doc()?;
+                Ok(
+                    json!({ "count": doc.deformers().len(), "deformers": doc.deformers(), "undo_depth": doc.undo_depth() }),
+                )
+            }
+            "bake_deformers" => {
+                let (stats, undo_depth) = {
+                    let doc = self.doc()?;
+                    let stats = doc.bake_deformers()?;
+                    (stats, doc.undo_depth())
+                };
+                self.autosave()?;
+                let mut value = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+                value["undo_depth"] = json!(undo_depth);
+                Ok(value)
+            }
+            "extract_shell" => {
+                let thickness = args
+                    .get("thickness")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.05) as f32;
+                let smooth = args.get("smooth").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let source_name = args.get("source").and_then(Value::as_str).unwrap_or("mask");
+                let source = ShellSource::parse(source_name).ok_or_else(|| {
+                    format!("unknown shell source '{source_name}' (mask, paint or any)")
+                })?;
+                let opts = ShellOptions {
+                    thickness,
+                    smooth,
+                    source,
+                };
+                let (stats, subtool, undo_depth, triangles) = {
+                    let doc = self.doc()?;
+                    let stats = doc.extract_shell(&opts)?;
+                    let mesh = gouge_mesh::extract_doc_mesh(doc, false);
+                    (
+                        stats,
+                        doc.active_subtool(),
+                        doc.undo_depth(),
+                        mesh.triangle_count(),
+                    )
+                };
+                self.autosave()?;
+                let mut value = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+                value["subtool"] = json!(subtool);
+                value["triangles"] = json!(triangles);
+                value["undo_depth"] = json!(undo_depth);
+                Ok(value)
+            }
+            "thickness_check" => {
+                let opts = ThicknessOptions {
+                    min_thickness: args
+                        .get("min_thickness")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.04) as f32,
+                    cavity_threshold: args
+                        .get("cavity_threshold")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0) as f32,
+                    max_regions: args
+                        .get("max_regions")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(16) as usize,
+                };
+                let mark = args.get("mark").and_then(Value::as_bool).unwrap_or(false);
+                let (report, undo_depth) = {
+                    let doc = self.doc()?;
+                    let report = doc.thickness_check(&opts, mark)?;
+                    (report, doc.undo_depth())
+                };
+                self.autosave()?;
+                let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
                 value["undo_depth"] = json!(undo_depth);
                 Ok(value)
             }

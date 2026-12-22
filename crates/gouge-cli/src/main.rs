@@ -7,8 +7,9 @@ use gouge_core::doc::{DynamicTopology, RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
     provider_blockout, save_doc, voxelize_mesh, write_bake_files, BakeFormat, BakeOptions,
-    BakeView, BlockoutInfo, BrushParams, CurveEdit, CurvePoint, Falloff, FalloffCurve, NormalSpace,
-    SplineCurve, UvBakeOptions, UvOptions, Volume, CURVE_DEFAULT_SAMPLES, SHAPE_NAMES,
+    BakeView, BlockoutInfo, BrushParams, CurveEdit, CurvePoint, DeformAxis, DeformerKind, Falloff,
+    FalloffCurve, NormalSpace, ShellOptions, ShellSource, SplineCurve, ThicknessOptions,
+    UvBakeOptions, UvOptions, Volume, CURVE_DEFAULT_SAMPLES, SHAPE_NAMES,
 };
 use gouge_mesh::{Mesh, RetopoOptions};
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -121,6 +122,12 @@ enum Commands {
     MaskExport(MaskExportArgs),
     /// Import a painted mask PNG through the UV layout into the protection mask
     MaskImport(MaskImportArgs),
+    /// List, add, edit, remove or bake non-destructive deformers (bend, twist, taper, squash)
+    Deform(DeformArgs),
+    /// Extract a new shell subtool from a masked or painted region with thickness and smoothing
+    ExtractShell(ExtractShellArgs),
+    /// Check thickness and cavity on the active level and report thin regions
+    ThicknessCheck(ThicknessCheckArgs),
     /// Add, list, edit, sculpt along or remove a surface spline curve
     Curve(CurveArgs),
     /// Show or change dynamic topology (automatic in-place refinement during strokes)
@@ -202,7 +209,8 @@ struct InfoArgs {
 #[derive(Args, Debug)]
 struct BrushArgs {
     path: PathBuf,
-    /// Brush: draw, inflate, smooth, flatten, clay, trim, polish, pinch, grab, mask or unmask
+    /// Brush: draw, inflate, smooth, flatten, clay, trim, polish, pinch, grab, mask, unmask,
+    /// hpolish, planar, trim-outer, trim-inner, clip-curve or flatten-plane
     #[arg(long, default_value = "draw")]
     brush: String,
     /// Stroke points as "x,y,z;x,y,z" in world space
@@ -440,6 +448,75 @@ struct IndexArgs {
     path: PathBuf,
     #[arg(long, value_name = "N")]
     index: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct DeformArgs {
+    path: PathBuf,
+    /// List the deformers of the active subtool
+    #[arg(long)]
+    list: bool,
+    /// Add a deformer: bend, twist, taper or squash
+    #[arg(long)]
+    kind: Option<String>,
+    /// Main axis of the deformer: x, y or z
+    #[arg(long)]
+    axis: Option<String>,
+    /// Strength, -1 to 1 (0 is the identity)
+    #[arg(long, allow_hyphen_values = true)]
+    strength: Option<f32>,
+    /// Change the deformer with this index (with --strength, --axis and/or --kind)
+    #[arg(long, value_name = "INDEX")]
+    set: Option<usize>,
+    /// Remove the deformer with this index
+    #[arg(long, value_name = "INDEX")]
+    remove: Option<usize>,
+    /// Remove every deformer from the active subtool
+    #[arg(long)]
+    clear: bool,
+    /// Bake the deformers into the active level (drops higher multires levels)
+    #[arg(long)]
+    bake: bool,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ExtractShellArgs {
+    path: PathBuf,
+    /// Shell thickness in world units (1 unit = 100 mm)
+    #[arg(long, default_value_t = 0.05)]
+    thickness: f32,
+    /// Laplacian smoothing passes on the new shell (0 to 4)
+    #[arg(long, default_value_t = 1)]
+    smooth: u32,
+    /// Region source: mask, paint or any
+    #[arg(long, default_value = "mask")]
+    source: String,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ThicknessCheckArgs {
+    path: PathBuf,
+    /// Minimum thickness in world units (1 unit = 100 mm)
+    #[arg(long, default_value_t = 0.04)]
+    min_thickness: f32,
+    /// Concave curvature threshold in inverse world units
+    #[arg(long, default_value_t = 1.0)]
+    cavity_threshold: f32,
+    /// Largest thin regions to list
+    #[arg(long, default_value_t = 16)]
+    max_regions: usize,
+    /// Paint the thin surface cells into the protection mask
+    #[arg(long)]
+    mark: bool,
+    /// Print JSON instead of text
     #[arg(long)]
     json: bool,
 }
@@ -1136,6 +1213,7 @@ fn mesh_info_json(doc: &mut SculptDoc, mesh: &Mesh, extraction_ms: f64, load_ms:
         "radial": doc.radial_count(),
         "active_level": doc.active_level(),
         "level_count": doc.level_count(),
+        "deformers": doc.deformers(),
         "active_subtool": doc.active_subtool(),
         "subtools": subtools,
         "groups": groups,
@@ -1302,7 +1380,7 @@ fn cmd_new(args: NewArgs) -> Result<(), String> {
 fn cmd_info(args: InfoArgs) -> Result<(), String> {
     let (mut doc, load_ms) = load_doc_timed(&args.path)?;
     let t = Instant::now();
-    let mesh = gouge_mesh::extract_mesh(&doc.volume);
+    let mesh = gouge_mesh::extract_doc_mesh(&doc, false);
     let extraction_ms = t.elapsed().as_secs_f64() * 1000.0;
     let info = mesh_info_json(&mut doc, &mesh, extraction_ms, load_ms);
     if args.json {
@@ -1503,7 +1581,7 @@ fn cmd_brush(args: BrushArgs) -> Result<(), String> {
     }
     let save_bytes = save_doc(&doc, &args.path)?;
     let t = Instant::now();
-    let mesh = gouge_mesh::extract_mesh(&doc.volume);
+    let mesh = gouge_mesh::extract_doc_mesh(&doc, false);
     let extraction_ms = t.elapsed().as_secs_f64() * 1000.0;
     if args.json {
         println!(
@@ -2231,7 +2309,7 @@ fn cmd_remesh(args: RemeshArgs) -> Result<(), String> {
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let bytes = save_doc(&doc, &args.path)?;
     let t = Instant::now();
-    let mesh = gouge_mesh::extract_mesh(&doc.volume);
+    let mesh = gouge_mesh::extract_doc_mesh(&doc, false);
     let extraction_ms = t.elapsed().as_secs_f64() * 1000.0;
     if args.json {
         println!(
@@ -4827,12 +4905,163 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     v["ms"].as_f64().unwrap_or(0.0)
                 );
             }
+            "deform" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let action = step.get("action").and_then(Value::as_str).unwrap_or("add");
+                let idx = step
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                let t = Instant::now();
+                match action {
+                    "add" => {
+                        let kind_name = step
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| step_no("\"kind\" is required".to_owned()))?;
+                        let kind = parse_deform_kind(kind_name).map_err(step_no)?;
+                        let axis = parse_deform_axis(
+                            step.get("axis").and_then(Value::as_str).unwrap_or("y"),
+                        )
+                        .map_err(step_no)?;
+                        let strength = step
+                            .get("strength")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| step_no("\"strength\" is required".to_owned()))?
+                            as f32;
+                        d.add_deformer(kind, axis, strength).map_err(step_no)?;
+                    }
+                    "set" => {
+                        let idx = idx.ok_or_else(|| step_no("\"index\" is required".to_owned()))?;
+                        let kind = match step.get("kind").and_then(Value::as_str) {
+                            Some(k) => Some(parse_deform_kind(k).map_err(step_no)?),
+                            None => None,
+                        };
+                        let axis = match step.get("axis").and_then(Value::as_str) {
+                            Some(a) => Some(parse_deform_axis(a).map_err(step_no)?),
+                            None => None,
+                        };
+                        let strength = step
+                            .get("strength")
+                            .and_then(Value::as_f64)
+                            .map(|v| v as f32);
+                        d.set_deformer(idx, kind, axis, strength).map_err(step_no)?;
+                    }
+                    "remove" => {
+                        let idx = idx.ok_or_else(|| step_no("\"index\" is required".to_owned()))?;
+                        d.remove_deformer(idx).map_err(step_no)?;
+                    }
+                    "clear" => {
+                        d.clear_deformers().map_err(step_no)?;
+                    }
+                    "bake" => {
+                        let stats = d.bake_deformers().map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        println!(
+                            "[{index}] deform bake baked={} active_blocks={} ms={:.1}",
+                            stats.deformers_baked,
+                            stats.active_blocks,
+                            t.elapsed().as_secs_f64() * 1000.0
+                        );
+                        continue;
+                    }
+                    other => {
+                        return Err(step_no(format!(
+                            "unknown deform action '{other}' (add, set, remove, clear or bake)"
+                        )))
+                    }
+                }
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                let list = d.deformers().to_vec();
+                println!(
+                    "[{index}] deform {action} count={} undo_depth={} ms={:.1}",
+                    list.len(),
+                    d.undo_depth(),
+                    t.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            "extract_shell" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let source_name = step.get("source").and_then(Value::as_str).unwrap_or("mask");
+                let source = ShellSource::parse(source_name)
+                    .ok_or_else(|| step_no(format!("unknown shell source '{source_name}'")))?;
+                let opts = ShellOptions {
+                    thickness: step
+                        .get("thickness")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.05) as f32,
+                    smooth: step.get("smooth").and_then(Value::as_u64).unwrap_or(1) as u32,
+                    source,
+                };
+                let t = Instant::now();
+                let stats = d.extract_shell(&opts).map_err(step_no)?;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                if let Some(p) = &path {
+                    save_doc(d, p).map_err(step_no)?;
+                }
+                println!(
+                    "[{index}] extract_shell subtool={} thickness={} smooth={} region_cells={} blocks={} ms={:.1}",
+                    d.active_subtool(),
+                    stats.thickness,
+                    stats.smooth,
+                    stats.region_cells,
+                    stats.active_blocks,
+                    ms
+                );
+            }
+            "thickness_check" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let opts = ThicknessOptions {
+                    min_thickness: step
+                        .get("min_thickness")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.04) as f32,
+                    cavity_threshold: step
+                        .get("cavity_threshold")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.0) as f32,
+                    max_regions: step
+                        .get("max_regions")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(16) as usize,
+                };
+                let mark = step.get("mark").and_then(Value::as_bool).unwrap_or(false);
+                let report = d.thickness_check(&opts, mark).map_err(step_no)?;
+                if mark {
+                    if let Some(p) = &path {
+                        save_doc(d, p).map_err(step_no)?;
+                    }
+                }
+                println!(
+                    "[{index}] thickness_check checked={} thin={} ({:.2}%) cavity={} thin_cavity={} regions={} min={:.4} mean={:.4} masked={} ms={:.1}",
+                    report.cells_checked,
+                    report.thin_cells,
+                    report.thin_percent,
+                    report.cavity_cells,
+                    report.thin_cavity_cells,
+                    report.region_count,
+                    report.min_measured,
+                    report.mean_thickness,
+                    report.masked_cells,
+                    report.ms
+                );
+            }
             "info" => {
                 let d = doc
                     .as_mut()
                     .ok_or_else(|| step_no("no document open".to_owned()))?;
                 let t = Instant::now();
-                let mesh = gouge_mesh::extract_mesh(&d.volume);
+                let mesh = gouge_mesh::extract_doc_mesh(d, false);
                 let info = mesh_info_json(d, &mesh, t.elapsed().as_secs_f64() * 1000.0, 0.0);
                 if step.get("print").and_then(Value::as_bool).unwrap_or(true) {
                     println!(
@@ -5261,6 +5490,212 @@ fn print_stroke_text(s: &Value) {
             s["dyn_topo_steps"], s["dyn_topo_res"]
         );
     }
+}
+
+fn parse_deform_kind(text: &str) -> Result<DeformerKind, String> {
+    DeformerKind::parse(text)
+        .ok_or_else(|| format!("unknown deformer kind '{text}' (bend, twist, taper or squash)"))
+}
+
+fn parse_deform_axis(text: &str) -> Result<DeformAxis, String> {
+    DeformAxis::parse(text).ok_or_else(|| format!("unknown axis '{text}' (x, y or z)"))
+}
+
+fn cmd_deform(args: DeformArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let t = Instant::now();
+    let action: &str;
+    if args.list {
+        action = "list";
+    } else if args.clear {
+        doc.clear_deformers()?;
+        action = "clear";
+    } else if let Some(index) = args.remove {
+        doc.remove_deformer(index)?;
+        action = "remove";
+    } else if args.bake {
+        let stats = doc.bake_deformers()?;
+        let save_bytes = save_doc(&doc, &args.path)?;
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "action": "bake",
+                    "baked": stats.deformers_baked,
+                    "active_blocks": stats.active_blocks,
+                    "memory_bytes": stats.memory_bytes,
+                    "saved_bytes": save_bytes,
+                    "undo_depth": doc.undo_depth(),
+                    "history_bytes": doc.history_bytes(),
+                    "ms": ms
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "baked deformers: {} baked into level, {} active blocks, {:.1} ms",
+                stats.deformers_baked, stats.active_blocks, ms
+            );
+            println!("undo_depth: {}", doc.undo_depth());
+            println!("Saved {}", args.path.display());
+        }
+        return Ok(());
+    } else if let Some(index) = args.set {
+        let kind = match &args.kind {
+            Some(k) => Some(parse_deform_kind(k)?),
+            None => None,
+        };
+        let axis = match &args.axis {
+            Some(a) => Some(parse_deform_axis(a)?),
+            None => None,
+        };
+        doc.set_deformer(index, kind, axis, args.strength)?;
+        action = "set";
+    } else {
+        let kind_name = args.kind.as_deref().ok_or(
+            "pass --kind bend|twist|taper|squash to add, or --list, --set, --remove, --clear, --bake",
+        )?;
+        let kind = parse_deform_kind(kind_name)?;
+        let axis = parse_deform_axis(args.axis.as_deref().unwrap_or("y"))?;
+        let strength = args
+            .strength
+            .ok_or("pass --strength F (-1 to 1) to add a deformer")?;
+        doc.add_deformer(kind, axis, strength)?;
+        action = "add";
+    }
+    let deformers = doc.deformers().to_vec();
+    let save_bytes = save_doc(&doc, &args.path)?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": action,
+                "deformers": deformers,
+                "saved_bytes": save_bytes,
+                "undo_depth": doc.undo_depth(),
+                "history_bytes": doc.history_bytes(),
+                "ms": ms
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("deformers ({}):", deformers.len());
+        for (i, d) in deformers.iter().enumerate() {
+            println!(
+                "  {i}: {} axis={} strength={:.3}",
+                d.kind, d.axis, d.strength
+            );
+        }
+        println!("undo_depth: {} ({:.1} ms)", doc.undo_depth(), ms);
+        println!("Saved {}", args.path.display());
+    }
+    Ok(())
+}
+
+fn cmd_extract_shell(args: ExtractShellArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let source = ShellSource::parse(&args.source).ok_or_else(|| {
+        format!(
+            "unknown shell source '{}' (mask, paint or any)",
+            args.source
+        )
+    })?;
+    let opts = ShellOptions {
+        thickness: args.thickness,
+        smooth: args.smooth,
+        source,
+    };
+    let t = Instant::now();
+    let stats = doc.extract_shell(&opts)?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let mesh = gouge_mesh::extract_doc_mesh(&doc, false);
+    let save_bytes = save_doc(&doc, &args.path)?;
+    if args.json {
+        let mut value = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+        value["subtool"] = json!(doc.active_subtool());
+        value["triangles"] = json!(mesh.triangle_count());
+        value["vertices"] = json!(mesh.vertex_count());
+        value["undo_depth"] = json!(doc.undo_depth());
+        value["saved_bytes"] = json!(save_bytes);
+        value["ms"] = json!(ms);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "extracted shell subtool {} from {} region: thickness {:.3} units ({:.1} mm), smooth {}, {} region cells, {} blocks, {} triangles",
+            doc.active_subtool(),
+            stats.source,
+            stats.thickness,
+            stats.thickness_mm,
+            stats.smooth,
+            stats.region_cells,
+            stats.active_blocks,
+            mesh.triangle_count()
+        );
+        println!("undo_depth: {} ({:.1} ms)", doc.undo_depth(), ms);
+        println!("Saved {}", args.path.display());
+    }
+    Ok(())
+}
+
+fn cmd_thickness_check(args: ThicknessCheckArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let opts = ThicknessOptions {
+        min_thickness: args.min_thickness,
+        cavity_threshold: args.cavity_threshold,
+        max_regions: args.max_regions,
+    };
+    let report = doc.thickness_check(&opts, args.mark)?;
+    let saved = if args.mark {
+        save_doc(&doc, &args.path)?;
+        true
+    } else {
+        false
+    };
+    if args.json {
+        let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        value["saved"] = json!(saved);
+        value["undo_depth"] = json!(doc.undo_depth());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "thickness check: {} surface cells, min thickness {:.3} units, cavity threshold {:.2}/unit, {:.1} ms",
+            report.cells_checked, report.min_thickness, report.cavity_threshold, report.ms
+        );
+        println!(
+            "thin cells: {} ({:.2}% of checked), cavity cells: {}, thin cavity cells: {}",
+            report.thin_cells, report.thin_percent, report.cavity_cells, report.thin_cavity_cells
+        );
+        println!(
+            "measured thickness: min {:.4}, mean {:.4} units (capped at min)",
+            report.min_measured, report.mean_thickness
+        );
+        println!("thin regions: {}", report.region_count);
+        for (i, r) in report.thin_regions.iter().enumerate() {
+            println!(
+                "  region {}: {} cells, min {:.4}, {} cavity cells, center [{:.3}, {:.3}, {:.3}]",
+                i + 1,
+                r.cells,
+                r.min_thickness,
+                r.cavity_cells,
+                r.center[0],
+                r.center[1],
+                r.center[2]
+            );
+        }
+        if args.mark {
+            println!("masked {} thin cells", report.masked_cells);
+            println!("Saved {}", args.path.display());
+        }
+    }
+    Ok(())
 }
 
 fn cmd_curve(args: CurveArgs) -> Result<(), String> {
@@ -5695,6 +6130,9 @@ fn main() {
         Commands::MaskClear(a) => cmd_mask_clear(a),
         Commands::MaskExport(a) => cmd_mask_export(a),
         Commands::MaskImport(a) => cmd_mask_import(a),
+        Commands::Deform(a) => cmd_deform(a),
+        Commands::ExtractShell(a) => cmd_extract_shell(a),
+        Commands::ThicknessCheck(a) => cmd_thickness_check(a),
         Commands::Curve(a) => cmd_curve(a),
         Commands::DynTopo(a) => cmd_dyn_topo(a),
         Commands::Paint(a) => cmd_paint(a),

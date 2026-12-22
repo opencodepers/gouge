@@ -12,6 +12,9 @@ use crate::brush::{
     Symmetry,
 };
 use crate::curve::SplineCurve;
+use crate::deform::{
+    deformers_are_identity, inverse_deform_point, DeformAxis, DeformFrame, Deformer, DeformerKind,
+};
 use crate::remesh::{
     carry_attributes, fill_small_holes, propagate_delta, propagate_delta_changed,
     resample_volume_opts,
@@ -320,8 +323,10 @@ pub struct SubTool {
     pub active_layer: Option<usize>,
     /// UV layout of this subtool's active-level mesh, saved in the project (format v7).
     pub uv: Option<UvLayout>,
-    /// Surface curves of this subtool (saved in format v8).
+    /// Surface curves of this subtool (saved since format v8).
     pub curves: Vec<SplineCurve>,
+    /// Non-destructive deformers of this subtool (saved in format v9).
+    pub deformers: Vec<Deformer>,
     /// For each level with layers: the base field with every layer contribution removed.
     /// Evaluated level = `clamp(base + sum(effective * delta))`, so strength, mute, add,
     /// remove and bake re-evaluate from the exact base and never accumulate clamp errors.
@@ -377,6 +382,14 @@ pub struct GroupStats {
     pub group: u8,
     pub cells: usize,
     pub blocks_changed: usize,
+}
+
+/// Result of baking a subtool's deformers into its active level.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeformerBakeStats {
+    pub deformers_baked: usize,
+    pub active_blocks: usize,
+    pub memory_bytes: usize,
 }
 
 /// Result of a mask operation.
@@ -445,13 +458,22 @@ enum Entry {
         after_active_layer: Option<usize>,
         after_volume: Volume,
     },
-    /// Masks or polygroup blocks changed on `level`; before/after hold only the changed blocks.
+    /// Masks, polygroup blocks or a clipped field changed on `level`; before/after hold only
+    /// the changed blocks. `higher` holds higher-level block snapshots for propagated deltas.
     Snapshots {
         label: String,
         subtool: usize,
         level: usize,
         before: BlockSnapshot,
         after: BlockSnapshot,
+        higher: Vec<(usize, BlockSnapshot, BlockSnapshot)>,
+    },
+    /// Deformer list of a subtool changed (add, set, remove, clear).
+    Deformers {
+        label: String,
+        subtool: usize,
+        before: Vec<Deformer>,
+        after: Vec<Deformer>,
     },
     /// UV layout of a subtool changed (unwrap or clear). Low memory: the layout is small.
     Uv {
@@ -489,6 +511,7 @@ impl Entry {
             Entry::Layers { label, .. } => label,
             Entry::Uv { label, .. } => label,
             Entry::Curves { label, .. } => label,
+            Entry::Deformers { label, .. } => label,
         }
     }
 
@@ -517,7 +540,22 @@ impl Entry {
                 .map(|v| v.stats().memory_bytes)
                 .sum(),
             Entry::Levels { memory, .. } => *memory,
-            Entry::Snapshots { before, after, .. } => before.memory_bytes() + after.memory_bytes(),
+            Entry::Snapshots {
+                before,
+                after,
+                higher,
+                ..
+            } => {
+                before.memory_bytes()
+                    + after.memory_bytes()
+                    + higher
+                        .iter()
+                        .map(|(_, b, a)| b.memory_bytes() + a.memory_bytes())
+                        .sum::<usize>()
+            }
+            Entry::Deformers { before, after, .. } => {
+                (before.len() + after.len()) * std::mem::size_of::<Deformer>()
+            }
             Entry::Subtools { memory, .. } => *memory,
             Entry::Uv { before, after, .. } => {
                 let size = |u: &Option<UvLayout>| {
@@ -672,6 +710,7 @@ impl SculptDoc {
                 active_layer: None,
                 uv: None,
                 curves: Vec::new(),
+                deformers: Vec::new(),
                 layer_bases: BTreeMap::new(),
             }],
             levels: vec![volume.clone()],
@@ -714,6 +753,7 @@ impl SculptDoc {
                 active_layer: None,
                 uv: None,
                 curves: Vec::new(),
+                deformers: Vec::new(),
                 layer_bases: BTreeMap::new(),
             }],
             levels,
@@ -855,6 +895,7 @@ impl SculptDoc {
             level: lvl,
             before,
             after,
+            higher: Vec::new(),
         });
         self.total_steps += 1;
     }
@@ -1229,7 +1270,12 @@ impl SculptDoc {
     /// number of refinement steps (each doubles the resolution).
     pub fn prepare_dynamic_topology(&mut self, params: &BrushParams) -> Result<u32, String> {
         let opts = self.dyn_topo.clone();
-        if !opts.enabled || matches!(params.kind, BrushKind::Mask | BrushKind::Unmask) {
+        if !opts.enabled
+            || matches!(
+                params.kind,
+                BrushKind::Mask | BrushKind::Unmask | BrushKind::ClipCurve
+            )
+        {
             return Ok(0);
         }
         let limit = opts.max_res.min(MAX_LEVEL_RES);
@@ -1272,6 +1318,327 @@ impl SculptDoc {
             after,
         });
         self.total_steps += 1;
+    }
+
+    /// Non-destructive deformers of the active subtool (bend, twist, taper, squash).
+    pub fn deformers(&self) -> &[Deformer] {
+        &self.subtools[self.active_subtool].deformers
+    }
+
+    /// Non-destructive deformers of subtool `i`.
+    pub fn subtool_deformers(&self, i: usize) -> &[Deformer] {
+        self.subtools
+            .get(i)
+            .map(|s| s.deformers.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Add a deformer to the active subtool. Undoable.
+    pub fn add_deformer(
+        &mut self,
+        kind: DeformerKind,
+        axis: DeformAxis,
+        strength: f32,
+    ) -> Result<Vec<Deformer>, String> {
+        let d = Deformer {
+            kind,
+            axis,
+            strength,
+        };
+        d.validate()?;
+        let before = self.deformers().to_vec();
+        self.subtools[self.active_subtool].deformers.push(d);
+        let after = self.deformers().to_vec();
+        self.push_entry(Entry::Deformers {
+            label: format!("add {kind} deformer"),
+            subtool: self.active_subtool,
+            before,
+            after,
+        });
+        self.total_steps += 1;
+        Ok(self.deformers().to_vec())
+    }
+
+    /// Change the kind, axis or strength of deformer `index` on the active subtool. Undoable.
+    pub fn set_deformer(
+        &mut self,
+        index: usize,
+        kind: Option<DeformerKind>,
+        axis: Option<DeformAxis>,
+        strength: Option<f32>,
+    ) -> Result<Vec<Deformer>, String> {
+        let before = self.deformers().to_vec();
+        let cur = before.get(index).ok_or_else(|| {
+            format!(
+                "deformer {index} does not exist (deformers 0..{})",
+                before.len().saturating_sub(1)
+            )
+        })?;
+        let mut d = cur.clone();
+        if let Some(k) = kind {
+            d.kind = k;
+        }
+        if let Some(a) = axis {
+            d.axis = a;
+        }
+        if let Some(s) = strength {
+            d.strength = s;
+        }
+        d.validate()?;
+        self.subtools[self.active_subtool].deformers[index] = d.clone();
+        let after = self.deformers().to_vec();
+        self.push_entry(Entry::Deformers {
+            label: format!("set {} deformer", d.kind),
+            subtool: self.active_subtool,
+            before,
+            after,
+        });
+        self.total_steps += 1;
+        Ok(self.deformers().to_vec())
+    }
+
+    /// Remove deformer `index` from the active subtool. Undoable.
+    pub fn remove_deformer(&mut self, index: usize) -> Result<Vec<Deformer>, String> {
+        let before = self.deformers().to_vec();
+        if index >= before.len() {
+            return Err(format!(
+                "deformer {index} does not exist (deformers 0..{})",
+                before.len().saturating_sub(1)
+            ));
+        }
+        self.subtools[self.active_subtool].deformers.remove(index);
+        let after = self.deformers().to_vec();
+        self.push_entry(Entry::Deformers {
+            label: format!("remove deformer {index}"),
+            subtool: self.active_subtool,
+            before,
+            after,
+        });
+        self.total_steps += 1;
+        Ok(self.deformers().to_vec())
+    }
+
+    /// Remove every deformer from the active subtool. Undoable.
+    pub fn clear_deformers(&mut self) -> Result<Vec<Deformer>, String> {
+        let before = self.deformers().to_vec();
+        if before.is_empty() {
+            return Ok(before);
+        }
+        self.subtools[self.active_subtool].deformers.clear();
+        let after = self.deformers().to_vec();
+        self.push_entry(Entry::Deformers {
+            label: "clear deformers".to_owned(),
+            subtool: self.active_subtool,
+            before,
+            after: after.clone(),
+        });
+        self.total_steps += 1;
+        Ok(after)
+    }
+
+    /// Bake the deformer list into the active level: the field is resampled at the inverse-mapped
+    /// grid points, the deformers are cleared and higher multires levels are dropped (like a
+    /// remesh). Undo restores everything in one step.
+    pub fn bake_deformers(&mut self) -> Result<DeformerBakeStats, String> {
+        let deformers = self.deformers().to_vec();
+        if deformers.is_empty() {
+            return Err("no deformers to bake".to_owned());
+        }
+        let base = self.volume.clone();
+        let (lo, hi) = base
+            .bounds()
+            .ok_or_else(|| "bake deformers: active level has no surface".to_owned())?;
+        let frame = DeformFrame::from_bounds(lo, hi);
+        let coords = base.active_coords();
+        let identity = deformers_are_identity(&deformers);
+        let results: Vec<(BCoord, [f32; BLOCK_POINTS])> = if identity {
+            Vec::new()
+        } else {
+            let vol = &base;
+            threads::map_chunks(&coords, |chunk| {
+                let mut out = Vec::with_capacity(chunk.len());
+                for &b in chunk {
+                    let basep = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                    let mut arr = [crate::volume::BAND; BLOCK_POINTS];
+                    for lx in 0..9 {
+                        for ly in 0..9 {
+                            for lz in 0..9 {
+                                let p = [basep[0] + lx, basep[1] + ly, basep[2] + lz];
+                                let w = vol.grid_to_world(Vec3::new(
+                                    p[0] as f32,
+                                    p[1] as f32,
+                                    p[2] as f32,
+                                ));
+                                let src = inverse_deform_point(w, &deformers, &frame);
+                                let v = vol
+                                    .sample_world(src)
+                                    .clamp(-crate::volume::BAND, crate::volume::BAND);
+                                arr[li(lx, ly, lz)] = v;
+                            }
+                        }
+                    }
+                    if arr.iter().any(|v| *v < crate::volume::BAND) {
+                        out.push((b, arr));
+                    }
+                }
+                out
+            })
+        };
+        let mut baked = if identity {
+            base.clone()
+        } else {
+            let mut v = Volume::new(base.res, base.origin);
+            for (b, arr) in results {
+                v.put_block(b, arr);
+            }
+            v
+        };
+        if identity {
+            baked = base.clone();
+        }
+        let active_blocks = baked.block_count();
+        let memory = baked.stats().memory_bytes;
+        let (before, before_active) = self.snapshot_subtools();
+        let level = self.active_level;
+        self.levels[level] = baked;
+        self.levels.truncate(level + 1);
+        self.prune_layers_from(level + 1);
+        self.subtools[self.active_subtool].deformers.clear();
+        self.active_level = level;
+        self.sync_active();
+        self.change_subtools("bake deformers", before, before_active, memory);
+        Ok(DeformerBakeStats {
+            deformers_baked: deformers.len(),
+            active_blocks,
+            memory_bytes: memory,
+        })
+    }
+
+    /// Cut the active level with a plane through `origin` with normal `normal` (world space).
+    /// The positive side is kept when `keep_positive` is true, the negative side otherwise.
+    /// One undo step; higher levels receive the propagated delta.
+    pub fn clip_plane(
+        &mut self,
+        origin: Vec3,
+        normal: Vec3,
+        keep_positive: bool,
+    ) -> Result<StrokeStats, String> {
+        if normal.length_squared() < 1e-12 {
+            return Err("clip plane normal must not be zero".to_owned());
+        }
+        let normal = normal.normalize();
+        let level = self.active_level;
+        let base = self.volume.clone();
+        let targets = base.active_coords();
+        let res = base.res;
+        let results: Vec<(BCoord, [f32; BLOCK_POINTS])> = {
+            let vol = &base;
+            threads::map_chunks(&targets, |chunk| {
+                chunk
+                    .iter()
+                    .map(|&b| {
+                        let basep = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                        let mut arr = vol.block_values_at(b);
+                        for lx in 0..9 {
+                            for ly in 0..9 {
+                                for lz in 0..9 {
+                                    let p = [basep[0] + lx, basep[1] + ly, basep[2] + lz];
+                                    let w = vol.grid_to_world(Vec3::new(
+                                        p[0] as f32,
+                                        p[1] as f32,
+                                        p[2] as f32,
+                                    ));
+                                    let s = (w - origin).dot(normal) * res;
+                                    let f_old = vol.sample_grid_f(p);
+                                    let bound = if keep_positive { -s } else { s };
+                                    arr[li(lx, ly, lz)] = f_old
+                                        .max(bound)
+                                        .clamp(-crate::volume::BAND, crate::volume::BAND);
+                                }
+                            }
+                        }
+                        (b, arr)
+                    })
+                    .collect()
+            })
+        };
+        let (before, after) = {
+            let mut ctx = EditCtx::new(&mut self.volume);
+            for (b, arr) in &results {
+                if !ctx.vol.block_unchanged(*b, arr) {
+                    ctx.write_block(*b, *arr);
+                }
+            }
+            ctx.finish()
+        };
+        let changed = before.blocks.len();
+        if changed == 0 {
+            return Ok(StrokeStats {
+                brush: "clip-curve".to_owned(),
+                ..Default::default()
+            });
+        }
+        self.levels[level] = self.volume.clone();
+        let changed_low: Vec<BCoord> = before.blocks.iter().map(|(b, _)| *b).collect();
+        let mut higher = Vec::new();
+        if level + 1 < self.levels.len() {
+            let low = self.levels[level].clone();
+            for j in (level + 1)..self.levels.len() {
+                let snap_before =
+                    propagate_delta_changed(&base, &low, Some(&changed_low), &mut self.levels[j]);
+                if !snap_before.is_empty() {
+                    let coords: Vec<BCoord> = snap_before.blocks.iter().map(|(b, _)| *b).collect();
+                    let snap_after = self.levels[j].snapshot(&coords);
+                    higher.push((j, snap_before, snap_after));
+                }
+            }
+            if self.active_level > level {
+                self.sync_active();
+            }
+        }
+        self.push_entry(Entry::Snapshots {
+            label: "clip curve".to_owned(),
+            subtool: self.active_subtool,
+            level,
+            before,
+            after,
+            higher,
+        });
+        self.total_steps += 1;
+        Ok(StrokeStats {
+            brush: "clip-curve".to_owned(),
+            blocks_changed: changed,
+            ..Default::default()
+        })
+    }
+
+    /// Clip the active level by the plane fitted to a world-space stroke path (Newell normal).
+    /// `strength >= 0` keeps the side the normal points to, negative keeps the other side.
+    /// One undo step.
+    pub fn clip_curve_points(
+        &mut self,
+        points: &[Vec3],
+        keep_positive: bool,
+    ) -> Result<StrokeStats, String> {
+        if points.len() < 2 {
+            return Err("clip curve needs at least two points".to_owned());
+        }
+        let mut c = Vec3::ZERO;
+        for p in points {
+            c += *p;
+        }
+        c /= points.len() as f32;
+        let mut n = Vec3::ZERO;
+        for i in 0..points.len() - 1 {
+            n += (points[i] - c).cross(points[i + 1] - c);
+        }
+        if n.length_squared() < 1e-12 {
+            return Err(
+                "clip curve points are collinear: draw a curved stroke to define the cutting plane"
+                    .to_owned(),
+            );
+        }
+        self.clip_plane(c, n, keep_positive)
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1440,13 +1807,22 @@ impl SculptDoc {
                 subtool,
                 level,
                 before,
+                higher,
                 ..
             } => {
                 self.activate_for(*subtool);
                 self.levels[*level].restore(before);
+                for (j, snap, _) in higher {
+                    self.levels[*j].restore(snap);
+                }
                 if *level == self.active_level {
                     self.sync_active();
                 }
+            }
+            Entry::Deformers {
+                subtool, before, ..
+            } => {
+                self.subtools[*subtool].deformers = before.clone();
             }
             Entry::Uv {
                 subtool, before, ..
@@ -1565,10 +1941,14 @@ impl SculptDoc {
                 subtool,
                 level,
                 after,
+                higher,
                 ..
             } => {
                 self.activate_for(*subtool);
                 self.levels[*level].restore(after);
+                for (j, _, snap) in higher {
+                    self.levels[*j].restore(snap);
+                }
                 if *level == self.active_level {
                     self.sync_active();
                 }
@@ -1578,6 +1958,9 @@ impl SculptDoc {
             }
             Entry::Curves { subtool, after, .. } => {
                 self.subtools[*subtool].curves = after.clone();
+            }
+            Entry::Deformers { subtool, after, .. } => {
+                self.subtools[*subtool].deformers = after.clone();
             }
             Entry::Subtools {
                 after,
@@ -1621,6 +2004,9 @@ impl SculptDoc {
         params: &BrushParams,
         points: &[Vec3],
     ) -> Result<StrokeStats, String> {
+        if params.kind == BrushKind::ClipCurve {
+            return self.clip_curve_points(points, params.strength >= 0.0);
+        }
         let mut session = self.begin_stroke(params, points)?;
         self.step_stroke(&mut session, points)?;
         Ok(self.finish_stroke(session, points))
@@ -1704,6 +2090,14 @@ impl SculptDoc {
     /// Commit an interactive stroke as one undo step. `points` is the final point list; any dabs
     /// still missing (the tip dab) are applied here so the result equals `apply_stroke`.
     pub fn finish_stroke(&mut self, mut session: StrokeSession, points: &[Vec3]) -> StrokeStats {
+        if session.params.kind == BrushKind::ClipCurve {
+            return self
+                .clip_curve_points(points, session.params.strength >= 0.0)
+                .unwrap_or(StrokeStats {
+                    brush: session.label,
+                    ..Default::default()
+                });
+        }
         if let Ok(final_dabs) = stroke_dabs_for(&session.base, &session.params, points) {
             let start = session.applied.min(final_dabs.len());
             if final_dabs.len() > start {
@@ -2087,6 +2481,7 @@ impl SculptDoc {
             active_layer: None,
             uv: None,
             curves: Vec::new(),
+            deformers: Vec::new(),
             layer_bases: BTreeMap::new(),
         });
         let idx = self.subtools.len() - 1;
@@ -2114,6 +2509,7 @@ impl SculptDoc {
             active_layer: src.active_layer,
             uv: src.uv.clone(),
             curves: src.curves.clone(),
+            deformers: src.deformers.clone(),
             layer_bases: src.layer_bases.clone(),
         };
         let memory: usize = copy.levels.iter().map(|v| v.stats().memory_bytes).sum();
@@ -2315,6 +2711,7 @@ impl SculptDoc {
             active_layer: None,
             uv: None,
             curves: Vec::new(),
+            deformers: self.subtools[active].deformers.clone(),
             layer_bases: BTreeMap::new(),
         });
         self.load_active(active);
@@ -2968,6 +3365,7 @@ impl SculptDoc {
                 level: lvl,
                 before,
                 after,
+                higher: Vec::new(),
             });
             self.total_steps += 1;
         }
@@ -3038,6 +3436,7 @@ impl SculptDoc {
                 level: lvl,
                 before,
                 after,
+                higher: Vec::new(),
             });
             self.total_steps += 1;
         }
@@ -3077,6 +3476,7 @@ impl SculptDoc {
             level: lvl,
             before,
             after,
+            higher: Vec::new(),
         });
         self.total_steps += 1;
         Ok(GroupStats {
@@ -3162,6 +3562,7 @@ impl SculptDoc {
                 level: lvl,
                 before,
                 after,
+                higher: Vec::new(),
             });
             self.total_steps += 1;
         }
@@ -3688,6 +4089,9 @@ fn stroke_dabs_impl(
     if points.is_empty() {
         return Err("stroke has no points".to_owned());
     }
+    if params.kind == BrushKind::ClipCurve {
+        return Ok(Vec::new());
+    }
     let grid_radius = (params.radius * vol.res).max(1.0);
     let strength = params.strength.clamp(-1.0, 1.0);
     let lazy = params.lazy.max(0.0);
@@ -3705,9 +4109,22 @@ fn stroke_dabs_impl(
         .map(|&p| vol.snap_world(p).unwrap_or(p))
         .collect();
     let mut dabs: Vec<Dab> = Vec::new();
+    // Planar takes one fixed tangent plane from the first point for the whole stroke.
+    let (planar_n, planar_k) = if params.kind == BrushKind::Planar {
+        let s = snapped[0];
+        let n = surface_normal(vol, s);
+        (n, s.dot(n))
+    } else {
+        (Vec3::ZERO, 0.0)
+    };
 
     let push = |dabs: &mut Vec<Dab>, c_world: Vec3, n_world: Vec3, delta_world: Vec3| {
-        for (c, n, d) in sym.transform(c_world, n_world, delta_world) {
+        let n_src = if params.kind == BrushKind::Planar {
+            planar_n
+        } else {
+            n_world
+        };
+        for (c, n, d) in sym.transform(c_world, n_src, delta_world) {
             let center = vol.world_to_grid(c);
             let normal = if n.length_squared() > 1e-10 {
                 n.normalize()
@@ -3715,6 +4132,12 @@ fn stroke_dabs_impl(
                 Vec3::Y
             };
             let delta = d * vol.res;
+            let plane = if params.kind == BrushKind::Planar {
+                let q = normal * planar_k;
+                Some((vol.world_to_grid(q), normal))
+            } else {
+                None
+            };
             dabs.push(Dab {
                 kind: params.kind,
                 center,
@@ -3724,6 +4147,7 @@ fn stroke_dabs_impl(
                 falloff: params.falloff,
                 curve: params.curve,
                 delta,
+                plane,
             });
         }
     };

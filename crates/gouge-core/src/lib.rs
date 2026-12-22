@@ -8,6 +8,7 @@ pub mod bake;
 pub mod blockout;
 pub mod brush;
 pub mod curve;
+pub mod deform;
 pub mod doc;
 pub mod fileio;
 pub mod imageio;
@@ -15,6 +16,7 @@ pub mod paint;
 pub mod provider;
 pub mod remesh;
 pub mod shapes;
+pub mod shell;
 pub mod threads;
 pub mod uv;
 pub mod volume;
@@ -34,6 +36,10 @@ pub use curve::{
     CURVE_DEFAULT_SAMPLES, CURVE_MAX_POINTS, CURVE_MAX_SAMPLES, CURVE_MIN_POINTS,
     CURVE_MIN_SAMPLES,
 };
+pub use deform::{
+    deform_point, deformers_are_identity, inverse_deform_point, DeformAxis, DeformFrame, Deformer,
+    DeformerKind, DEFORM_MAX_STRENGTH,
+};
 pub use doc::{
     union_volumes, DynamicTopology, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats,
     MergeStats, RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession, StrokeSpec,
@@ -43,6 +49,10 @@ pub use fileio::{load_doc, save_doc};
 pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};
 pub use provider::{hosted_image, provider_blockout, PROVIDER_KEY_ENV, PROVIDER_URL_ENV};
 pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};
+pub use shell::{
+    build_shell, check_thickness, ShellOptions, ShellSource, ShellStats, ThicknessOptions,
+    ThicknessReport, ThinRegion,
+};
 pub use uv::{UvIsland, UvLayout, UvOptions};
 pub use volume::{Block, BlockSnapshot, Volume, VolumeStats, BAND, BLOCK, BLOCK_POINTS};
 pub use voxelize::voxelize_mesh;

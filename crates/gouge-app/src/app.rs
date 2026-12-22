@@ -13,9 +13,9 @@ use gouge_core::brush::{BrushKind, CURVE_MAX_POINTS};
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::{
     bake_maps, build_shape, load_doc, sample_curve, save_doc, voxelize_mesh, write_bake_files,
-    BakeFormat, BakeOptions, BakeView, BrushParams, CurveEdit, CurvePoint, DynamicTopology,
-    Falloff, FalloffCurve, NormalSpace, SplineCurve, UvBakeOptions, UvLayout, UvOptions,
-    SHAPE_NAMES, UV_MAP_NAMES,
+    BakeFormat, BakeOptions, BakeView, BrushParams, CurveEdit, CurvePoint, DeformAxis,
+    DeformerKind, DynamicTopology, Falloff, FalloffCurve, NormalSpace, ShellSource, SplineCurve,
+    ThicknessReport, UvBakeOptions, UvLayout, UvOptions, SHAPE_NAMES, UV_MAP_NAMES,
 };
 use gouge_mesh::{
     bake_uv_maps, export_mask_map, extract_doc_mesh, import_mask_map, unwrap_mesh, write_obj_uv,
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BRUSHES: [(BrushKind, &str, &str); 11] = [
+const BRUSHES: [(BrushKind, &str, &str); 17] = [
     (BrushKind::Draw, "brush", "Draw: build material up"),
     (
         BrushKind::Inflate,
@@ -73,6 +73,36 @@ const BRUSHES: [(BrushKind, &str, &str); 11] = [
         "Mask: protect the area from other brushes",
     ),
     (BrushKind::Unmask, "shield-off", "Unmask: erase protection"),
+    (
+        BrushKind::HPolish,
+        "sparkle",
+        "hPolish: hard polish to the tangent plane",
+    ),
+    (
+        BrushKind::Planar,
+        "tab",
+        "Planar: flatten to one fixed plane",
+    ),
+    (
+        BrushKind::TrimOuter,
+        "zoom-out",
+        "Trim outer: cut peaks above the plane",
+    ),
+    (
+        BrushKind::TrimInner,
+        "zoom-in",
+        "Trim inner: fill valleys below the plane",
+    ),
+    (
+        BrushKind::ClipCurve,
+        "split-view",
+        "Clip curve: cut along a plane fitted to the stroke",
+    ),
+    (
+        BrushKind::FlattenPlane,
+        "square",
+        "Flatten by plane: pull to the exact tangent plane",
+    ),
 ];
 
 fn brush_icon(kind: BrushKind) -> &'static str {
@@ -102,6 +132,20 @@ fn brush_hint(kind: BrushKind) -> &'static str {
         BrushKind::Grab => "Moves the surface with the drag. Stroke from one point to another.",
         BrushKind::Mask => "Paints protection that weakens other brushes.",
         BrushKind::Unmask => "Erases protection so brushes work again.",
+        BrushKind::HPolish => {
+            "Hard polish: clamps peaks and valleys hard to the tangent plane, then barely relaxes."
+        }
+        BrushKind::Planar => {
+            "Planar: pulls the surface to one fixed plane taken at the stroke start."
+        }
+        BrushKind::TrimOuter => "Trim outer: cuts every peak above the tangent plane.",
+        BrushKind::TrimInner => "Trim inner: fills every valley below the tangent plane.",
+        BrushKind::ClipCurve => {
+            "Clip curve: drag a curved stroke; the solid is cut along the plane fitted to it. Negative strength keeps the other side."
+        }
+        BrushKind::FlattenPlane => {
+            "Flatten by plane: pulls both sides to the exact tangent plane through the brush (no averaged offset)."
+        }
     }
 }
 
@@ -125,16 +169,20 @@ pub enum InspectorTab {
     Paint,
     Uv,
     Topology,
+    Deform,
+    Shell,
     Subtools,
     Export,
 }
 
 impl InspectorTab {
-    pub const ALL: [InspectorTab; 6] = [
+    pub const ALL: [InspectorTab; 8] = [
         InspectorTab::Sculpt,
         InspectorTab::Paint,
         InspectorTab::Uv,
         InspectorTab::Topology,
+        InspectorTab::Deform,
+        InspectorTab::Shell,
         InspectorTab::Subtools,
         InspectorTab::Export,
     ];
@@ -145,6 +193,8 @@ impl InspectorTab {
             InspectorTab::Paint => "Paint",
             InspectorTab::Uv => "UV",
             InspectorTab::Topology => "Topology",
+            InspectorTab::Deform => "Deform",
+            InspectorTab::Shell => "Shell",
             InspectorTab::Subtools => "Subtools",
             InspectorTab::Export => "Export",
         }
@@ -156,6 +206,8 @@ impl InspectorTab {
             InspectorTab::Paint => "paint",
             InspectorTab::Uv => "uv",
             InspectorTab::Topology => "topology",
+            InspectorTab::Deform => "deform",
+            InspectorTab::Shell => "shell",
             InspectorTab::Subtools => "subtools",
             InspectorTab::Export => "export",
         }
@@ -194,6 +246,8 @@ struct StrokeDrag {
 struct ExtractRequest {
     generation: u64,
     volume: gouge_core::Volume,
+    deformers: Vec<gouge_core::Deformer>,
+    frame: Option<gouge_core::DeformFrame>,
 }
 
 struct ExtractDone {
@@ -218,7 +272,10 @@ impl Extractor {
             .spawn(move || {
                 while let Ok(req) = req_rx.recv() {
                     let t = Instant::now();
-                    let mesh = gouge_mesh::extract_mesh(&req.volume);
+                    let mut mesh = gouge_mesh::extract_mesh(&req.volume);
+                    if let Some(frame) = &req.frame {
+                        gouge_mesh::deform_mesh(&mut mesh, &req.deformers, frame);
+                    }
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
                     if done_tx
                         .send(ExtractDone {
@@ -450,6 +507,20 @@ pub struct EditorApp {
     preview: bool,
     preview_cavity: f32,
     preview_curvature: f32,
+    // ---- v1.5: non-destructive deformers (Deform tab)
+    deform_kind: DeformerKind,
+    deform_axis: DeformAxis,
+    deform_strength: f32,
+    deform_selected: Option<usize>,
+    // ---- v1.5: shell extraction and thickness check (Shell tab)
+    shell_thickness: f32,
+    shell_smooth: u32,
+    shell_source: ShellSource,
+    shell_result: Option<String>,
+    thin_min: f32,
+    thin_cavity: f32,
+    thin_mark: bool,
+    thin_report: Option<ThicknessReport>,
 }
 
 impl Default for EditorApp {
@@ -594,6 +665,18 @@ impl EditorApp {
             preview: false,
             preview_cavity: 0.7,
             preview_curvature: 0.6,
+            deform_kind: DeformerKind::Twist,
+            deform_axis: DeformAxis::Y,
+            deform_strength: 0.5,
+            deform_selected: None,
+            shell_thickness: 0.05,
+            shell_smooth: 1,
+            shell_source: ShellSource::Mask,
+            shell_result: None,
+            thin_min: 0.04,
+            thin_cavity: 1.0,
+            thin_mark: false,
+            thin_report: None,
         }
     }
 
@@ -612,6 +695,8 @@ impl EditorApp {
             let _ = self.extractor.tx.send(ExtractRequest {
                 generation,
                 volume: doc.volume.clone(),
+                deformers: doc.deformers().to_vec(),
+                frame: gouge_mesh::deform_frame(&doc.volume),
             });
             self.viewport_dirty = true;
         } else {
@@ -1542,7 +1627,7 @@ impl EditorApp {
         }
     }
 
-    fn do_redo(&mut self) {
+    pub fn do_redo(&mut self) {
         let Some(doc) = &mut self.doc else { return };
         match doc.redo() {
             Some(label) => {
@@ -2038,6 +2123,697 @@ impl EditorApp {
         }
         self.set_status(StatusKind::Info, msg);
         self.request_mesh();
+    }
+
+    // ---------------------------------------------------------------- v1.5 transform tools
+
+    /// Mutable access to the open document (for tools and the screenshot path).
+    pub fn doc_mut(&mut self) -> Option<&mut SculptDoc> {
+        self.doc.as_mut()
+    }
+
+    /// Request a fresh mesh after a change made directly on the document.
+    pub fn refresh_after_transform(&mut self) {
+        self.request_mesh();
+    }
+
+    /// Minimum thickness and cavity threshold of the Shell tab check.
+    pub fn thin_options(&self) -> (f32, f32) {
+        (self.thin_min, self.thin_cavity)
+    }
+
+    /// True when the Shell tab check paints thin cells into the protection mask.
+    pub fn mark_thin_enabled(&self) -> bool {
+        self.thin_mark
+    }
+
+    /// Deformers of the active subtool in order.
+    pub fn deformers(&self) -> Vec<gouge_core::Deformer> {
+        self.doc
+            .as_ref()
+            .map(|d| d.deformers().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Index of the deformer loaded into the Deform tab controls, when any.
+    pub fn selected_deformer(&self) -> Option<usize> {
+        let n = self.deformers().len();
+        self.deform_selected.filter(|&i| i < n)
+    }
+
+    /// Kind, axis and strength shown in the Deform tab controls.
+    pub fn deform_controls(&self) -> (gouge_core::DeformerKind, gouge_core::DeformAxis, f32) {
+        (self.deform_kind, self.deform_axis, self.deform_strength)
+    }
+
+    /// Load a deformer into the Deform tab controls for editing.
+    pub fn select_deformer(&mut self, index: usize) -> bool {
+        match self.deformers().get(index).cloned() {
+            Some(d) => {
+                self.deform_selected = Some(index);
+                self.deform_kind = d.kind;
+                self.deform_axis = d.axis;
+                self.deform_strength = d.strength;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Add a deformer with the Deform tab controls. Undoable.
+    pub fn do_add_deformer(&mut self) -> bool {
+        let (kind, axis, strength) = (self.deform_kind, self.deform_axis, self.deform_strength);
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return false;
+        };
+        match doc.add_deformer(kind, axis, strength) {
+            Ok(list) => {
+                let index = list.len() - 1;
+                self.deform_selected = None;
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Added deformer {index}: {} along {} at {:+.2}.",
+                        kind.name(),
+                        axis.name(),
+                        strength
+                    ),
+                );
+                self.request_mesh();
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Update deformer `index` with the Deform tab controls. Undoable.
+    pub fn do_update_deformer(&mut self, index: usize) -> bool {
+        let (kind, axis, strength) = (self.deform_kind, self.deform_axis, self.deform_strength);
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return false;
+        };
+        match doc.set_deformer(index, Some(kind), Some(axis), Some(strength)) {
+            Ok(_) => {
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Updated deformer {index}: {} along {} at {:+.2}.",
+                        kind.name(),
+                        axis.name(),
+                        strength
+                    ),
+                );
+                self.request_mesh();
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Remove deformer `index`. Undoable.
+    pub fn do_remove_deformer(&mut self, index: usize) -> bool {
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        match doc.remove_deformer(index) {
+            Ok(list) => {
+                self.deform_selected = None;
+                self.set_status(
+                    StatusKind::Good,
+                    format!("Removed deformer {index}; {} remain.", list.len()),
+                );
+                self.request_mesh();
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Remove every deformer of the active subtool. Undoable.
+    pub fn do_clear_deformers(&mut self) -> bool {
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        match doc.clear_deformers() {
+            Ok(list) => {
+                self.deform_selected = None;
+                self.set_status(
+                    StatusKind::Good,
+                    format!("Cleared deformers; {} remain.", list.len()),
+                );
+                self.request_mesh();
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Bake the deformer list into the active level. Undoable in one step.
+    pub fn do_bake_deformers(&mut self) -> bool {
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        match doc.bake_deformers() {
+            Ok(stats) => {
+                self.deform_selected = None;
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Baked {} deformer(s) into the active level ({} blocks).",
+                        stats.deformers_baked, stats.active_blocks
+                    ),
+                );
+                self.request_mesh();
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Shell extraction settings of the Shell tab.
+    pub fn set_shell_options(
+        &mut self,
+        thickness: f32,
+        smooth: u32,
+        source: gouge_core::ShellSource,
+    ) -> Result<(), String> {
+        gouge_core::ShellOptions {
+            thickness,
+            smooth,
+            source,
+        }
+        .validate()?;
+        self.shell_thickness = thickness;
+        self.shell_smooth = smooth;
+        self.shell_source = source;
+        Ok(())
+    }
+
+    /// Thickness and cavity check settings of the Shell tab.
+    pub fn set_thin_options(
+        &mut self,
+        min_thickness: f32,
+        cavity_threshold: f32,
+        mark: bool,
+    ) -> Result<(), String> {
+        gouge_core::ThicknessOptions {
+            min_thickness,
+            cavity_threshold,
+            max_regions: 16,
+        }
+        .validate()?;
+        self.thin_min = min_thickness;
+        self.thin_cavity = cavity_threshold;
+        self.thin_mark = mark;
+        Ok(())
+    }
+
+    /// Summary line of the last shell extraction.
+    pub fn shell_result(&self) -> Option<&str> {
+        self.shell_result.as_deref()
+    }
+
+    /// Report of the last thickness and cavity check.
+    pub fn thickness_report(&self) -> Option<&gouge_core::ThicknessReport> {
+        self.thin_report.as_ref()
+    }
+
+    /// Extract a shell subtool from the selected region with the Shell tab settings. Undoable.
+    pub fn do_extract_shell(&mut self) -> bool {
+        let opts = gouge_core::ShellOptions {
+            thickness: self.shell_thickness,
+            smooth: self.shell_smooth,
+            source: self.shell_source,
+        };
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return false;
+        };
+        match doc.extract_shell(&opts) {
+            Ok(stats) => {
+                let index = doc.active_subtool();
+                let text = format!(
+                    "Shell subtool {} from {}: {:.3} units ({:.1} mm), {} blocks, {} region cells.",
+                    index,
+                    stats.source.name(),
+                    stats.thickness,
+                    stats.thickness_mm,
+                    stats.active_blocks,
+                    stats.region_cells
+                );
+                self.shell_result = Some(text.clone());
+                self.set_status(StatusKind::Good, text);
+                self.request_mesh();
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Run the thickness and cavity check with the Shell tab settings.
+    pub fn do_thickness_check(&mut self) -> bool {
+        let opts = gouge_core::ThicknessOptions {
+            min_thickness: self.thin_min,
+            cavity_threshold: self.thin_cavity,
+            max_regions: 16,
+        };
+        let mark = self.thin_mark;
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return false;
+        };
+        match doc.thickness_check(&opts, mark) {
+            Ok(report) => {
+                let text = if report.thin_cells == 0 {
+                    format!(
+                        "Thickness check: {} cells, no thin cells below {:.3} units ({} cavity cells, {:.1} ms).",
+                        report.cells_checked, report.min_thickness, report.cavity_cells, report.ms
+                    )
+                } else {
+                    format!(
+                        "Thickness check: {} thin of {} cells ({:.1}%) in {} region(s); cavity cells {}, min {:.4} units{}.",
+                        report.thin_cells,
+                        report.cells_checked,
+                        report.thin_percent,
+                        report.region_count,
+                        report.cavity_cells,
+                        report.min_measured,
+                        if report.masked_cells > 0 {
+                            format!("; masked {} cells", report.masked_cells)
+                        } else {
+                            String::new()
+                        }
+                    )
+                };
+                self.thin_report = Some(report);
+                if mark {
+                    self.request_mesh();
+                }
+                self.set_status(StatusKind::Info, text);
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    fn ui_deform(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Deformers");
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Non-destructive bend, twist, taper and squash. They stay editable and apply to the viewport, exports and renders.",
+            )
+            .size(11.5)
+            .color(theme::muted()),
+        );
+        ui.add_space(6.0);
+        let has_doc = self.doc.is_some();
+        let selected = self.selected_deformer();
+        let kind = self.deform_kind;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Kind").size(12.0).color(theme::muted()));
+            for k in gouge_core::DeformerKind::ALL {
+                let r = compact_segment_button(ui, k.name(), kind == k).on_hover_text(match k {
+                    gouge_core::DeformerKind::Bend => {
+                        "Bend around the axis toward the next axis (parabolic-free circular arc)"
+                    }
+                    gouge_core::DeformerKind::Twist => "Twist the cross-section around the axis",
+                    gouge_core::DeformerKind::Taper => "Scale the cross-section along the axis",
+                    gouge_core::DeformerKind::Squash => {
+                        "Scale along the axis and inversely across it (volume preserved)"
+                    }
+                });
+                let key = match k {
+                    gouge_core::DeformerKind::Bend => "deform_kind_bend",
+                    gouge_core::DeformerKind::Twist => "deform_kind_twist",
+                    gouge_core::DeformerKind::Taper => "deform_kind_taper",
+                    gouge_core::DeformerKind::Squash => "deform_kind_squash",
+                };
+                self.control_rects.insert(key, r.rect);
+                if r.clicked() {
+                    self.deform_kind = k;
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let axis = self.deform_axis;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Axis").size(12.0).color(theme::muted()));
+            for a in gouge_core::DeformAxis::ALL {
+                let r = compact_segment_button(ui, a.name(), axis == a)
+                    .on_hover_text("Main axis of the deformer");
+                let key = match a {
+                    gouge_core::DeformAxis::X => "deform_axis_x",
+                    gouge_core::DeformAxis::Y => "deform_axis_y",
+                    gouge_core::DeformAxis::Z => "deform_axis_z",
+                };
+                self.control_rects.insert(key, r.rect);
+                if r.clicked() {
+                    self.deform_axis = a;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Strength").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{:+.2}", self.deform_strength))
+                        .size(12.0)
+                        .color(theme::text())
+                        .family(FontFamily::Monospace),
+                );
+            });
+        });
+        ui.add(
+            egui::Slider::new(&mut self.deform_strength, -1.0..=1.0)
+                .show_value(false)
+                .trailing_fill(true),
+        )
+        .on_hover_text("Deformer strength, -1 to 1. 0 is the identity.");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if let Some(i) = selected {
+                let r = theme::action_button(ui, "check", "Update", true, has_doc)
+                    .on_hover_text("Apply the kind, axis and strength to the selected deformer");
+                self.control_rects.insert("deform_update", r.rect);
+                if r.clicked() {
+                    self.do_update_deformer(i);
+                }
+                let r = theme::icon_button(
+                    ui,
+                    "plus",
+                    "Add as a new deformer instead of updating the selected one",
+                    false,
+                    has_doc,
+                );
+                self.control_rects.insert("deform_add", r.rect);
+                if r.clicked() {
+                    self.do_add_deformer();
+                }
+                let r =
+                    theme::icon_button(ui, "x", "Stop editing the selected deformer", false, true);
+                self.control_rects.insert("deform_deselect", r.rect);
+                if r.clicked() {
+                    self.deform_selected = None;
+                }
+            } else {
+                let r = theme::action_button(ui, "plus", "Add deformer", false, has_doc)
+                    .on_hover_text(
+                        "Add a deformer with the kind, axis and strength above (undoable)",
+                    );
+                self.control_rects.insert("deform_add", r.rect);
+                if r.clicked() {
+                    self.do_add_deformer();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let deformers = self.deformers();
+        if deformers.is_empty() {
+            ui.label(
+                RichText::new("No deformers. The mesh is its stored shape.")
+                    .size(11.5)
+                    .color(theme::faint()),
+            );
+        } else {
+            const ROW_KEYS: [&str; 4] = [
+                "deform_row_0",
+                "deform_row_1",
+                "deform_row_2",
+                "deform_row_3",
+            ];
+            const DEL_KEYS: [&str; 4] = [
+                "deform_remove_0",
+                "deform_remove_1",
+                "deform_remove_2",
+                "deform_remove_3",
+            ];
+            for (i, d) in deformers.iter().take(4).enumerate() {
+                ui.horizontal(|ui| {
+                    let label = format!(
+                        "{i}  {} · {} · {:+.2}",
+                        d.kind.name(),
+                        d.axis.name(),
+                        d.strength
+                    );
+                    let r = compact_segment_button(ui, &label, selected == Some(i))
+                        .on_hover_text("Click to load this deformer into the controls above");
+                    self.control_rects.insert(ROW_KEYS[i], r.rect);
+                    if r.clicked() {
+                        self.select_deformer(i);
+                    }
+                    let r = theme::icon_button(
+                        ui,
+                        "trash",
+                        "Remove this deformer (undoable)",
+                        false,
+                        has_doc,
+                    );
+                    self.control_rects.insert(DEL_KEYS[i], r.rect);
+                    if r.clicked() {
+                        self.do_remove_deformer(i);
+                    }
+                });
+                ui.add_space(2.0);
+            }
+            if deformers.len() > 4 {
+                ui.label(
+                    RichText::new(format!("+{} more deformers", deformers.len() - 4))
+                        .size(11.0)
+                        .color(theme::faint()),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let r = theme::action_button(ui, "package", "Bake to mesh", false, has_doc)
+                    .on_hover_text(
+                        "Write the deformers into the active level and clear the list (drops higher multires levels; undo restores)",
+                    );
+                self.control_rects.insert("deform_bake", r.rect);
+                if r.clicked() {
+                    self.do_bake_deformers();
+                }
+                let r = theme::icon_button(ui, "trash", "Clear all deformers (undoable)", false, has_doc);
+                self.control_rects.insert("deform_clear", r.rect);
+                if r.clicked() {
+                    self.do_clear_deformers();
+                }
+            });
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Deformers are saved in .gouge format v9 and undo in one step each.")
+                .size(11.0)
+                .color(theme::faint()),
+        );
+    }
+
+    fn ui_shell(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Extract shell");
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Build a new subtool from the masked or painted cells: the outer surface stays, a back surface sits one thickness below it.",
+            )
+            .size(11.5)
+            .color(theme::muted()),
+        );
+        ui.add_space(6.0);
+        let has_doc = self.doc.is_some();
+        let source = self.shell_source;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Region").size(12.0).color(theme::muted()));
+            for s in gouge_core::ShellSource::ALL {
+                let r = compact_segment_button(ui, s.name(), source == s).on_hover_text(match s {
+                    gouge_core::ShellSource::Mask => "Cells with protection mask above zero",
+                    gouge_core::ShellSource::Paint => "Cells with polypaint colour",
+                    gouge_core::ShellSource::Any => "Cells with a mask or paint",
+                });
+                let key = match s {
+                    gouge_core::ShellSource::Mask => "shell_source_mask",
+                    gouge_core::ShellSource::Paint => "shell_source_paint",
+                    gouge_core::ShellSource::Any => "shell_source_any",
+                };
+                self.control_rects.insert(key, r.rect);
+                if r.clicked() {
+                    self.shell_source = s;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Thickness").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{:.3} units · {:.1} mm",
+                        self.shell_thickness,
+                        self.shell_thickness * 100.0
+                    ))
+                    .size(12.0)
+                    .color(theme::text())
+                    .family(FontFamily::Monospace),
+                );
+            });
+        });
+        ui.add(
+            egui::Slider::new(&mut self.shell_thickness, 0.005..=0.2)
+                .show_value(false)
+                .trailing_fill(true),
+        )
+        .on_hover_text("Shell thickness in world units (1 unit = 100 mm), 0.005 to 0.2.");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Smooth").size(12.0).color(theme::muted()));
+            let mut smooth = self.shell_smooth;
+            if ui
+                .add(egui::DragValue::new(&mut smooth).range(0..=4).speed(0.1))
+                .on_hover_text("Laplacian smoothing passes on the new shell (0 to 4)")
+                .changed()
+            {
+                self.shell_smooth = smooth.clamp(0, 4);
+            }
+            ui.label(
+                RichText::new("passes at the region wall")
+                    .size(11.5)
+                    .color(theme::muted()),
+            );
+        });
+        ui.add_space(4.0);
+        let r = theme::action_button(ui, "download", "Extract shell", false, has_doc)
+            .on_hover_text(
+                "Create a new subtool from the selected region with this thickness and smoothing (one undo step)",
+            );
+        self.control_rects.insert("shell_extract", r.rect);
+        if r.clicked() {
+            self.do_extract_shell();
+        }
+        if let Some(text) = &self.shell_result {
+            ui.add_space(4.0);
+            ui.label(RichText::new(text).size(11.0).color(theme::muted()));
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        theme::section_label(ui, "Thickness and cavity check");
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "March inward from surface cells, report cells thinner than the minimum, concave cavity cells and connected thin regions.",
+            )
+            .size(11.5)
+            .color(theme::muted()),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Min thickness")
+                    .size(12.0)
+                    .color(theme::muted()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{:.3} units · {:.1} mm",
+                        self.thin_min,
+                        self.thin_min * 100.0
+                    ))
+                    .size(12.0)
+                    .color(theme::text())
+                    .family(FontFamily::Monospace),
+                );
+            });
+        });
+        ui.add(
+            egui::Slider::new(&mut self.thin_min, 0.005..=0.2)
+                .show_value(false)
+                .trailing_fill(true),
+        )
+        .on_hover_text("Cells thinner than this are reported (world units, 1 unit = 100 mm).");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Cavity").size(12.0).color(theme::muted()));
+            let mut cav = self.thin_cavity;
+            if ui
+                .add(egui::DragValue::new(&mut cav).range(0.0..=10.0).speed(0.05))
+                .on_hover_text("Concave curvature threshold in inverse world units (higher = only deeper creases)")
+                .changed()
+            {
+                self.thin_cavity = cav.clamp(0.0, 10.0);
+            }
+            ui.label(RichText::new("per unit").size(11.5).color(theme::muted()));
+        });
+        ui.add_space(4.0);
+        let r = compact_segment_button(ui, "Mark thin cells", self.thin_mark)
+            .on_hover_text("Write the thin surface cells into the protection mask (one undo step)");
+        self.control_rects.insert("thin_mark", r.rect);
+        if r.clicked() {
+            self.thin_mark = !self.thin_mark;
+        }
+        ui.add_space(4.0);
+        let r = theme::action_button(ui, "shield", "Check thickness", false, has_doc)
+            .on_hover_text("Run the thickness and cavity check on the active level");
+        self.control_rects.insert("thin_check", r.rect);
+        if r.clicked() {
+            self.do_thickness_check();
+        }
+        if let Some(rep) = self.thin_report.clone() {
+            ui.add_space(4.0);
+            let mono = |s: String| {
+                RichText::new(s)
+                    .size(11.0)
+                    .color(theme::muted())
+                    .family(FontFamily::Monospace)
+            };
+            ui.label(mono(format!(
+                "{} cells · thin {} ({:.2}%)",
+                theme::fmt_count(rep.cells_checked),
+                theme::fmt_count(rep.thin_cells),
+                rep.thin_percent
+            )));
+            ui.label(mono(format!(
+                "cavity {} · thin+cavity {} · min {:.4} · mean {:.4}",
+                theme::fmt_count(rep.cavity_cells),
+                theme::fmt_count(rep.thin_cavity_cells),
+                rep.min_measured,
+                rep.mean_thickness
+            )));
+            ui.label(mono(format!("thin regions: {}", rep.region_count)));
+            for (i, region) in rep.thin_regions.iter().take(3).enumerate() {
+                ui.label(mono(format!(
+                    "  #{i}: {} cells · min {:.4}",
+                    region.cells, region.min_thickness
+                )));
+            }
+            if rep.region_count > 3 {
+                ui.label(mono(format!("  +{} more regions", rep.region_count - 3)));
+            }
+            if rep.masked_cells > 0 {
+                ui.label(mono(format!("masked {} thin cells", rep.masked_cells)));
+            }
+        }
     }
 
     // ---------------------------------------------------------------- v1.4 curves
@@ -4242,6 +5018,12 @@ impl EditorApp {
                         ui.add_space(6.0);
                         self.ui_polygroups(ui);
                     }
+                    InspectorTab::Deform => {
+                        self.ui_deform(ui);
+                    }
+                    InspectorTab::Shell => {
+                        self.ui_shell(ui);
+                    }
                     InspectorTab::Subtools => {
                         self.ui_subtools(ui);
                         ui.add_space(10.0);
@@ -4354,7 +5136,7 @@ impl EditorApp {
     /// reachable at 900 px height and headless tests can click them at known positions.
     fn ui_tabs(&mut self, ui: &mut Ui) {
         let width = ui.available_width();
-        let cols = 3usize;
+        let cols = 4usize;
         let rows = InspectorTab::ALL.len().div_ceil(cols);
         let row_h = 28.0f32;
         let gap = 4.0f32;
@@ -4374,6 +5156,17 @@ impl EditorApp {
                 Vec2::new(cell_w, row_h),
             );
             let resp = ui.interact(cell, ui.id().with(("tab", tab.name())), Sense::click());
+            let key = match tab {
+                InspectorTab::Sculpt => "tab_sculpt",
+                InspectorTab::Paint => "tab_paint",
+                InspectorTab::Uv => "tab_uv",
+                InspectorTab::Topology => "tab_topology",
+                InspectorTab::Deform => "tab_deform",
+                InspectorTab::Shell => "tab_shell",
+                InspectorTab::Subtools => "tab_subtools",
+                InspectorTab::Export => "tab_export",
+            };
+            self.control_rects.insert(key, cell);
             let selected = self.inspector_tab == *tab;
             let fill = if selected {
                 theme::surface_3()
@@ -4400,7 +5193,7 @@ impl EditorApp {
                 cell.center(),
                 Align2::CENTER_CENTER,
                 tab.label(),
-                FontId::new(12.0, FontFamily::Proportional),
+                FontId::new(11.5, FontFamily::Proportional),
                 if selected {
                     theme::text()
                 } else {

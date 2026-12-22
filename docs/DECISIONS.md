@@ -638,3 +638,51 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** Format version 8. The JSON header gains `dyn_topo` at the top level and `curves` per subtool; the binary payload is unchanged from version 7. Files from versions 1 to 7 open with dynamic topology off and no curves and rewrite as version 8. A file with no curves and dynamic topology off has the same layout and size as under version 7 apart from the version number.
 
 **Consequences.** No migration code; defaults fill missing fields. Unknown future versions fail with the supported range (1 to 8).
+
+## D-81: Hard-surface brushes are field edits with explicit planes, not post-mesh tools
+
+**Context.** Hard-surface work needs flat facets, exact cuts and curves clipped by a plane. A mesh-space boolean would not undo with the field, would not work with masks or symmetry, and would lose the resolution of the active level.
+
+**Decision.** Six new `BrushKind` values edit the field in `compute_block`: hPolish, Planar, Trim outer, Trim inner, Flatten by plane and Clip curve. Planar captures its tangent plane once at stroke start (`Dab.plane`) so every dab of the stroke pulls to the same plane. Clip curve fits one plane to the stroke path (Newell normal over the sampled points) and cuts the field to one half-space; the sign of strength picks the side. The clip has no dabs: the stroke entry stores only the before/after block snapshots and the same cut propagates to higher multires levels, so undo and redo replay it in one step.
+
+**Consequences.** All six run in the viewport, CLI batch and MCP, follow masks and the hard cell skip, and cost about the same as existing brushes. Clip curve needs at least three non-collinear path points and does not use dynamic topology. Planar's plane lives in the stroke session; stored dabs carry their own plane so redo is identical.
+
+## D-82: Deformers are per-subtool non-destructive modifiers applied at extraction
+
+**Context.** Bend, twist, taper and squash should stay editable and undoable without rewriting the voxel field until the user bakes.
+
+**Decision.** `SubTool.deformers: Vec<Deformer>` (kind, axis, strength -1..=1) is evaluated around the volume bounds (`DeformFrame`) with closed-form forward maps and inverses (`gouge-core/src/deform.rs`). The field stays untouched; `deform_mesh` moves the extracted vertices in the viewport, exports, renders, CLI `info` and MCP `triangles`. Undo entries store the before/after list (`Entry::Deformers`). Bake resamples the active level at `inverse_deform_point` of each grid point via `sample_world`, records a subtool snapshot, drops higher levels and clears the list.
+
+**Consequences.** Deformers are cheap to edit (list change only) and exactly reversible through save/open in format v9. Editing a deformer does not re-extract until the next request; the viewport worker applies the list to the new mesh. Bake costs one resample of the active level and loses higher levels (undo restores). The inverse of bend is closed form for |k| >= 0.001 and a small-angle series below that, tested to 3e-3 world units.
+
+## D-83: Shell extraction builds a back surface from selected surface cells
+
+**Context.** Users want a separate shell from a masked or painted region with a chosen thickness and smoothness.
+
+**Decision.** `build_shell` takes the surface cells of the selected region (mask above zero, polypaint, or either), keeps the original outer surface over them, adds a back surface `thickness` world units below it and smooths the region wall with 0 to 4 Laplacian passes. The shell is a new subtool made active and is removed by undo. Empty regions are an error.
+
+**Consequences.** The shell is a real volume that can be sculpted, exported and remeshed. Thickness is exact after smoothing only where the wall is wider than a voxel; below that the thickness check reads 0 at low resolution. The shell does not inherit masks, colour or layers from the source.
+
+## D-84: The thickness check marches inward along the gradient normal and reports connected thin regions
+
+**Context.** Thin walls are hard to spot on a voxel sculpt; a check has to give numbers and regions the user can act on.
+
+**Decision.** For every surface cell (`|f| <= 0.75` voxel) the check takes the gradient normal, steps inward until it enters the solid, measures to the exit (bisection over 12 steps) up to `min_thickness`, and compares the Laplacian curvature against `cavity_threshold`. It reports cells checked, thin cells and percent, cavity cells, thin-and-cavity cells, minimum and mean measured thickness, and 6-neighbour connected thin regions (largest first). With `mark` the thin cells become a protection mask as one undo step.
+
+**Consequences.** The check is a single-ray estimate: it does not find internal voids, holes or self-intersections, and thin walls below one voxel read as 0 at low resolution. It runs on the active level only.
+
+## D-85: `.gouge` format version 9 adds per-subtool deformers to the header only
+
+**Context.** Deformers must survive save and open.
+
+**Decision.** Format version 9: each subtool header gains `deformers`; the binary payload is unchanged from version 8. Versions 1 to 8 open with no deformers and rewrite as version 9.
+
+**Consequences.** No migration code; defaults fill missing fields. The supported range is 1 to 9.
+
+## D-86: The new tools sit in two inspector tabs in a two-row grid so nothing is below the fold at 900 px
+
+**Context.** The requirement is full quality UI: Primer tokens, light and dark, Octicons only, real tooltips, and nothing hidden below the fold at 900 px.
+
+**Decision.** The inspector tab grid becomes 4 columns by 2 rows: Sculpt, Paint, UV, Topology / Deform, Shell, Subtools, Export. The Deform tab holds kind, axis and strength controls, add/update, the deformer row list (select and remove), bake and clear. The Shell tab holds region, thickness (units and mm), smooth, extract and the result line, then minimum thickness, cavity threshold, mark, check and the report. Both use existing theme tokens, Octicon icons (`sparkle`, `tab`, `zoom-out`, `zoom-in`, `split-view`, `square`, `check`, `plus`, `trash`, `download`, `shield`, `package`) and hover tooltips. The brush rail grows to 17 buttons.
+
+**Consequences.** All controls of both new tabs and the 17-brush rail are inside y 70..855 at 1440 x 900 without scrolling; `crates/gouge-app/tests/v15.rs` clicks every new control with real pointer events and asserts the rectangles. Existing tests that clicked old tab coordinates now read the recorded tab rectangles. Showcase screenshots of the new tabs use 1440 x 900.

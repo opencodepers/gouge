@@ -34,6 +34,11 @@ struct Args {
     bake_format: String,
     bake_maps: Option<String>,
     bake_res: Option<u32>,
+    deform: Vec<String>,
+    shell: Option<String>,
+    thickness_check: bool,
+    thin_min: Option<f32>,
+    mark_thin: bool,
 }
 
 fn next_arg(items: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
@@ -81,6 +86,11 @@ fn parse_args() -> Result<Args, String> {
         bake_format: "png".to_owned(),
         bake_maps: None,
         bake_res: None,
+        deform: Vec::new(),
+        shell: None,
+        thickness_check: false,
+        thin_min: None,
+        mark_thin: false,
     };
     let mut items = std::env::args().skip(1).peekable();
     while let Some(item) = items.next() {
@@ -129,6 +139,16 @@ fn parse_args() -> Result<Args, String> {
             "--import-mask" => {
                 args.import_mask = Some(PathBuf::from(next_arg(&mut items, "--import-mask")?));
             }
+            "--deform" => args.deform.push(next_arg(&mut items, "--deform")?),
+            "--shell" => args.shell = Some(next_arg(&mut items, "--shell")?),
+            "--thickness-check" => args.thickness_check = true,
+            "--thin-min" => {
+                let v: f32 = next_arg(&mut items, "--thin-min")?
+                    .parse()
+                    .map_err(|_| "--thin-min must be a number".to_owned())?;
+                args.thin_min = Some(v);
+            }
+            "--mark-thin" => args.mark_thin = true,
             "--bake" => args.bake = Some(PathBuf::from(next_arg(&mut items, "--bake")?)),
             "--theme" => args.theme = next_arg(&mut items, "--theme")?,
             "--unwrap" => args.unwrap = true,
@@ -179,7 +199,12 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --screenshot PNG  Render the editor headlessly to a PNG and exit\n\
   --social-card     With --screenshot, render the brand social card\n\
   --view MODE       Initial viewport view: clay, painted, mask or polygroup\n\
-  --tab NAME        Initial inspector tab: sculpt, paint, uv, topology, subtools or export\n\
+  --tab NAME        Initial inspector tab: sculpt, paint, uv, topology, deform, shell, subtools or export\n\
+  --deform SPEC     With --screenshot, add a deformer as kind:axis:strength (bend:y:0.4; repeatable)\n\
+  --shell SPEC      With --screenshot, extract a shell as thickness,smooth,source (mask, paint or any)\n\
+  --thickness-check With --screenshot, run the thickness and cavity check first\n\
+  --thin-min F      Minimum thickness for the check in world units (default 0.04)\n\
+  --mark-thin       With --thickness-check, mask the thin cells\n\
   --curve [PTS]     With --screenshot: bare --curve opens the falloff curve editor;\n\
                     --curve \"x,y,z;x,y,z\" draws a surface curve through those world points\n\
   --curve-closed    With --curve PTS, close the surface curve\n\
@@ -240,6 +265,11 @@ fn main() -> ExitCode {
             dyn_min_radius: args.dyn_min_radius,
             export_mask: args.export_mask.clone(),
             import_mask: args.import_mask.clone(),
+            deform: args.deform.clone(),
+            shell: args.shell.clone(),
+            thickness_check: args.thickness_check,
+            thin_min: args.thin_min,
+            mark_thin: args.mark_thin,
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,

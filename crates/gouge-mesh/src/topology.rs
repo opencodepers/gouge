@@ -2,6 +2,7 @@
 
 use super::{extract_mesh, Mesh};
 use glam::Vec3;
+use gouge_core::deform::{deform_point, deformers_are_identity, DeformFrame, Deformer};
 use gouge_core::volume::{li, BCoord, Volume, BAND, BLOCK, BLOCK_POINTS};
 use gouge_core::SculptDoc;
 use std::collections::{HashMap, VecDeque};
@@ -482,6 +483,32 @@ pub fn material_index(name: &str) -> u8 {
     }
 }
 
+/// Reference frame of a subtool's deformers: the bounds of the extracted level volume.
+pub fn deform_frame(vol: &Volume) -> Option<DeformFrame> {
+    vol.bounds()
+        .map(|(lo, hi)| DeformFrame::from_bounds(lo, hi))
+}
+
+/// Apply a deformer list to a mesh in place (positions and recomputed smooth normals).
+pub fn deform_mesh(mesh: &mut Mesh, deformers: &[Deformer], frame: &DeformFrame) {
+    if deformers.is_empty() || deformers_are_identity(deformers) {
+        return;
+    }
+    for p in &mut mesh.positions {
+        *p = deform_point(Vec3::from_array(*p), deformers, frame).to_array();
+    }
+    mesh.normals = Mesh::compute_normals(&mesh.positions, &mesh.indices);
+}
+
+fn deform_subtool(mesh: &mut Mesh, vol: &Volume, deformers: &[Deformer]) {
+    if deformers.is_empty() || deformers_are_identity(deformers) {
+        return;
+    }
+    if let Some(frame) = deform_frame(vol) {
+        deform_mesh(mesh, deformers, &frame);
+    }
+}
+
 /// Extract every visible subtool merged together, with a per-vertex material slot (see
 /// [`material_index`]) so the renderer can shade each subtool with its own material. Subtool
 /// order is index order, so the mesh and the slot list are deterministic. A hidden subtool
@@ -495,7 +522,8 @@ pub fn extract_doc_mesh_materials(doc: &SculptDoc) -> (Mesh, Vec<u8>) {
             continue;
         }
         if let Some(vol) = doc.subtool_active_volume(i) {
-            let m = extract_mesh(&vol);
+            let mut m = extract_mesh(&vol);
+            deform_subtool(&mut m, &vol, doc.subtool_deformers(i));
             slots.extend(std::iter::repeat_n(
                 material_index(material),
                 m.positions.len(),
@@ -510,7 +538,9 @@ pub fn extract_doc_mesh_materials(doc: &SculptDoc) -> (Mesh, Vec<u8>) {
 /// `all_visible` is true. Subtool order is index order, so the merged mesh is deterministic.
 pub fn extract_doc_mesh(doc: &SculptDoc, all_visible: bool) -> Mesh {
     if !all_visible {
-        return extract_mesh(&doc.volume);
+        let mut mesh = extract_mesh(&doc.volume);
+        deform_subtool(&mut mesh, &doc.volume, doc.deformers());
+        return mesh;
     }
     let meta = doc.subtool_meta();
     let mut parts = Vec::new();
@@ -519,7 +549,9 @@ pub fn extract_doc_mesh(doc: &SculptDoc, all_visible: bool) -> Mesh {
             continue;
         }
         if let Some(vol) = doc.subtool_active_volume(i) {
-            parts.push(extract_mesh(&vol));
+            let mut m = extract_mesh(&vol);
+            deform_subtool(&mut m, &vol, doc.subtool_deformers(i));
+            parts.push(m);
         }
     }
     merge_meshes(&parts)

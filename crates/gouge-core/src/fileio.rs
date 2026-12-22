@@ -1,6 +1,7 @@
 //! `.gouge` document file format: a small JSON header followed by raw little-endian samples.
 //!
-//! Layout (format version 7, written by v1.3.0 and later):
+//! Layout (format version 9, written by v1.5.0 and later; versions 7 and 8 differ only in
+//! the header JSON: v8 adds `curves` per subtool and `dyn_topo`, v9 adds `deformers`):
 //! - magic `GOUGE\0` + format version `u16` (little endian) = 6
 //! - header length `u32` (little endian)
 //! - UTF-8 JSON header: format tag, version, writer version, name, the symmetry settings
@@ -33,7 +34,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
 /// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 8;
+pub const FORMAT_VERSION: u16 = 9;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -132,6 +133,9 @@ struct SubToolHeader {
     /// Surface curves of the subtool (format version 8).
     #[serde(default)]
     curves: Vec<crate::curve::SplineCurve>,
+    /// Non-destructive deformers of the subtool (format version 9).
+    #[serde(default)]
+    deformers: Vec<crate::deform::Deformer>,
 }
 
 fn default_radial() -> u32 {
@@ -200,6 +204,10 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
         let curves = match &owned {
             Some(st) => st.curves.clone(),
             None => doc.curves().to_vec(),
+        };
+        let deformers = match &owned {
+            Some(st) => st.deformers.clone(),
+            None => doc.deformers().to_vec(),
         };
         let mut level_headers = Vec::with_capacity(levels.len());
         for vol in levels {
@@ -285,6 +293,7 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             active_layer,
             uv: uv_header,
             curves,
+            deformers,
         });
     }
     let header = HeaderV3 {
@@ -526,6 +535,11 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
             uv,
             curves: if version >= 8 {
                 sh.curves.clone()
+            } else {
+                Vec::new()
+            },
+            deformers: if version >= 9 {
+                sh.deformers.clone()
             } else {
                 Vec::new()
             },

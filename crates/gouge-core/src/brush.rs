@@ -41,10 +41,23 @@ pub enum BrushKind {
     Mask,
     /// Erases protection.
     Unmask,
+    /// Hard polish: clamps peaks and valleys hard to the tangent plane, then barely relaxes.
+    HPolish,
+    /// Planar: pulls the surface toward one fixed plane taken at the stroke start.
+    Planar,
+    /// Trim outer: cuts every peak above the tangent plane through the brush.
+    TrimOuter,
+    /// Trim inner: fills every valley below the tangent plane through the brush.
+    TrimInner,
+    /// Clip curve: cuts the solid along the plane fitted to the stroke path (one half-space).
+    ClipCurve,
+    /// Flatten by plane: pulls both sides of the surface to the exact tangent plane through
+    /// the brush centre (no averaged offset).
+    FlattenPlane,
 }
 
 impl BrushKind {
-    pub const ALL: [BrushKind; 11] = [
+    pub const ALL: [BrushKind; 17] = [
         BrushKind::Draw,
         BrushKind::Inflate,
         BrushKind::Smooth,
@@ -56,6 +69,12 @@ impl BrushKind {
         BrushKind::Grab,
         BrushKind::Mask,
         BrushKind::Unmask,
+        BrushKind::HPolish,
+        BrushKind::Planar,
+        BrushKind::TrimOuter,
+        BrushKind::TrimInner,
+        BrushKind::ClipCurve,
+        BrushKind::FlattenPlane,
     ];
 
     pub fn name(self) -> &'static str {
@@ -71,6 +90,12 @@ impl BrushKind {
             BrushKind::Grab => "grab",
             BrushKind::Mask => "mask",
             BrushKind::Unmask => "unmask",
+            BrushKind::HPolish => "hpolish",
+            BrushKind::Planar => "planar",
+            BrushKind::TrimOuter => "trim-outer",
+            BrushKind::TrimInner => "trim-inner",
+            BrushKind::ClipCurve => "clip-curve",
+            BrushKind::FlattenPlane => "flatten-plane",
         }
     }
 
@@ -404,6 +429,8 @@ pub struct Dab {
     pub curve: FalloffCurve,
     /// Drag delta in grid units (Grab only).
     pub delta: Vec3,
+    /// Fixed plane for Planar: `(grid point on the plane, unit plane normal in grid space)`.
+    pub plane: Option<(Vec3, Vec3)>,
 }
 
 impl Dab {
@@ -762,7 +789,55 @@ fn compute_block(
                         let shift = vt * (w * 0.5).clamp(0.0, 0.75);
                         old.trilinear(pv + shift).clamp(-BAND, BAND)
                     }
-                    BrushKind::Grab | BrushKind::Mask | BrushKind::Unmask => f_old,
+                    BrushKind::HPolish => {
+                        // Hard polish: clamp both sides hard to the tangent plane, then a
+                        // light relax pass so the cut edge does not stair-step.
+                        let plane = (pv - center).dot(dab.normal);
+                        let k = (fall * dab.strength.abs() * 0.95 * (1.0 - mask)).clamp(0.0, 0.98);
+                        let cut = f_old + (plane - f_old) * k;
+                        let avg = (old.point([p[0] + 1, p[1], p[2]])
+                            + old.point([p[0] - 1, p[1], p[2]])
+                            + old.point([p[0], p[1] + 1, p[2]])
+                            + old.point([p[0], p[1] - 1, p[2]])
+                            + old.point([p[0], p[1], p[2] + 1])
+                            + old.point([p[0], p[1], p[2] - 1]))
+                            / 6.0;
+                        let relax = (fall * 0.12 * (1.0 - mask)).clamp(0.0, 0.15);
+                        cut + (avg - cut) * relax
+                    }
+                    BrushKind::Planar => {
+                        // One fixed plane for the whole stroke (captured at the start point).
+                        let plane = match dab.plane {
+                            Some((po, pn)) => (pv - po).dot(pn),
+                            None => (pv - center).dot(dab.normal),
+                        };
+                        let k = (fall * dab.strength.abs() * 0.9 * (1.0 - mask)).clamp(0.0, 0.95);
+                        f_old + (plane - f_old) * k
+                    }
+                    BrushKind::TrimOuter => {
+                        // Cut every peak above the tangent plane through the brush centre.
+                        let plane = (pv - center).dot(dab.normal);
+                        let target = f_old.max(plane);
+                        let k = (fall * dab.strength.abs() * 0.95 * (1.0 - mask)).clamp(0.0, 1.0);
+                        f_old + (target - f_old) * k
+                    }
+                    BrushKind::TrimInner => {
+                        // Fill every valley below the tangent plane through the brush centre.
+                        let plane = (pv - center).dot(dab.normal);
+                        let target = f_old.min(plane);
+                        let k = (fall * dab.strength.abs() * 0.95 * (1.0 - mask)).clamp(0.0, 1.0);
+                        f_old + (target - f_old) * k
+                    }
+                    BrushKind::FlattenPlane => {
+                        // Pull both sides to the exact tangent plane through the dab centre.
+                        let plane = (pv - center).dot(dab.normal);
+                        let k = (fall * dab.strength.abs() * 0.85 * (1.0 - mask)).clamp(0.0, 0.95);
+                        f_old + (plane - f_old) * k
+                    }
+                    BrushKind::Grab
+                    | BrushKind::Mask
+                    | BrushKind::Unmask
+                    | BrushKind::ClipCurve => f_old,
                 };
                 arr[i] = f_new.clamp(-BAND, BAND);
             }

@@ -707,8 +707,8 @@ fn format_v8_saves_curves_and_dynamic_topology() {
 
     let bytes = gouge_core::fileio::to_bytes(&doc);
     let version = u16::from_le_bytes([bytes[6], bytes[7]]);
-    assert_eq!(version, 8, "current format version is 8");
-    assert_eq!(gouge_core::fileio::FORMAT_VERSION, 8);
+    assert_eq!(version, 9, "current format version is 9");
+    assert_eq!(gouge_core::fileio::FORMAT_VERSION, 9);
     let back = gouge_core::fileio::from_bytes(&bytes).unwrap();
     assert_eq!(back.curves().len(), 1);
     assert_eq!(back.curves()[0], curve);

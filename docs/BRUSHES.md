@@ -1,6 +1,6 @@
 # Brushes and falloff
 
-Gouge v1.2.0 has 11 sculpt brushes: **draw**, **inflate**, **smooth**, **flatten**, **clay**, **trim**, **polish**, **pinch**, **grab**, **mask** and **unmask**. Every brush runs on the sparse signed-distance field, skips masked cells, and follows the document symmetry (X/Y/Z mirrors and radial around Y). Stroke points snap to the surface, dabs are spaced along the path, and one stroke is one undo step.
+Gouge v1.5.0 has 17 sculpt brushes: **draw**, **inflate**, **smooth**, **flatten**, **clay**, **trim**, **polish**, **pinch**, **grab**, **mask**, **unmask** and the six hard-surface brushes **hpolish**, **planar**, **trim-outer**, **trim-inner**, **clip-curve** and **flatten-plane**. Every brush runs on the sparse signed-distance field, skips masked cells, and follows the document symmetry (X/Y/Z mirrors and radial around Y). Stroke points snap to the surface, dabs are spaced along the path, and one stroke is one undo step.
 
 ## Brush list
 
@@ -17,8 +17,29 @@ Gouge v1.2.0 has 11 sculpt brushes: **draw**, **inflate**, **smooth**, **flatten
 | Grab | `grab` | Shifts the field between the first and last stroke points | — |
 | Mask | `mask` | Raises mask values toward 255 with the falloff weight | — |
 | Unmask | `unmask` | Lowers mask values toward 0 with the falloff weight | — |
+| hPolish | `hpolish` | Clamps peaks **and** valleys hard to the tangent plane, then barely relaxes (very low neighbour blend), leaving a flat facet | — |
+| Planar | `planar` | Pulls the surface to one fixed plane captured at the stroke start (`Dab.plane`), so a long stroke stays on one plane instead of following the curve | — |
+| Trim outer | `trim-outer` | Cuts peaks above the tangent plane through the brush (same half-space cut as Trim, tuned as an explicit outer trim) | — |
+| Trim inner | `trim-inner` | Fills valleys below the tangent plane through the brush (inner trim: the solid grows up to the plane) | — |
+| Clip curve | `clip-curve` | Cuts the solid along the plane fitted to the stroke path (Newell normal): the dabs keep the side on the stroke's normal side; negative strength keeps the other side. The cut propagates to higher multires levels and is one undo step | Keeps the other side |
+| Flatten by plane | `flatten-plane` | Pulls both sides to the exact tangent plane through the brush centre with no averaged offset | — |
 
-Clay, Trim and Polish are new in v1.2.0. Trim is a dynamic trim (Tangent-plane cuts, like TrimDynamic); Polish trims and relaxes (like hPolish) and is the brush to use on hard creases. Exact formulas are in `crates/gouge-core/src/brush.rs` (`compute_block`) and in [SPEC.md](SPEC.md).
+Clay, Trim and Polish are new in v1.2.0. The six hard-surface brushes are new in v1.5.0: Planar captures its plane from the first dab of the stroke, Clip curve has no dabs (it clips the volume once per stroke from the sampled path points, which need at least three non-collinear points) and does not record a dab list in the history entry.
+
+### Hard-surface brushes in the editor, CLI and MCP
+
+- Editor: all 17 brushes sit in the left brush rail (Octicons only: `sparkle`, `tab`, `zoom-out`, `zoom-in`, `split-view`, `square` for the six new brushes) with real tooltips, and the Sculpt tab shows the brush hint. The rail fits at 900 px.
+- CLI: `gouge brush PATH --brush hpolish|planar|trim-outer|trim-inner|clip-curve|flatten-plane --points "x,y,z;..." --radius R --strength S`; the `brush` batch step takes the same brush names. JSON output reports `dabs` (0 for `clip-curve`), `blocks_changed`, `ms` and `undo_depth`.
+- MCP: `apply_stroke` and `apply_stroke_spec` accept the new names; `list_brushes` lists all 17. Each stroke is one undo step.
+- `clip-curve` with fewer than three usable points fails with an error and leaves the document unchanged. Planar's captured plane lives in the stroke session only; the stored stroke entry keeps the dabs, so undo and redo replay the same plane.
+
+### Deformers (v1.5.0)
+
+Non-destructive **bend**, **twist**, **taper** and **squash** modifiers live per subtool (`SubTool.deformers`, saved in `.gouge` format v9). Each has a kind, an axis (`x`, `y`, `z`) and a strength in -1..=1 (0 is the identity), defined around the volume bounds (`DeformFrame` from the bounds, `gouge_mesh::deform_frame`). `gouge_core::deform::deform_point` maps a world point forward; `inverse_deform_point` maps it back (the bend inverse is closed form, with a small-angle series below 0.001). Deformers apply in list order to the extracted mesh (`gouge_mesh::deform_mesh`) in the viewport, exports, renders, CLI `info` and MCP `triangles`; the stored field is untouched until bake. Undo and redo cover add, set, remove, clear and bake as `Entry::Deformers` and a subtool snapshot. Bake resamples the active level at inverse-mapped grid points, clears the list and drops higher multires levels (undo restores both). Editor: **Deform** tab; CLI `gouge deform`; MCP `add_deformer`, `set_deformer`, `remove_deformer`, `list_deformers`, `bake_deformers`; batch `deform`.
+
+### Shell extraction and the thickness check (v1.5.0)
+
+`SculptDoc::extract_shell` builds a new subtool from the selected region of the active level (cells whose protection mask is above zero, or with polypaint, or either): the selected surface cells keep the original outer surface and get a back surface `thickness` world units below it, smoothed by `smooth` Laplacian passes (0 to 4) at the region wall. The new subtool becomes active; undo removes it. `SculptDoc::thickness_check` samples surface cells, marches inward along the gradient normal up to `min_thickness`, and reports surface cells, thin cells and percent, thin cells that are also concave (cavity curvature above `cavity_threshold`), minimum and mean measured thickness, and connected thin regions (largest first, up to `max_regions`); with `mark` it writes the thin surface cells into the protection mask as one undo step. Editor: **Shell** tab; CLI `gouge extract-shell`, `gouge thickness-check`; MCP `extract_shell`, `thickness_check`; batch `extract_shell`, `thickness_check`. The thickness check is a single-ray estimate along the normal with bisection at the exit, so thin walls below one voxel read as 0 at low resolution. Trim is a dynamic trim (Tangent-plane cuts, like TrimDynamic); Polish trims and relaxes (like hPolish) and is the brush to use on hard creases. Exact formulas are in `crates/gouge-core/src/brush.rs` (`compute_block`) and in [SPEC.md](SPEC.md).
 
 ## Falloff and the curve editor
 
@@ -36,7 +57,7 @@ The curve is baked into `CURVE_SAMPLES = 33` samples over `t` in [0, 1] and eval
 
 ### Editor
 
-The **Falloff** row in the Sculpt tab always shows five buttons: **Smooth**, **Linear**, **Dome**, **Sharp**, **Curve**. Choosing **Curve** opens the curve editor below the row: a 78 px graph with the weight curve filled in the accent colour, its control points (drag to move within the graph, click empty space to add a point, double-click a point to remove it), and a line with the point count and hints. Picking any preset resets the curve to that preset's 5-point shape so the curve editor always starts from something useful. The Sculpt tab still fits at 1440 x 900; the curve editor appears only when **Curve** is selected. Real Lucide icons are used for the three new brushes in the left brush rail (11 buttons total).
+The **Falloff** row in the Sculpt tab always shows five buttons: **Smooth**, **Linear**, **Dome**, **Sharp**, **Curve**. Choosing **Curve** opens the curve editor below the row: a 78 px graph with the weight curve filled in the accent colour, its control points (drag to move within the graph, click empty space to add a point, double-click a point to remove it), and a line with the point count and hints. Picking any preset resets the curve to that preset's 5-point shape so the curve editor always starts from something useful. The Sculpt tab still fits at 1440 x 900; the curve editor appears only when **Curve** is selected. Octicon icons are used in the left brush rail (17 buttons in v1.5.0).
 
 ### CLI and batch
 
@@ -48,12 +69,12 @@ gouge brush head.gouge --brush clay --points "0.1,0.2,0.45;0.2,0.25,0.42" \
 gouge brush head.gouge --brush trim --points "0.1,0.2,0.45" --radius 0.1 --strength 1
 ```
 
-- `brush --brush draw|inflate|smooth|flatten|clay|trim|polish|pinch|grab|mask|unmask`
+- `brush --brush draw|inflate|smooth|flatten|clay|trim|polish|pinch|grab|mask|unmask|hpolish|planar|trim-outer|trim-inner|clip-curve|flatten-plane`
 - `--falloff smooth|linear|dome|sharp|curve`
 - `--falloff-curve "x:y,x:y,..."` (required when `--falloff curve`)
 - Stroke spec JSON: `"falloff": "curve"`, `"falloff_curve": [[0, 1], [0.3, 0.8], [1, 0]]` (an array of `[x, y]` pairs; a `"x:y,x:y"` string is also accepted).
 - Batch steps accept the same fields on `brush`.
-- MCP: `apply_stroke` and `apply_stroke_spec` take `falloff: "curve"` and `falloff_curve: [[x, y], ...]`; `list_brushes` lists all 11 brushes with their hints.
+- MCP: `apply_stroke` and `apply_stroke_spec` take `falloff: "curve"` and `falloff_curve: [[x, y], ...]`; `list_brushes` lists all 17 brushes with their hints.
 
 ## Measured (v1.2.0, AMD Ryzen 7 3800X, 2 vCPUs, 3.9 GiB, llvmpipe)
 
