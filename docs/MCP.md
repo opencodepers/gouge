@@ -301,6 +301,22 @@ All mutating tools autosave when the document has a path, are undoable where the
 - `export_mesh` adds `uvs` (default true) and returns `uvs` plus an optional `warning`; see above.
 - **63 tools in total**; server version `1.3.0`. See [CLI.md](CLI.md) for the matching commands and [BAKING.md](BAKING.md) for the map definitions.
 
+### v1.4.0 tools (curves, dynamic topology, mask maps, material preview)
+
+- `add_curve {points, closed?, brush?, radius?, strength?, falloff?, spacing?, samples?, name?, apply?}`: add a surface spline curve on the active subtool. `points` is `[[x, y, z], ...]` (2 to 64) or the text form `"x,y,z;x,y,z"`. Automatic Catmull-Rom tangents until handles are set with `edit_curve`. With `apply: true` the curve is sculpted along at once as one undo step. Returns `curve` (the summary below), `undo_depth` and, with `apply`, `stroke` (statistics including `dyn_topo_steps`, `dyn_topo_res`).
+- `edit_curve {index, point?, pos?, in_handle?, out_handle?, add_point?, remove_point?, closed?, name?, brush?, radius?, strength?, falloff?, spacing?, samples?}`: move a control point (`point` + `pos`), set tangent handles relative to the point (`[0, 0, 0]` restores the automatic tangent), insert a point (`add_point: [index, [x, y, z]]`), remove a point (`remove_point`), open or close the curve, or change its brush settings. Undoable. Returns `curve` and `undo_depth`.
+- `apply_curve {index}`: sample the spline, snap every sample to the surface and apply the curve's brush along the whole path as one undo step (with document symmetry). With dynamic topology on, the active level refines in place first when needed. Returns `curve`, `stroke` (with `dyn_topo_steps`, `dyn_topo_res`) and `undo_depth`.
+- `list_curves {}`: `curves` (index, name, points, closed, brush, radius, strength, falloff, spacing, samples, sample_points, length), `count`.
+- `remove_curve {index}`: remove a curve; returns `removed`, `curves`, `count`, `undo_depth`.
+- `set_dynamic_topology {enable?, disable?, min_radius_voxels?, max_res?, max_steps?}`: turn dynamic topology on or off and set its limits. A stroke whose brush radius covers fewer than `min_radius_voxels` voxels (1.5..32, default 4) refines the active level in place before the first dab: twice the resolution per step, up to `max_steps` (1..4, default 2) steps and `max_res` voxels per unit (16..8192, default 1024). Sculpt layers of the active level are resampled and kept; higher levels are removed like a remesh (undo restores). Returns the state: `enabled`, `min_radius_voxels`, `max_res`, `max_steps`, `res`, `level`, `level_count`, `undo_depth`.
+- `refine_topology {}`: refine the active level in place once (keeps its layers). Returns `refined_res`, `res`, `level_count`, `undo_depth`.
+- `export_mask_map {out, res?}`: write `out/mask.png` (8-bit grey, square, `res` 16..4096, default 1024; 255 = masked) through the saved UV layout. Deterministic. Needs a current UV layout (`unwrap_uv` first). Returns `file`, `resolution`, `bytes`, `masked_cells`, `mask_blocks`, `ms`.
+- `import_mask_map {png}`: import an 8-bit grey or RGB PNG (red channel; 255 = masked, 0 = free) through the saved UV layout into the mask of the active level as one undo step. Each texel sets the nearest grid cell to its surface point; masked cells grow through the grid band around the surface. Returns `cells`, `protected_cells`, `mask_blocks`, `ms`, `undo_depth`.
+- `apply_stroke`, `apply_stroke_spec`, `add_curve` and `apply_curve` honour dynamic topology: stroke statistics add `dyn_topo_steps` and `dyn_topo_res`.
+- `render_viewport` adds `preview` (default false), `cavity` (0..1, default 0.7) and `curvature` (0..1, default 0.6): the material preview shades with mesh-derived cavity and curvature.
+- `sculpt_info` adds `curve_count` and `dynamic_topology` (`enabled`, `min_radius_voxels`, `max_res`, `max_steps`).
+- **72 tools in total**; server version `1.4.0`.
+
 ### Blockout tools (v0.6.0)
 
 #### `blockout`

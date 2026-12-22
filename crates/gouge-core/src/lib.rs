@@ -7,6 +7,7 @@
 pub mod bake;
 pub mod blockout;
 pub mod brush;
+pub mod curve;
 pub mod doc;
 pub mod fileio;
 pub mod imageio;
@@ -28,10 +29,15 @@ pub use blockout::{
     tight_solid_bounds, BlockoutImage, BlockoutInfo, PROMPT_PRESETS,
 };
 pub use brush::{BrushKind, BrushParams, Falloff, FalloffCurve, Symmetry};
+pub use curve::{
+    polyline_length, sample_curve, CurveEdit, CurveInfo, CurvePoint, SplineCurve,
+    CURVE_DEFAULT_SAMPLES, CURVE_MAX_POINTS, CURVE_MAX_SAMPLES, CURVE_MIN_POINTS,
+    CURVE_MIN_SAMPLES,
+};
 pub use doc::{
-    union_volumes, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats, MergeStats,
-    RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession, StrokeSpec, StrokeStats,
-    SubTool, SubToolInfo, SubdivideStats, SubtoolsInfo, MM_PER_UNIT,
+    union_volumes, DynamicTopology, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats,
+    MergeStats, RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession, StrokeSpec,
+    StrokeStats, SubTool, SubToolInfo, SubdivideStats, SubtoolsInfo, MM_PER_UNIT,
 };
 pub use fileio::{load_doc, save_doc};
 pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};

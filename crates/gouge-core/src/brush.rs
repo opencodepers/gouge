@@ -660,7 +660,10 @@ fn compute_block(
                 let t = d / radius;
                 let fall = dab.weight(t);
                 if dab.kind == BrushKind::Grab {
-                    let mask = vol.mask_at(p) as f32 / 255.0;
+                    // Mask-aware deformation: the pull blends by a soft protection field
+                    // (mask blurred over one ring), so the mask edge stretches smoothly and
+                    // the interior of a masked area stays pinned.
+                    let mask = soft_mask(vol, p);
                     let w = fall * dab.strength * (1.0 - mask);
                     if w <= 0.0 {
                         arr[i] = f_old;
@@ -674,13 +677,18 @@ fn compute_block(
                 let w = fall * dab.strength * (1.0 - mask);
                 let f_new = match dab.kind {
                     BrushKind::Draw => {
-                        if mask > 0.6 {
+                        let ball_r = radius * (0.30 + 0.35 * dab.strength.clamp(0.0, 1.0));
+                        let d_ball = d - ball_r;
+                        let k = 0.2 * radius;
+                        // Mask-aware: partially masked cells get a proportional share of the
+                        // deposit instead of a hard cutoff.
+                        let built = crate::volume::smooth_min(f_old, d_ball, k);
+                        if mask <= 0.0 {
+                            built
+                        } else if mask >= 1.0 {
                             f_old
                         } else {
-                            let ball_r = radius * (0.30 + 0.35 * dab.strength.clamp(0.0, 1.0));
-                            let d_ball = d - ball_r;
-                            let k = 0.2 * radius;
-                            crate::volume::smooth_min(f_old, d_ball, k)
+                            f_old + (built - f_old) * (1.0 - mask)
                         }
                     }
                     BrushKind::Inflate => {
@@ -747,6 +755,10 @@ fn compute_block(
                     BrushKind::Pinch => {
                         let v = center - pv;
                         let vt = v - dab.normal * v.dot(dab.normal);
+                        // Mask-aware deformation: soft protection field blends the pinch
+                        // across the mask edge.
+                        let m_soft = soft_mask(vol, p);
+                        let w = fall * dab.strength * (1.0 - m_soft);
                         let shift = vt * (w * 0.5).clamp(0.0, 0.75);
                         old.trilinear(pv + shift).clamp(-BAND, BAND)
                     }
@@ -757,6 +769,23 @@ fn compute_block(
         }
     }
     arr
+}
+
+/// Mask-aware protection at grid point `p`: the average of the stored mask over the point and
+/// its six axis neighbours (0 = free, 1 = fully protected). Blurring the protection over one
+/// ring lets deforming brushes blend the pull smoothly across a mask edge while the interior
+/// of a masked area stays pinned.
+#[inline]
+fn soft_mask(vol: &Volume, p: [i32; 3]) -> f32 {
+    let mut sum = vol.mask_at(p) as u32;
+    for a in 0..3 {
+        for s in [-1i32, 1] {
+            let mut q = p;
+            q[a] += s;
+            sum += vol.mask_at(q) as u32;
+        }
+    }
+    sum as f32 / (7.0 * 255.0)
 }
 
 fn apply_mask_dab(ctx: &mut EditCtx<'_>, dab: &Dab, radius: f32, center: Vec3) {

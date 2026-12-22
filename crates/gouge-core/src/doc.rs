@@ -11,6 +11,7 @@ use crate::brush::{
     apply_dab, surface_normal, BrushKind, BrushParams, Dab, EditCtx, Falloff, FalloffCurve,
     Symmetry,
 };
+use crate::curve::SplineCurve;
 use crate::remesh::{
     carry_attributes, fill_small_holes, propagate_delta, propagate_delta_changed,
     resample_volume_opts,
@@ -105,6 +106,54 @@ pub struct StrokeStats {
     pub blocks_changed: usize,
     pub triangles_before: Option<usize>,
     pub triangles_after: Option<usize>,
+    /// Number of dynamic topology refinement steps done for this stroke (0 = none).
+    #[serde(default)]
+    pub dyn_topo_steps: u32,
+    /// Active resolution after dynamic topology refinement, when `dyn_topo_steps` > 0.
+    #[serde(default)]
+    pub dyn_topo_res: Option<f32>,
+}
+
+/// Dynamic topology settings: automatic in-place refinement of the active level when a brush
+/// is finer than the voxel grid. Layers of the active level are kept (resampled).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DynamicTopology {
+    /// Off by default. When on, a stroke whose radius covers fewer than `min_radius_voxels`
+    /// voxels refines the active level in place before the first dab.
+    pub enabled: bool,
+    /// Required voxels across the brush radius (1.5 to 32, default 4).
+    pub min_radius_voxels: f32,
+    /// Highest resolution a stroke may refine to, in voxels per world unit (default 1024).
+    pub max_res: f32,
+    /// Largest number of refinement steps (each doubles the resolution) per stroke (1 to 4).
+    pub max_steps: u32,
+}
+
+impl Default for DynamicTopology {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_radius_voxels: 4.0,
+            max_res: 1024.0,
+            max_steps: 3,
+        }
+    }
+}
+
+impl DynamicTopology {
+    /// Check the ranges of every field.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.min_radius_voxels.is_finite() && (1.5..=32.0).contains(&self.min_radius_voxels)) {
+            return Err("min_radius_voxels must be between 1.5 and 32".to_owned());
+        }
+        if !(self.max_res.is_finite() && (16.0..=MAX_LEVEL_RES).contains(&self.max_res)) {
+            return Err(format!("max_res must be between 16 and {MAX_LEVEL_RES}"));
+        }
+        if !(1..=4).contains(&self.max_steps) {
+            return Err("max_steps must be between 1 and 4".to_owned());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -271,6 +320,8 @@ pub struct SubTool {
     pub active_layer: Option<usize>,
     /// UV layout of this subtool's active-level mesh, saved in the project (format v7).
     pub uv: Option<UvLayout>,
+    /// Surface curves of this subtool (saved in format v8).
+    pub curves: Vec<SplineCurve>,
     /// For each level with layers: the base field with every layer contribution removed.
     /// Evaluated level = `clamp(base + sum(effective * delta))`, so strength, mute, add,
     /// remove and bake re-evaluate from the exact base and never accumulate clamp errors.
@@ -342,6 +393,8 @@ enum LevelAction {
     Subdivide,
     DeleteHigher,
     DeleteLower,
+    /// Dynamic topology: active level refined in place to twice its resolution.
+    Refine,
 }
 
 #[derive(Clone)]
@@ -407,6 +460,13 @@ enum Entry {
         before: Option<UvLayout>,
         after: Option<UvLayout>,
     },
+    /// Curves of a subtool changed (add, edit or remove).
+    Curves {
+        label: String,
+        subtool: usize,
+        before: Vec<SplineCurve>,
+        after: Vec<SplineCurve>,
+    },
     /// Subtool list changed: add, duplicate, remove, split, merge or geometry replace.
     Subtools {
         label: String,
@@ -428,6 +488,7 @@ impl Entry {
             Entry::Subtools { label, .. } => label,
             Entry::Layers { label, .. } => label,
             Entry::Uv { label, .. } => label,
+            Entry::Curves { label, .. } => label,
         }
     }
 
@@ -478,6 +539,9 @@ impl Entry {
                     + after_layers.iter().map(Layer::memory_bytes).sum::<usize>()
                     + before_volume.stats().memory_bytes
                     + after_volume.stats().memory_bytes
+            }
+            Entry::Curves { before, after, .. } => {
+                (before.len() + after.len()) * (std::mem::size_of::<SplineCurve>() + 64)
             }
         }
     }
@@ -541,6 +605,7 @@ pub struct StrokeSession {
     applied: usize,
     before_blocks: BTreeMap<BCoord, Block>,
     before_masks: BTreeMap<BCoord, Option<Box<[u8; BLOCK_POINTS]>>>,
+    refine_steps: u32,
 }
 
 impl StrokeSession {
@@ -573,6 +638,8 @@ pub struct SculptDoc {
     pub symmetry_z: bool,
     /// Radial symmetry copies around the Y axis (1 = off, 2 to 32).
     pub radial: u32,
+    /// Dynamic topology settings (automatic in-place refinement during strokes).
+    dyn_topo: DynamicTopology,
     /// Multires stack: `levels[0]` is the base field, each next level doubles the resolution.
     levels: Vec<Volume>,
     active_level: usize,
@@ -594,6 +661,7 @@ impl SculptDoc {
             symmetry_y: false,
             symmetry_z: false,
             radial: 1,
+            dyn_topo: DynamicTopology::default(),
             subtools: vec![SubTool {
                 name: "base".to_owned(),
                 levels: Vec::new(),
@@ -603,6 +671,7 @@ impl SculptDoc {
                 layers: Vec::new(),
                 active_layer: None,
                 uv: None,
+                curves: Vec::new(),
                 layer_bases: BTreeMap::new(),
             }],
             levels: vec![volume.clone()],
@@ -634,6 +703,7 @@ impl SculptDoc {
             symmetry_y: false,
             symmetry_z: false,
             radial: 1,
+            dyn_topo: DynamicTopology::default(),
             subtools: vec![SubTool {
                 name: doc_name,
                 levels: Vec::new(),
@@ -643,6 +713,7 @@ impl SculptDoc {
                 layers: Vec::new(),
                 active_layer: None,
                 uv: None,
+                curves: Vec::new(),
                 layer_bases: BTreeMap::new(),
             }],
             levels,
@@ -721,6 +792,7 @@ impl SculptDoc {
             symmetry_y: false,
             symmetry_z: false,
             radial: 1,
+            dyn_topo: DynamicTopology::default(),
             levels,
             active_level,
             subtools,
@@ -1053,6 +1125,155 @@ impl SculptDoc {
         Ok(self.levels_info())
     }
 
+    /// Dynamic topology settings of the document.
+    pub fn dynamic_topology(&self) -> &DynamicTopology {
+        &self.dyn_topo
+    }
+
+    /// Replace the dynamic topology settings. Not undoable (a setting, not a sculpt edit).
+    pub fn set_dynamic_topology(
+        &mut self,
+        opts: DynamicTopology,
+    ) -> Result<DynamicTopology, String> {
+        opts.validate()?;
+        self.dyn_topo = opts.clone();
+        Ok(opts)
+    }
+
+    /// Dynamic topology: refine the active level in place to twice its resolution.
+    ///
+    /// The evaluated field is resampled onto the finer grid, the sculpt layers of the active
+    /// level keep their deltas (resampled onto the same finer grid, so layers stay editable
+    /// and re-evaluable), and higher multires levels are removed like a remesh. The active
+    /// level stays at the same stack index. Undoable: one step restores the coarser level, its
+    /// layers and the removed higher levels. Returns the new resolution.
+    pub fn refine_active_level(&mut self) -> Result<f32, String> {
+        let level = self.active_level;
+        let before_levels = self.levels.clone();
+        let before_active = self.active_level;
+        let (before_layers, before_active_layer) = {
+            let st = &self.subtools[self.active_subtool];
+            (st.layers.clone(), st.active_layer)
+        };
+        let memory: usize = before_levels[level..]
+            .iter()
+            .map(|v| v.stats().memory_bytes)
+            .sum();
+        let new_res = self.refine_in_place(level)?;
+        self.push_entry(Entry::Levels {
+            label: format!("dynamic topology refine -> res {new_res}"),
+            subtool: self.active_subtool,
+            before_levels,
+            before_active,
+            before_layers,
+            before_active_layer,
+            action: LevelAction::Refine,
+            memory,
+        });
+        self.total_steps += 1;
+        Ok(new_res)
+    }
+
+    /// In-place refinement body shared by `refine_active_level` and its redo path.
+    fn refine_in_place(&mut self, level: usize) -> Result<f32, String> {
+        let old = self.levels[level].clone();
+        let new_res = old.res * 2.0;
+        if new_res > MAX_LEVEL_RES {
+            return Err(format!(
+                "cannot refine: next resolution {new_res} exceeds the {MAX_LEVEL_RES} voxels/unit limit"
+            ));
+        }
+        let mut new_vol = resample_volume(&old, new_res);
+        // Keep masks, polygroups and polypaint on the refined grid.
+        carry_attributes(&old, &mut new_vol);
+        let scale = old.res / new_res;
+        let new_deltas: Vec<(usize, BTreeMap<BCoord, [f32; BLOCK_POINTS]>)> = {
+            let st = &self.subtools[self.active_subtool];
+            st.layers
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.level == level)
+                .map(|(i, l)| (i, resample_delta_blocks(&l.deltas, &old, &new_vol, scale)))
+                .collect()
+        };
+        {
+            let st = &mut self.subtools[self.active_subtool];
+            let old_active = st.active_layer;
+            let mut map = vec![None; st.layers.len()];
+            let mut kept = Vec::new();
+            for (i, layer) in st.layers.drain(..).enumerate() {
+                if layer.level <= level {
+                    map[i] = Some(kept.len());
+                    kept.push(layer);
+                }
+            }
+            st.layers = kept;
+            st.active_layer = old_active.and_then(|a| map.get(a).copied().flatten());
+            for (i, deltas) in new_deltas {
+                if let Some(slot) = map[i] {
+                    st.layers[slot].deltas = deltas;
+                }
+            }
+            st.layer_bases.retain(|&l, _| l < level);
+        }
+        self.levels.truncate(level + 1);
+        self.levels[level] = new_vol;
+        self.active_level = level;
+        self.volume = self.levels[level].clone();
+        self.refresh_layer_base(level);
+        Ok(new_res)
+    }
+
+    /// Dynamic topology hook: before a stroke, refine the active level while the brush radius
+    /// covers fewer than `min_radius_voxels` voxels. Mask brushes do not refine. Returns the
+    /// number of refinement steps (each doubles the resolution).
+    pub fn prepare_dynamic_topology(&mut self, params: &BrushParams) -> Result<u32, String> {
+        let opts = self.dyn_topo.clone();
+        if !opts.enabled || matches!(params.kind, BrushKind::Mask | BrushKind::Unmask) {
+            return Ok(0);
+        }
+        let limit = opts.max_res.min(MAX_LEVEL_RES);
+        let mut steps = 0u32;
+        while steps < opts.max_steps {
+            let res = self.volume.res;
+            if params.radius * res >= opts.min_radius_voxels {
+                break;
+            }
+            if res * 2.0 > limit + 1e-6 {
+                break;
+            }
+            self.refine_active_level()?;
+            steps += 1;
+        }
+        Ok(steps)
+    }
+
+    /// Borrow the active subtool for read (used by the curve and mask helpers).
+    pub(crate) fn active_subtool_ref(&self) -> &SubTool {
+        &self.subtools[self.active_subtool]
+    }
+
+    /// Borrow the active subtool for writes (used by the curve helpers).
+    pub(crate) fn active_subtool_mut(&mut self) -> &mut SubTool {
+        &mut self.subtools[self.active_subtool]
+    }
+
+    /// Push one undoable curve-list change on the active subtool (used by curve.rs).
+    pub(crate) fn push_curve_entry(
+        &mut self,
+        label: &str,
+        before: Vec<SplineCurve>,
+        after: Vec<SplineCurve>,
+    ) {
+        self.push_entry(Entry::Curves {
+            label: label.to_owned(),
+            subtool: self.active_subtool,
+            before,
+            after,
+        });
+        self.total_steps += 1;
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -1232,6 +1453,11 @@ impl SculptDoc {
             } => {
                 self.subtools[*subtool].uv = before.clone();
             }
+            Entry::Curves {
+                subtool, before, ..
+            } => {
+                self.subtools[*subtool].curves = before.clone();
+            }
             Entry::Subtools {
                 before,
                 before_active,
@@ -1327,6 +1553,12 @@ impl SculptDoc {
                     LevelAction::DeleteLower => {
                         self.cut_lower_levels(*before_active);
                     }
+                    LevelAction::Refine => {
+                        let lvl = (*before_active).min(self.levels.len() - 1);
+                        let _ = self.refine_in_place(lvl);
+                        self.active_level = lvl;
+                        self.sync_active();
+                    }
                 }
             }
             Entry::Snapshots {
@@ -1343,6 +1575,9 @@ impl SculptDoc {
             }
             Entry::Uv { subtool, after, .. } => {
                 self.subtools[*subtool].uv = after.clone();
+            }
+            Entry::Curves { subtool, after, .. } => {
+                self.subtools[*subtool].curves = after.clone();
             }
             Entry::Subtools {
                 after,
@@ -1379,7 +1614,8 @@ impl SculptDoc {
         self.volume.snap_world(p).unwrap_or(p)
     }
 
-    /// Apply one stroke as a single undo step.
+    /// Apply one stroke as a single undo step. With dynamic topology on, the active level is
+    /// refined in place first when the brush radius is finer than the voxel grid.
     pub fn apply_stroke(
         &mut self,
         params: &BrushParams,
@@ -1390,12 +1626,15 @@ impl SculptDoc {
         Ok(self.finish_stroke(session, points))
     }
 
-    /// Start an interactive stroke. Snapshots the base volume and generates the first dabs.
+    /// Start an interactive stroke. With dynamic topology on, the active level is refined in
+    /// place first when the brush radius is finer than the voxel grid. Snapshots the base
+    /// volume and generates the first dabs.
     pub fn begin_stroke(
-        &self,
+        &mut self,
         params: &BrushParams,
         points: &[Vec3],
     ) -> Result<StrokeSession, String> {
+        let refine_steps = self.prepare_dynamic_topology(params)?;
         let dabs = stroke_preview_dabs(&self.volume, params, points)?;
         Ok(StrokeSession {
             label: params.kind.name().to_owned(),
@@ -1406,6 +1645,7 @@ impl SculptDoc {
             applied: 0,
             before_blocks: BTreeMap::new(),
             before_masks: BTreeMap::new(),
+            refine_steps,
         })
     }
 
@@ -1572,6 +1812,12 @@ impl SculptDoc {
             blocks_changed: changed,
             triangles_before: None,
             triangles_after: None,
+            dyn_topo_steps: session.refine_steps,
+            dyn_topo_res: if session.refine_steps > 0 {
+                Some(self.volume.res)
+            } else {
+                None
+            },
         }
     }
 
@@ -1840,6 +2086,7 @@ impl SculptDoc {
             layers: Vec::new(),
             active_layer: None,
             uv: None,
+            curves: Vec::new(),
             layer_bases: BTreeMap::new(),
         });
         let idx = self.subtools.len() - 1;
@@ -1866,6 +2113,7 @@ impl SculptDoc {
             layers: src.layers.clone(),
             active_layer: src.active_layer,
             uv: src.uv.clone(),
+            curves: src.curves.clone(),
             layer_bases: src.layer_bases.clone(),
         };
         let memory: usize = copy.levels.iter().map(|v| v.stats().memory_bytes).sum();
@@ -2066,6 +2314,7 @@ impl SculptDoc {
             layers: Vec::new(),
             active_layer: None,
             uv: None,
+            curves: Vec::new(),
             layer_bases: BTreeMap::new(),
         });
         self.load_active(active);
@@ -3107,6 +3356,49 @@ impl SculptDoc {
         Ok(self.commit_mask_change(label, before, after_snap, new_vol))
     }
 
+    /// Paint mask values into grid cells of the active level (used by painted mask import).
+    /// Each entry sets one grid cell to `0..=255`; cells set to 0 are cleared. Undoable.
+    pub fn paint_mask_cells(&mut self, cells: &[([i32; 3], u8)]) -> Result<MaskStats, String> {
+        if cells.is_empty() {
+            return Err("no mask cells to import".to_owned());
+        }
+        let level = self.active_level;
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut new_vol = self.levels[level].clone();
+        let mut changed: std::collections::BTreeSet<BCoord> = std::collections::BTreeSet::new();
+        for &(p, val) in cells {
+            let b = crate::volume::block_of(p);
+            let l = crate::volume::local_of(p);
+            let idx = li(l[0], l[1], l[2]);
+            let old = new_vol.mask_block_at(b);
+            let mut arr = match &old {
+                Some(m) => **m,
+                None => {
+                    if val == 0 {
+                        continue;
+                    }
+                    [0u8; BLOCK_POINTS]
+                }
+            };
+            if arr[idx] == val {
+                continue;
+            }
+            arr[idx] = val;
+            changed.insert(b);
+            if arr.iter().all(|&v| v == 0) {
+                new_vol.set_mask_block(b, None);
+            } else {
+                new_vol.set_mask_block(b, Some(Box::new(arr)));
+            }
+        }
+        for &b in &changed {
+            before.masks.push((b, self.levels[level].mask_block_at(b)));
+            after.masks.push((b, new_vol.mask_block_at(b)));
+        }
+        Ok(self.commit_mask_change("import mask", before, after, new_vol))
+    }
+
     /// Remove every mask block on the active level. Undoable.
     pub fn clear_mask(&mut self) -> Result<MaskStats, String> {
         let vol = self.levels[self.active_level].clone();
@@ -3567,6 +3859,76 @@ pub fn smooth_volume(old: &Volume) -> Volume {
     let mut out = old.clone();
     for (b, arr) in results {
         out.put_block(b, arr);
+    }
+    out
+}
+
+/// Trilinear sample of a sparse layer delta field at an old-grid point. Points outside the
+/// stored delta blocks are zero.
+fn delta_sample(deltas: &BTreeMap<BCoord, [f32; BLOCK_POINTS]>, g: Vec3) -> f32 {
+    let x0 = g.x.floor();
+    let y0 = g.y.floor();
+    let z0 = g.z.floor();
+    let fx = g.x - x0;
+    let fy = g.y - y0;
+    let fz = g.z - z0;
+    let (xi, yi, zi) = (x0 as i32, y0 as i32, z0 as i32);
+    let mut c = [0.0f32; 8];
+    for dz in 0..2 {
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let q = [xi + dx, yi + dy, zi + dz];
+                let b = crate::volume::block_of(q);
+                let l = crate::volume::local_of(q);
+                c[(dx + 2 * (dy + 2 * dz)) as usize] =
+                    deltas.get(&b).map_or(0.0, |d| d[li(l[0], l[1], l[2])]);
+            }
+        }
+    }
+    let c00 = c[0] + (c[1] - c[0]) * fx;
+    let c10 = c[2] + (c[3] - c[2]) * fx;
+    let c01 = c[4] + (c[5] - c[4]) * fx;
+    let c11 = c[6] + (c[7] - c[6]) * fx;
+    let c0 = c00 + (c10 - c00) * fy;
+    let c1 = c01 + (c11 - c01) * fy;
+    c0 + (c1 - c0) * fz
+}
+
+/// Resample sparse layer deltas (field offsets in old voxel units) onto a finer grid. The
+/// delta field is trilinearly interpolated at the new grid points; offsets are converted to
+/// new voxel units (`value / scale`, where `scale = old_res / new_res`). Blocks with no
+/// non-zero sample are omitted.
+fn resample_delta_blocks(
+    deltas: &BTreeMap<BCoord, [f32; BLOCK_POINTS]>,
+    old: &Volume,
+    new_vol: &Volume,
+    scale: f32,
+) -> BTreeMap<BCoord, [f32; BLOCK_POINTS]> {
+    let mut out = BTreeMap::new();
+    if deltas.is_empty() {
+        return out;
+    }
+    for b in new_vol.active_coords() {
+        let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+        let mut arr = [0.0f32; BLOCK_POINTS];
+        let mut any = false;
+        for lx in 0..9 {
+            for ly in 0..9 {
+                for lz in 0..9 {
+                    let p = [base[0] + lx, base[1] + ly, base[2] + lz];
+                    let w = new_vol.grid_to_world(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32));
+                    let g = old.world_to_grid(w);
+                    let v = delta_sample(deltas, g) / scale;
+                    if v != 0.0 {
+                        any = true;
+                        arr[li(lx, ly, lz)] = v;
+                    }
+                }
+            }
+        }
+        if any {
+            out.insert(b, arr);
+        }
     }
     out
 }

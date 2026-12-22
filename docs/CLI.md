@@ -691,6 +691,78 @@ gouge bake head.gouge --out world_maps --res 1024 --view front --maps normal,ao,
 
 `--theme dark|light` selects the Primer light or dark palette. `--unwrap` runs a real unwrap on the loaded document before the screenshot (UV tab screenshots). `--tab uv` opens the new UV tab. The existing `--tab paint`, `subtools`, `export`, `sculpt`, `--view`, `--curve` and `--bake DIR` flags work as before. See [BRAND.md](BRAND.md) for the Primer tokens.
 
+## v1.4.0 curves, dynamic topology, mask maps and material preview
+
+### `gouge curve <PATH> [options]` and `gouge curve --list <PATH> [--json]`
+
+Adds, lists, edits, applies and removes surface spline curves of the active subtool. A curve is a cubic Hermite spline through 2 to 64 world-space control points, closed or open; each point has automatic Catmull-Rom tangents until a handle is set.
+
+| Option | Meaning |
+| --- | --- |
+| `--points "x,y,z;x,y,z"` | Control points of a new curve (2 to 64) |
+| `--closed [true\|false]` | Join the last point to the first |
+| `--brush BRUSH` | Brush used when sculpting along the curve: draw, inflate, smooth, flatten, clay, trim, polish, pinch or grab (default draw) |
+| `--radius F` | Brush radius in world units (default 0.1) |
+| `--strength F` | Brush strength, -1 to 1 (default 0.5) |
+| `--falloff F` | smooth, linear, dome, sharp or curve (default smooth) |
+| `--spacing F` | Dab spacing as a fraction of the radius (default 0.25) |
+| `--samples N` | Samples per segment between two control points, 1 to 64 (default 12) |
+| `--name NAME` | Curve name |
+| `--apply [INDEX]` | Sculpt along a curve: with `--points` and no value, applies the curve just added; with a number, applies the stored curve at that index |
+| `--list` | List the curves: index, name, points, closed, brush, length, sample count |
+| `--edit INDEX` | Edit the curve at this index (combine with the flags below) |
+| `--point I`, `--pos "x,y,z"`, `--in "dx,dy,dz"`, `--out "dx,dy,dz"` | Move a control point or set its in/out handle relative to the point position (`0,0,0` restores the automatic tangent) |
+| `--add-point "INDEX:x,y,z"` | Insert a control point before INDEX (append when INDEX is past the end) |
+| `--remove-point I` | Remove a control point (at least two remain) |
+| `--remove INDEX` | Remove the curve at this index |
+
+JSON: adding returns `curve` (`index`, `name`, `points`, point coordinates, `closed`, `brush`, `radius`, `strength`, `falloff`, `spacing`, `samples`, `sample_points`, `length`), `saved_bytes`, `undo_depth`, `path` and, with `--apply`, `stroke`. `--edit` returns `curve`, `saved_bytes`, `undo_depth`, `path`. `--apply` returns `curve`, `stroke`, `saved_bytes`, `undo_depth`, `path`. `--list` returns `curves`, `count`, `path`. `--remove` returns `removed`, `curves`, `count`, `saved_bytes`, `path`. Curves are stored per subtool in `.gouge` format version 8.
+
+Example: `gouge curve head.gouge --points "-0.26,0.16,0.24;-0.12,0.20,0.26;0.02,0.21,0.27" --brush clay --radius 0.07 --strength 0.7 --samples 16 --name "brow arc" --apply`
+
+### `gouge dyn-topo <PATH> [options]`
+
+Shows or changes dynamic topology. When enabled, a stroke whose brush radius covers fewer than `min_radius_voxels` voxels refines the active level in place before the first dab: each step doubles the resolution, up to `max_steps` steps and `max_res`. Sculpt layers of the active level are resampled and kept; higher multires levels are removed like a remesh (one undo step restores everything). Masks, polygroups and colour are carried through refinement.
+
+| Option | Meaning |
+| --- | --- |
+| `--enable` / `--disable` | Turn dynamic topology on or off (saved in the document) |
+| `--min-radius-voxels F` | Voxels required across the brush radius (1.5 to 32, default 4) |
+| `--max-res F` | Highest resolution a stroke may refine to, in voxels per world unit (16 to 8192, default 1024) |
+| `--max-steps N` | Largest number of refinement steps per stroke, 1 to 4 (default 2) |
+| `--refine` | Refine the active level in place once right now (keeps its layers) |
+
+JSON: `enabled`, `min_radius_voxels`, `max_res`, `max_steps`, `res`, `level`, `level_count`, `refined_res`, `path`, plus `saved_bytes` when changed. Stroke statistics (`brush --json`, `curve --apply --json`, `sculpt_info`) add `dyn_topo_steps` and `dyn_topo_res` per stroke.
+
+### `gouge brush ... --dyn-topo [--dyn-min-radius-voxels F] [--dyn-max-res F]`
+
+Enables dynamic topology on the document before the stroke. The active level refines on the fly and keeps its sculpt layers.
+
+### `gouge mask-export <PATH> --out DIR [--res N] [--json]`
+
+Writes `DIR/mask.png`: the protection mask through the UV layout, 8-bit grey, `res` square pixels (16 to 4096, default 1024), 255 = masked, antialiased texel edges and uncovered pixels filled. Needs a current UV layout (`gouge unwrap PATH` first); without one or with a stale layout it fails with a message. JSON: `file`, `resolution`, `bytes`, `masked_cells`, `mask_blocks`, `ms`, `path`.
+
+### `gouge mask-import <PATH> --png FILE [--json]`
+
+Imports an 8-bit grey or RGB PNG (RGB uses the red channel; 255 = fully masked, 0 = free) through the saved UV layout into the mask of the active level as one undo step. Each texel sets the grid cell nearest to its surface point; the strongest value wins; masked cells grow through the grid band around the surface, so the imported shell has the thickness of a mask painted on the document directly. Zero texels set their cells to 0. Refused without a current UV layout. JSON: `png`, `cells`, `protected_cells`, `mask_blocks`, `ms`, `undo_depth`, `saved_bytes`, `path`.
+
+### `gouge render ... --preview [--cavity F] [--curvature F]`
+
+Material preview: shades the mesh with mesh-derived cavity (creases darker) and curvature (ridges brighter) so the material reacts to sculpt detail. `--cavity` and `--curvature` are strengths from 0 to 1 (defaults 0.7 and 0.6). Without `--preview` the render is unchanged. JSON adds `preview`, `cavity`, `curvature`.
+
+### Batch steps added in v1.4.0
+
+- `curve`: `points`, `closed`, `brush`, `radius`, `strength`, `falloff`, `spacing`, `samples`, `name`, `apply` (bool or index), `list`, `edit` (index), `point`, `pos`, `in`, `out`, `add_point`, `remove_point`, `remove`.
+- `dyn_topo`: `enable`, `disable`, `min_radius_voxels`, `max_res`, `max_steps`, `refine`.
+- `mask_export`: `out`, `res`.
+- `mask_import`: `png`.
+- `brush` step accepts `dyn_topo`, `dyn_min_radius_voxels` and `dyn_max_res`.
+- `render` step accepts `preview`, `cavity`, `curvature`.
+
+### `gouge-editor` screenshot flags (v1.4.0)
+
+`--curve "x,y,z;x,y,z"` draws a surface spline through those world points (bare `--curve` still opens the falloff curve editor; a point list may start with a minus sign); `--curve-closed` closes it. `--dyn-topo` and `--dyn-min-radius F` enable dynamic topology. `--preview`, `--cavity F` and `--curvature F` turn the material preview on. `--export-mask DIR` writes `mask.png` through the UV layout before the screenshot; `--import-mask PNG` imports a painted mask first. The new editor cards (Curves, Dynamic topology on the Sculpt tab; Mask map on the Paint tab; Material preview in Sculpt Material) sit below the fold at 900 px, so taller windows (`--height 1200`) show them in screenshots.
+
 ## `gouge mcp`
 
 Runs the Model Context Protocol server on stdin and stdout. See [MCP.md](MCP.md).

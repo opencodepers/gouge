@@ -27,7 +27,7 @@ mod uv;
 mod uvbake;
 
 pub use uv::unwrap_mesh;
-pub use uvbake::bake_uv_maps;
+pub use uvbake::{bake_uv_maps, export_mask_map, import_mask_map};
 
 mod mesh {
     /// A triangle mesh with per-vertex normals and optional per-vertex colours.

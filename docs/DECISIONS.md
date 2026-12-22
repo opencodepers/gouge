@@ -591,3 +591,50 @@ Numbered records of design choices and why they were made. New decisions are app
 
 **Consequences and honesty.** The time change is within run-to-run noise on the shared VM; the pass bought quality, not speed. Island count rose (more, smaller charts), which slightly increases draw calls in UV views and the number of entries in island lists. For deterministic pointer tests the editor records a few control rectangles each frame (`control_rects`); tests click the centre of the recorded rectangle, so layout spacing changes no longer break the Blockout, Add layer and symmetry click tests.
 
+## D-75: Curves are stored cubic Hermite splines with per-point handles and brush settings
+
+**Context.** v1.4.0 adds curve sculpting: draw a spline on the surface, sculpt along it, edit its handles. A curve must survive save/load and be editable point by point.
+
+**Decision.** `SplineCurve` stores 2..=64 world-space control points, each with a position and in/out handles relative to the point (zero = automatic). Segments are cubic Hermite splines; the tangent on a side with a zero handle is the Catmull-Rom tangent from the neighbouring points (one-sided at open ends, wrapped when closed). Each curve carries its brush settings (brush, radius, strength, falloff, spacing, samples). Stored per subtool in `.gouge` format version 8 (header JSON only, no payload change). `add_curve`, `edit_curve`, `remove_curve` and `apply_curve` are undoable (`Entry::Curves`); `apply_curve` is one stroke: sample, snap to the surface, run the curve's brush along the whole path with the document symmetry.
+
+**Consequences.** Curves do not change the mesh topology, so they survive remesh, level changes and sculpting; they move with the subtool. Handle edits are free-form in world space and the samples snap to the surface at apply time, so a curve drawn on one shape can be re-applied after a remesh. Limits: no curves on a hidden subtool, no Python-style curve stroke types (the brush set is the 11 core brushes minus the two mask brushes), no snapping of control points to the surface during edits.
+
+## D-76: Dynamic topology refines the active level in place instead of a separate adaptive grid
+
+**Context.** The parity list asked for dynamic topology: brush adds or removes detail on the fly without losing sculpt layers. The block grid, resampler and dual contouring assume one resolution per level, and adaptive density was explicitly not built (ROADMAP v0.3.0).
+
+**Decision.** When dynamic topology is on and a stroke's brush radius covers fewer than `min_radius_voxels` voxels at the active resolution (`radius * res < min_radius_voxels`), the active level is refined in place before the first dab: resolution doubles per step, up to `max_steps` steps and `max_res`. The refinement resamples the active field (projected), trilinearly resamples the sculpt layers of the active level (deltas divided by the scale factor so they stay in voxel units), carries masks, polygroups and colour through, and removes higher multires levels exactly like a remesh. It is one undoable `Entry::Levels` + `LevelAction::Refine`; redo re-runs the refinement. Strokes report `dyn_topo_steps` and `dyn_topo_res`.
+
+**Consequences.** This is automatic in-place refinement of the whole active level (twice the resolution everywhere), not adaptive density: one fine stroke on a res-64 head at radius 0.03 refines twice to res 256 and costs about 0.8 s on the build VM (the refine plus the stroke). Layers on the active level survive and stay editable; higher levels are lost (undo restores them). No holes are carved by removing material: the level's blocks stay wherever the refined surface passes.
+
+## D-77: Mask-aware deformation uses a blurred soft mask; unmasked cells keep the exact old path
+
+**Context.** Masking existed since v0.4.0 but Grab and Pinch skipped masked cells with a hard threshold and Draw blended only at the centre, so mask edges produced hard seams in a deformation.
+
+**Decision.** Grab and Pinch weight their displacement by a 7-point blurred mask (`soft_mask`), giving a smooth falloff into protected areas. Draw scales its push by `(1 - mask)` at the dab centre. When no cell in the dab has a non-zero mask, the original formulas run unchanged, so the golden field hashes stay identical.
+
+**Consequences.** Soft falloff across mask edges for the three brushes that move material the most. Inflate, Smooth, Flatten, Clay, Trim and Polish keep the hard cell skip (mask >= 128 cells are not written). The mask stays a grid cell mask (0..255), not a per-vertex weight.
+
+## D-78: Mask maps go through the UV layout as an 8-bit greyscale PNG
+
+**Context.** Masks were internal grid data. Users want to paint or edit a mask outside Gouge and bring it back.
+
+**Decision.** Export rasterises the mesh in UV space and writes `mask.png` (8-bit grey, `res` square, 255 = masked), sampling the mask of the grid cell nearest to each texel's surface point (crisp edges, no blur from interpolation), with one edge-bleed pass for uncovered pixels. Import reads 8-bit grey or RGB (red channel) and maps each covered texel to the nearest grid cell (strongest value wins). Because a painted mask covers the whole grid band around the surface, imported cells grow through the band into cells no texel claimed but stop at cells within one step of an unmasked claim; zero texels set their cells to 0. Both sides use the saved UV layout and refuse a missing or stale one with a message. Import is one undo step (`paint_mask_cells`).
+
+**Consequences.** A cavity mask on the head res 64 exported at 1024 px and imported into a cleared copy gives a slightly fuller shell (44,513 protected cells in 297 blocks against 39,529 in 477 before; the export re-renders with the same 18,440 byte PNG because the surface cells are identical). The mask is tied to the mesh and its UV layout: after re-unwrapping or remeshing, import the PNG into the new layout and re-check the fit. No mask maps for world-space projection (UV only) and no 16-bit PNG.
+
+## D-79: Material preview derives cavity and curvature from the mesh vertices, not the voxel field
+
+**Context.** The four materials shade from fixed palette colours, so a material render does not visibly react to sculpt detail.
+
+**Decision.** `mesh_cavity_curvature(&Mesh)` computes a per-vertex cavity (how far the vertex sits below its one-ring average along the normal, 0..1) and curvature (mean curvature signed by the normal, 0..1) on the CPU when the renderer uploads the mesh. With `RenderSettings.preview` on, those two values are extra vertex attributes and the fragment shader darkens creases (`cavity * cavity_strength`) and brightens ridges (`curvature * curvature_strength`). With preview off nothing extra is computed and the output is unchanged.
+
+**Consequences.** The preview follows the extracted triangle mesh, so it works at any resolution and after any brush, curve or refine, with no bake step or UVs. It is a local, single-scale shading cue on the four materials, not a PBR material and not a replacement for the UV/world bakes. Cost on the build VM (llvmpipe, head res 128, 1024 x 1024): 20.6% of pixels differ from the plain render with cavity 0.8 and curvature 0.8; the render time change is within llvmpipe noise (plain 328 ms against preview 266 to 394 ms).
+
+## D-80: `.gouge` format version 8 adds curves and dynamic topology to the header only
+
+**Context.** Curves and the dynamic topology setting must persist in the project.
+
+**Decision.** Format version 8. The JSON header gains `dyn_topo` at the top level and `curves` per subtool; the binary payload is unchanged from version 7. Files from versions 1 to 7 open with dynamic topology off and no curves and rewrite as version 8. A file with no curves and dynamic topology off has the same layout and size as under version 7 apart from the version number.
+
+**Consequences.** No migration code; defaults fill missing fields. Unknown future versions fail with the supported range (1 to 8).

@@ -10,8 +10,8 @@ use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
     bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
     provider_blockout, save_doc, write_bake_files, BakeFormat, BakeOptions, BakeView, BlockoutInfo,
-    BrushParams, Falloff, FalloffCurve, NormalSpace, Symmetry, UvBakeOptions, UvLayout, UvOptions,
-    PROMPT_PRESETS, SHAPE_NAMES,
+    BrushParams, CurveEdit, CurvePoint, Falloff, FalloffCurve, NormalSpace, SplineCurve, Symmetry,
+    UvBakeOptions, UvLayout, UvOptions, CURVE_DEFAULT_SAMPLES, PROMPT_PRESETS, SHAPE_NAMES,
 };
 use gouge_mesh::Mesh;
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
@@ -97,6 +97,15 @@ pub fn tool_names() -> Vec<&'static str> {
         "insert_mesh",
         "blockout",
         "list_blockout_presets",
+        "add_curve",
+        "edit_curve",
+        "apply_curve",
+        "list_curves",
+        "remove_curve",
+        "set_dynamic_topology",
+        "refine_topology",
+        "export_mask_map",
+        "import_mask_map",
     ]
 }
 
@@ -384,7 +393,10 @@ pub fn tool_definitions() -> Value {
                     "material": {"type": "string", "enum": ["clay", "stone", "terracotta", "graphite"], "default": "clay"},
                     "supersample": {"type": "integer", "default": 2},
                     "show_floor": {"type": "boolean", "default": true},
-                    "view": {"type": "string", "enum": ["clay", "painted", "mask", "polygroup"], "default": "clay", "description": "View mode: clay (material only), painted (polypaint), mask (blue mask overlay) or polygroup (polygroup colours)."}
+                    "view": {"type": "string", "enum": ["clay", "painted", "mask", "polygroup"], "default": "clay", "description": "View mode: clay (material only), painted (polypaint), mask (blue mask overlay) or polygroup (polygroup colours)."},
+                    "preview": {"type": "boolean", "default": false, "description": "Material preview: shade with mesh-derived cavity and curvature so the material reacts to sculpt detail."},
+                    "cavity": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.7, "description": "Cavity darkening strength in material preview (0 disables cavity modulation)."},
+                    "curvature": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.6, "description": "Curvature ridge highlight strength in material preview (0 disables curvature modulation)."}
                 },
                 "required": ["path"]
             }
@@ -691,8 +703,124 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         }
     ]);
+    let v14 = json!([
+        {
+            "name": "add_curve",
+            "description": "Add a surface spline curve on the active subtool. `points` is an array of [x, y, z] control points (or the text form \"x,y,z;x,y,z\"). Each point has automatic Catmull-Rom tangents until handles are set with edit_curve. The curve stores brush settings for sculpting along it. Pass `apply: true` to sculpt along the new curve at once (one undo step). With dynamic topology on, a fine brush radius refines the active level before the stroke. Returns the curve summary and, with apply, the stroke statistics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "points": {"type": "array", "items": {"type": "number"}, "description": "Control points, 2 to 64: either [[x, y, z], ...] or the string \"x,y,z;x,y,z\"."},
+                    "closed": {"type": "boolean", "default": false, "description": "Close the curve: the last point joins the first."},
+                    "brush": {"type": "string", "enum": brush_enum, "default": "draw", "description": "Brush used to sculpt along the curve."},
+                    "radius": {"type": "number", "default": 0.1, "description": "Brush radius in world units."},
+                    "strength": {"type": "number", "minimum": -1, "maximum": 1, "default": 0.5},
+                    "falloff": {"type": "string", "enum": falloff_enum, "default": "smooth"},
+                    "spacing": {"type": "number", "minimum": 0.02, "maximum": 1, "default": 0.25},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 64, "default": 12, "description": "Samples along each segment between two control points."},
+                    "name": {"type": "string", "description": "Curve name (default 'curve N')."},
+                    "apply": {"type": "boolean", "default": false, "description": "Sculpt along the new curve at once."}
+                },
+                "required": ["points"]
+            }
+        },
+        {
+            "name": "edit_curve",
+            "description": "Edit curve `index`: move a control point (`point` + `pos`), change its tangent handles (`in_handle`, `out_handle`, relative to the point position; [0,0,0] restores the automatic tangent), insert a point (`add_point`: [index, [x, y, z]]), remove a point (`remove_point`), open or close the curve, or change its name, brush, radius, strength, falloff, spacing and samples. Undoable. Returns the updated curve summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "minimum": 0},
+                    "point": {"type": "integer", "minimum": 0, "description": "Control point index for pos, in_handle and out_handle."},
+                    "pos": {"type": "array", "items": {"type": "number"}, "description": "New position of the point [x, y, z]."},
+                    "in_handle": {"type": "array", "items": {"type": "number"}, "description": "In-handle [dx, dy, dz] relative to the point position."},
+                    "out_handle": {"type": "array", "items": {"type": "number"}, "description": "Out-handle [dx, dy, dz] relative to the point position."},
+                    "add_point": {"type": "array", "description": "[index, [x, y, z]]: insert a control point before index (append when index is past the end)."},
+                    "remove_point": {"type": "integer", "minimum": 0, "description": "Remove the control point at this index (at least two points must remain)."},
+                    "closed": {"type": "boolean"},
+                    "name": {"type": "string"},
+                    "brush": {"type": "string", "enum": brush_enum},
+                    "radius": {"type": "number"},
+                    "strength": {"type": "number", "minimum": -1, "maximum": 1},
+                    "falloff": {"type": "string", "enum": falloff_enum},
+                    "spacing": {"type": "number", "minimum": 0.02, "maximum": 1},
+                    "samples": {"type": "integer", "minimum": 1, "maximum": 64}
+                },
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "apply_curve",
+            "description": "Sculpt along curve `index`: sample the spline, snap every sample to the surface and apply the curve's brush along the whole path as one undo step (with the document symmetry). With dynamic topology on, the active level refines in place first when the brush radius is finer than the voxel grid; the stroke statistics report `dyn_topo_steps` and `dyn_topo_res`. Returns the curve summary and stroke statistics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"index": {"type": "integer", "minimum": 0}},
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "list_curves",
+            "description": "List the surface curves of the active subtool with index, name, points, closed, brush, radius, strength, falloff, spacing, samples, sampled point count and length.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "remove_curve",
+            "description": "Remove curve `index` from the active subtool. Undoable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"index": {"type": "integer", "minimum": 0}},
+                "required": ["index"]
+            }
+        },
+        {
+            "name": "set_dynamic_topology",
+            "description": "Show or change dynamic topology. When enabled, a stroke whose brush radius covers fewer than `min_radius_voxels` voxels refines the active level in place (twice the resolution per step, up to `max_steps` steps and `max_res`) before the first dab. Sculpt layers of the active level are kept (their deltas are resampled); higher multires levels are removed like a remesh. Undo restores the coarser level and its layers. Returns the settings, the active resolution and level.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": {"type": "boolean", "description": "Turn dynamic topology on or off (default: unchanged)."},
+                    "min_radius_voxels": {"type": "number", "minimum": 1.5, "maximum": 32, "default": 4, "description": "Voxels required across the brush radius: a finer stroke refines."},
+                    "max_res": {"type": "number", "minimum": 16, "maximum": 8192, "default": 1024, "description": "Highest resolution a stroke may refine to, in voxels per world unit."},
+                    "max_steps": {"type": "integer", "minimum": 1, "maximum": 4, "default": 3, "description": "Largest number of refinement steps (each doubles the resolution) per stroke."}
+                }
+            }
+        },
+        {
+            "name": "refine_topology",
+            "description": "Refine the active level in place once: resample the evaluated field to twice the resolution and resample the deltas of the sculpt layers on that level, so layers stay editable. Higher multires levels are removed. Undoable. Returns the previous and new resolution.",
+            "inputSchema": {"type": "object", "properties": {}}
+        },
+        {
+            "name": "export_mask_map",
+            "description": "Export the painted protection mask through the saved UV layout as an 8-bit greyscale PNG `mask.png` in `out` (255 = fully masked, 0 = free). Needs a current UV layout (call unwrap_uv first). Deterministic. Returns the file path, resolution, byte size, masked cell count and time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "out": {"type": "string", "description": "Output directory for mask.png (created when missing)."},
+                    "res": {"type": "integer", "minimum": 16, "maximum": 4096, "default": 1024, "description": "Square PNG size in pixels."}
+                },
+                "required": ["out"]
+            }
+        },
+        {
+            "name": "import_mask_map",
+            "description": "Import a painted mask PNG (8-bit grey or RGB; RGB uses the red channel; 255 = fully masked, 0 = free) through the saved UV layout into the protection mask of the active level. Each texel sets the grid cell nearest to its surface point. One undo step. Needs a current UV layout. Returns the cell count, protected cell count and mask block count.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "png": {"type": "string", "description": "Path to the mask PNG."}
+                },
+                "required": ["png"]
+            }
+        }
+    ]);
     if let (Some(a), Some(b)) = (tools.as_array_mut(), more.as_array()) {
         a.extend(b.iter().cloned());
+    }
+    if let Some(a) = tools.as_array_mut() {
+        if let Some(c) = v14.as_array() {
+            a.extend(c.iter().cloned());
+        }
     }
     tools
 }
@@ -765,6 +893,8 @@ impl Server {
             "level_count": doc.level_count(),
             "layer_count": doc.layers_info().layers.len(),
             "layers": doc.layers_info(),
+            "curve_count": doc.curves().len(),
+            "dynamic_topology": doc.dynamic_topology(),
             "active_subtool": doc.active_subtool(),
             "subtools": subtools,
             "groups": groups,
@@ -1321,6 +1451,21 @@ impl Server {
                     settings.material =
                         Material::parse(m).ok_or_else(|| format!("unknown material '{m}'"))?;
                 }
+                if let Some(b) = args.get("preview").and_then(Value::as_bool) {
+                    settings.preview = b;
+                }
+                if let Some(c) = args.get("cavity").and_then(Value::as_f64) {
+                    if !(0.0..=1.0).contains(&c) {
+                        return Err(format!("`cavity` must be between 0 and 1 (got {c})."));
+                    }
+                    settings.cavity = c as f32;
+                }
+                if let Some(c) = args.get("curvature").and_then(Value::as_f64) {
+                    if !(0.0..=1.0).contains(&c) {
+                        return Err(format!("`curvature` must be between 0 and 1 (got {c})."));
+                    }
+                    settings.curvature = c as f32;
+                }
                 let mut camera = Camera::default();
                 if let Some(yaw) = args.get("yaw").and_then(Value::as_f64) {
                     camera.yaw = yaw as f32;
@@ -1368,6 +1513,9 @@ impl Server {
                     "bytes": bytes,
                     "adapter": renderer.adapter_description(),
                     "view": view,
+                    "preview": settings.preview,
+                    "cavity": ((settings.cavity as f64) * 1000.0).round() / 1000.0,
+                    "curvature": ((settings.curvature as f64) * 1000.0).round() / 1000.0,
                     "vertex_color": colors.is_some(),
                     "subtool_materials": !material_slots.is_empty()
                 }))
@@ -1943,6 +2091,277 @@ impl Server {
                 "shapes": SHAPE_NAMES,
                 "materials": Material::ALL.iter().map(|m| m.name()).collect::<Vec<_>>()
             })),
+            "add_curve" => {
+                let brush = args
+                    .get("brush")
+                    .and_then(Value::as_str)
+                    .unwrap_or("draw")
+                    .to_owned();
+                let falloff = args
+                    .get("falloff")
+                    .and_then(Value::as_str)
+                    .unwrap_or("smooth")
+                    .to_owned();
+                let pts = tool_points(args, "points", "points")?;
+                let curve = SplineCurve {
+                    name: args
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    closed: args.get("closed").and_then(Value::as_bool).unwrap_or(false),
+                    points: pts.iter().map(|&p| CurvePoint::new(p)).collect(),
+                    brush,
+                    radius: arg_f32(args, "radius", 0.1)?,
+                    strength: arg_f32(args, "strength", 0.5)?,
+                    falloff,
+                    spacing: arg_f32(args, "spacing", 0.25)?,
+                    samples: args
+                        .get("samples")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32)
+                        .unwrap_or(CURVE_DEFAULT_SAMPLES),
+                };
+                let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+                let (mut v, stroke, undo_depth) = {
+                    let doc = self.doc()?;
+                    let info = doc.add_curve(curve)?;
+                    let index = info.index;
+                    let stroke = if apply {
+                        Some(doc.apply_curve(index)?)
+                    } else {
+                        None
+                    };
+                    (
+                        serde_json::to_value(info).map_err(|e| e.to_string())?,
+                        stroke,
+                        doc.undo_depth(),
+                    )
+                };
+                if let Some(stats) = stroke {
+                    v["stroke"] = serde_json::to_value(stats).map_err(|e| e.to_string())?;
+                }
+                v["undo_depth"] = json!(undo_depth);
+                self.autosave()?;
+                Ok(v)
+            }
+            "edit_curve" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`index` (integer) is required".to_owned())?
+                    as usize;
+                let vec3_opt = |key: &str| -> Result<Option<[f32; 3]>, String> {
+                    match args.get(key) {
+                        Some(v) if !v.is_null() => {
+                            Ok(Some(parse_vec3_arg(Some(v), key)?.to_array()))
+                        }
+                        _ => Ok(None),
+                    }
+                };
+                let add_point = match args.get("add_point") {
+                    Some(v) if !v.is_null() => {
+                        let arr = v
+                            .as_array()
+                            .filter(|a| a.len() == 2)
+                            .ok_or("`add_point` must be [index, [x, y, z]].")?;
+                        let at = arr[0]
+                            .as_u64()
+                            .ok_or("`add_point` index must be a non-negative integer.")?
+                            as usize;
+                        let pos = parse_vec3_arg(Some(&arr[1]), "add_point")?.to_array();
+                        Some((at, pos))
+                    }
+                    _ => None,
+                };
+                let edit = CurveEdit {
+                    point: args
+                        .get("point")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize),
+                    pos: vec3_opt("pos")?,
+                    in_handle: vec3_opt("in_handle")?,
+                    out_handle: vec3_opt("out_handle")?,
+                    closed: args.get("closed").and_then(Value::as_bool),
+                    name: args.get("name").and_then(Value::as_str).map(str::to_owned),
+                    brush: args.get("brush").and_then(Value::as_str).map(str::to_owned),
+                    radius: args.get("radius").and_then(Value::as_f64).map(|v| v as f32),
+                    strength: args
+                        .get("strength")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32),
+                    falloff: args
+                        .get("falloff")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    spacing: args
+                        .get("spacing")
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32),
+                    samples: args
+                        .get("samples")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                    add_point,
+                    remove_point: args
+                        .get("remove_point")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize),
+                };
+                let (info, undo_depth) = {
+                    let doc = self.doc()?;
+                    let info = doc.edit_curve(index, &edit)?;
+                    (info, doc.undo_depth())
+                };
+                self.autosave()?;
+                let mut v = serde_json::to_value(info).map_err(|e| e.to_string())?;
+                v["undo_depth"] = json!(undo_depth);
+                Ok(v)
+            }
+            "apply_curve" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`index` (integer) is required".to_owned())?
+                    as usize;
+                let (info, stats, undo_depth) = {
+                    let doc = self.doc()?;
+                    let info = doc.curves_info()?.into_iter().nth(index).ok_or_else(|| {
+                        format!(
+                            "curve {index} does not exist (curves 0..{})",
+                            doc.curves().len().saturating_sub(1)
+                        )
+                    })?;
+                    let stats = doc.apply_curve(index)?;
+                    (info, stats, doc.undo_depth())
+                };
+                self.autosave()?;
+                Ok(json!({
+                    "curve": info,
+                    "stroke": stats,
+                    "undo_depth": undo_depth
+                }))
+            }
+            "list_curves" => {
+                let doc = self.doc()?;
+                let list = doc.curves_info()?;
+                Ok(json!({ "curves": list, "count": list.len() }))
+            }
+            "remove_curve" => {
+                let index = args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "`index` (integer) is required".to_owned())?
+                    as usize;
+                let (info, undo_depth) = {
+                    let doc = self.doc()?;
+                    let info = doc.remove_curve(index)?;
+                    (info, doc.undo_depth())
+                };
+                self.autosave()?;
+                Ok(json!({ "removed": info, "undo_depth": undo_depth }))
+            }
+            "set_dynamic_topology" => {
+                let (mut value, undo_depth) = {
+                    let doc = self.doc()?;
+                    let mut dt = doc.dynamic_topology().clone();
+                    if let Some(b) = args.get("enabled").and_then(Value::as_bool) {
+                        dt.enabled = b;
+                    }
+                    if let Some(v) = args.get("min_radius_voxels").and_then(Value::as_f64) {
+                        dt.min_radius_voxels = v as f32;
+                    }
+                    if let Some(v) = args.get("max_res").and_then(Value::as_f64) {
+                        dt.max_res = v as f32;
+                    }
+                    if let Some(v) = args.get("max_steps").and_then(Value::as_u64) {
+                        dt.max_steps = v as u32;
+                    }
+                    let dt = doc.set_dynamic_topology(dt)?;
+                    let value = json!({
+                        "enabled": dt.enabled,
+                        "min_radius_voxels": dt.min_radius_voxels,
+                        "max_res": dt.max_res,
+                        "max_steps": dt.max_steps,
+                        "res": doc.volume.res,
+                        "level": doc.active_level()
+                    });
+                    (value, doc.undo_depth())
+                };
+                self.autosave()?;
+                value["undo_depth"] = json!(undo_depth);
+                Ok(value)
+            }
+            "refine_topology" => {
+                let (before, refined, undo_depth) = {
+                    let doc = self.doc()?;
+                    let before = doc.volume.res;
+                    let refined = doc.refine_active_level()?;
+                    (before, refined, doc.undo_depth())
+                };
+                self.autosave()?;
+                Ok(json!({
+                    "previous_res": before,
+                    "res": refined,
+                    "refined": true,
+                    "undo_depth": undo_depth
+                }))
+            }
+            "export_mask_map" => {
+                let out = req_str(args, "out")?;
+                let res = arg_u32(args, "res", 1024)?;
+                if !(16..=4096).contains(&res) {
+                    return Err(format!("`res` must be between 16 and 4096 (got {res})"));
+                }
+                let doc = self.doc()?;
+                let uv = doc.uv_layout().ok_or_else(|| {
+                    "No UV layout: call unwrap_uv first, or pass clear to remove it.".to_owned()
+                })?;
+                let mesh = gouge_mesh::extract_doc_mesh(doc, false);
+                let t = Instant::now();
+                let png = gouge_mesh::export_mask_map(&doc.volume, &mesh, uv, res)?;
+                std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {out}: {e}"))?;
+                let file = Path::new(&out).join("mask.png");
+                std::fs::write(&file, &png)
+                    .map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                Ok(json!({
+                    "file": file.display().to_string(),
+                    "resolution": res,
+                    "bytes": png.len(),
+                    "masked_cells": masked_cell_count_mcp(&doc.volume),
+                    "mask_blocks": doc.volume.stats().mask_blocks,
+                    "ms": ms
+                }))
+            }
+            "import_mask_map" => {
+                let png_path = req_str(args, "png")?;
+                let (value, undo_depth) = {
+                    let doc = self.doc()?;
+                    let uv = doc.uv_layout().cloned().ok_or_else(|| {
+                        "No UV layout: call unwrap_uv first, or pass clear to remove it.".to_owned()
+                    })?;
+                    let png = std::fs::read(&png_path)
+                        .map_err(|e| format!("cannot read {png_path}: {e}"))?;
+                    let t = Instant::now();
+                    let mesh = gouge_mesh::extract_doc_mesh(doc, false);
+                    let cells = gouge_mesh::import_mask_map(&doc.volume, &mesh, &uv, &png)?;
+                    let stats = doc.paint_mask_cells(&cells)?;
+                    let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    let value = json!({
+                        "png": png_path,
+                        "cells": cells.len(),
+                        "protected_cells": stats.protected_cells,
+                        "mask_blocks": stats.mask_blocks,
+                        "ms": ms
+                    });
+                    (value, doc.undo_depth())
+                };
+                self.autosave()?;
+                let mut value = value;
+                value["undo_depth"] = json!(undo_depth);
+                Ok(value)
+            }
             other => Err(format!("Unknown tool '{other}'.")),
         }
     }
@@ -2216,6 +2635,28 @@ impl Server {
         }
         0
     }
+}
+
+/// Count protected cells the same way the mask tools do: cells of active blocks whose mask
+/// value is 128 or above.
+fn masked_cell_count_mcp(vol: &gouge_core::Volume) -> usize {
+    let mut cells = 0usize;
+    for b in vol.active_coords() {
+        if vol.mask_block_at(b).is_none() {
+            continue;
+        }
+        let base = [b[0] * 8, b[1] * 8, b[2] * 8];
+        for lx in 0..8i32 {
+            for ly in 0..8i32 {
+                for lz in 0..8i32 {
+                    if vol.mask_at([base[0] + lx, base[1] + ly, base[2] + lz]) >= 128 {
+                        cells += 1;
+                    }
+                }
+            }
+        }
+    }
+    cells
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> String {

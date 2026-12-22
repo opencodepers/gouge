@@ -193,6 +193,16 @@ pub struct RenderSettings {
     pub wireframe: bool,
     /// Use the light backdrop (Primer light theme) instead of the dark studio gradient.
     pub light_background: bool,
+    /// Material preview mode: a studio matcap-style look that reacts to sculpt detail through
+    /// mesh-derived cavity and curvature. When false the classic studio shader is used and the
+    /// result is unchanged.
+    pub preview: bool,
+    /// Cavity darkening strength in material preview, clamped to 0..1 when used. 0 disables
+    /// the cavity modulation.
+    pub cavity: f32,
+    /// Curvature ridge and wear strength in material preview, clamped to 0..1 when used. 0
+    /// disables the curvature modulation.
+    pub curvature: f32,
 }
 
 impl Default for RenderSettings {
@@ -206,6 +216,9 @@ impl Default for RenderSettings {
             supersample: 2,
             wireframe: false,
             light_background: false,
+            preview: false,
+            cavity: 0.7,
+            curvature: 0.6,
         }
     }
 }
@@ -226,6 +239,169 @@ pub struct SceneMesh<'a> {
     pub indices: &'a [u32],
 }
 
+/// Compute per-vertex cavity and curvature from a triangle mesh.
+///
+/// Returns `(cavity, curvature)` with one value per vertex, clamped to `-1..1` (0 for
+/// vertices that cannot be measured). The estimate is deterministic and uses only the mesh.
+///
+/// - `curvature` is a signed dimensionless mean-curvature estimate from an umbrella (uniform)
+///   Laplacian: positive on convex ridges (along the vertex normal) and negative in concave
+///   dents, mapped through `tanh(8 * c)` where `c` is the normal-projected mean neighbour
+///   offset divided by the mean edge length.
+/// - `cavity` is a wider concave measure that darkens creases: it blends the concave part of
+///   the first-ring curvature with a second-ring (neighbours of neighbours) Laplacian, so
+///   cavities read larger and wider than the curvature alone. It is 0 on flat and convex
+///   areas and approaches 1 in deep dents.
+///
+/// Boundary vertices (fewer than three neighbours), isolated vertices, vertices with a zero
+/// normal and degenerate triangles give 0; no output is ever NaN or infinite.
+pub fn mesh_cavity_curvature(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    indices: &[u32],
+) -> (Vec<f32>, Vec<f32>) {
+    let n = positions.len().min(normals.len());
+    let mut cavity = vec![0.0f32; n];
+    let mut curvature = vec![0.0f32; n];
+    if n < 4 || indices.len() < 3 {
+        return (cavity, curvature);
+    }
+    // One-ring adjacency: neighbours are sorted and deduplicated for a deterministic sum.
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for tri in indices.as_chunks::<3>().0 {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if a >= n || b >= n || c >= n || a == b || b == c || a == c {
+            continue;
+        }
+        adj[a].push(b as u32);
+        adj[a].push(c as u32);
+        adj[b].push(a as u32);
+        adj[b].push(c as u32);
+        adj[c].push(a as u32);
+        adj[c].push(b as u32);
+    }
+    for list in &mut adj {
+        list.sort_unstable();
+        list.dedup();
+    }
+    let mut ring2: Vec<u32> = Vec::new();
+    for i in 0..n {
+        let nb = &adj[i];
+        if nb.len() < 3 {
+            continue;
+        }
+        let p = Vec3::from(positions[i]);
+        let nv = Vec3::from(normals[i]);
+        let nl = nv.length();
+        if !p.is_finite() || !nv.is_finite() || nl < 1e-8 {
+            continue;
+        }
+        let normal = nv / nl;
+        // First ring: normal-projected umbrella displacement per mean edge length.
+        let mut sum = Vec3::ZERO;
+        let mut edge = 0.0f32;
+        let mut used = 0usize;
+        for &j in nb {
+            let q = Vec3::from(positions[j as usize]);
+            if !q.is_finite() {
+                continue;
+            }
+            let d = q - p;
+            let len = d.length();
+            if len < 1e-9 {
+                continue;
+            }
+            sum += d;
+            edge += len;
+            used += 1;
+        }
+        if used < 3 || edge < 1e-9 {
+            continue;
+        }
+        let m = used as f32;
+        let mean = sum / m;
+        let edge = edge / m;
+        let c1 = -(mean.dot(normal)) / edge;
+        let curv = (c1 * 8.0).tanh();
+        // Second ring: neighbours of neighbours, excluding the vertex itself.
+        ring2.clear();
+        for &j in nb {
+            for &k in &adj[j as usize] {
+                if k as usize != i {
+                    ring2.push(k);
+                }
+            }
+        }
+        ring2.sort_unstable();
+        ring2.dedup();
+        let mut sum2 = Vec3::ZERO;
+        let mut edge2 = 0.0f32;
+        let mut used2 = 0usize;
+        for &k in &ring2 {
+            let q = Vec3::from(positions[k as usize]);
+            if !q.is_finite() {
+                continue;
+            }
+            let d = q - p;
+            let len = d.length();
+            if len < 1e-9 {
+                continue;
+            }
+            sum2 += d;
+            edge2 += len;
+            used2 += 1;
+        }
+        let wide = if used2 >= 4 && edge2 >= 1e-9 {
+            let mean2 = sum2 / used2 as f32;
+            let edge2 = edge2 / used2 as f32;
+            let c2 = -(mean2.dot(normal)) / edge2;
+            (c2 * 6.0).tanh()
+        } else {
+            0.0
+        };
+        let curv = if curv.is_finite() {
+            curv.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let wide = if wide.is_finite() {
+            wide.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let cav = 0.65 * (-curv).max(0.0) + 0.85 * (-wide).max(0.0);
+        curvature[i] = curv;
+        cavity[i] = if cav.is_finite() {
+            cav.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    // Two smoothing passes over the one-ring hide the per-vertex sampling noise of the
+    // dual-contouring mesh, so the preview shows real creases and ridges instead of speckle.
+    for _ in 0..2 {
+        let mut nc = cavity.clone();
+        let mut nk = curvature.clone();
+        for i in 0..n {
+            let nb = &adj[i];
+            if nb.is_empty() {
+                continue;
+            }
+            let (mut sc, mut sk, mut cnt) = (0.0f32, 0.0f32, 0.0f32);
+            for &j in nb {
+                sc += cavity[j as usize];
+                sk += curvature[j as usize];
+                cnt += 1.0;
+            }
+            nc[i] = 0.5 * cavity[i] + 0.5 * sc / cnt;
+            nk[i] = 0.5 * curvature[i] + 0.5 * sk / cnt;
+        }
+        cavity = nc;
+        curvature = nk;
+    }
+    (cavity, curvature)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
@@ -242,8 +418,12 @@ struct Globals {
     mats: [[f32; 4]; 4],
     /// Per-slot deep shadow tints in the same order.
     mat_deep: [[f32; 4]; 4],
-    /// `.x` is 1 when the mesh carries per-vertex material slots, else 0.
+    /// `.x` is 1 when the mesh carries per-vertex material slots, `.y` is 1 for the light
+    /// backdrop; `.z` and `.w` are unused.
     mat_flags: [f32; 4],
+    /// `.x` is 1 in material preview mode, `.y` cavity strength (0..1), `.z` curvature
+    /// strength (0..1); `.w` is unused.
+    preview: [f32; 4],
 }
 
 #[repr(C)]
@@ -253,6 +433,10 @@ struct GpuVertex {
     normal: [f32; 3],
     color: [f32; 3],
     mat: f32,
+    /// Mesh-derived cavity (0..1 concave, -1..1 range) for material preview.
+    cavity: f32,
+    /// Mesh-derived signed curvature (convex positive) for material preview.
+    curvature: f32,
 }
 
 #[repr(C)]
@@ -285,6 +469,7 @@ struct Globals {
     mats: array<vec4<f32>, 4>,
     mat_deep: array<vec4<f32>, 4>,
     mat_flags: vec4<f32>,
+    preview: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
 
@@ -376,21 +561,25 @@ struct MeshOut {
     @location(1) world: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) @interpolate(flat) mat: f32,
+    @location(4) cavity: f32,
+    @location(5) curvature: f32,
 };
 
 @vertex
-fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>, @location(3) mat: f32) -> MeshOut {
+fn vs_mesh(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>, @location(3) mat: f32, @location(4) cavity: f32, @location(5) curvature: f32) -> MeshOut {
     var out: MeshOut;
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);
     out.view_n = (g.view * vec4<f32>(normal, 0.0)).xyz;
     out.world = pos;
     out.color = color;
     out.mat = mat;
+    out.cavity = cavity;
+    out.curvature = curvature;
     return out;
 }
 
 @vertex
-fn vs_wire(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>, @location(3) mat: f32) -> MeshOut {
+fn vs_wire(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>, @location(3) mat: f32, @location(4) cavity: f32, @location(5) curvature: f32) -> MeshOut {
     var out: MeshOut;
     out.clip = g.view_proj * vec4<f32>(pos, 1.0);
     // Pull the line a hair toward the camera so it wins the depth test against the surface.
@@ -399,12 +588,47 @@ fn vs_wire(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locatio
     out.world = pos;
     out.color = color;
     out.mat = mat;
+    out.cavity = 0.0;
+    out.curvature = 0.0;
     return out;
 }
 
 @fragment
 fn fs_wire() -> @location(0) vec4<f32> {
     return vec4<f32>(0.93, 0.89, 0.80, 1.0);
+}
+
+// Material preview: a studio matcap-style response driven by the view-space normal, then
+// cavity darkens crevices toward the deep tint and convex curvature catches a worn highlight.
+fn preview_shade(alb: vec3<f32>, deep: vec3<f32>, n: vec3<f32>, cav: f32, curv: f32) -> vec3<f32> {
+    let key_dir = normalize(vec3<f32>(-0.42, 0.58, 0.70));
+    let fill_dir = normalize(vec3<f32>(0.70, -0.10, 0.55));
+    let kd = dot(n, key_dir);
+    // Two soft tone bands so the form reads like a matcap instead of a plain wrap light.
+    let band = smoothstep(-0.35, 0.15, kd) * 0.55 + smoothstep(0.05, 0.85, kd) * 0.45;
+    let fill = clamp(dot(n, fill_dir), 0.0, 1.0);
+    let sky = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    let rim = pow(1.0 - clamp(n.z, 0.0, 1.0), 2.6);
+    var tone = alb * (0.15 + 0.11 * sky);
+    tone = tone + alb * vec3<f32>(1.04, 1.00, 0.94) * band * 0.94;
+    tone = tone + alb * vec3<f32>(0.62, 0.74, 1.00) * fill * 0.22;
+    tone = tone + alb * deep * (0.22 + 0.38 * band) * 0.55;
+    tone = tone + vec3<f32>(0.72, 0.80, 1.00) * rim * 0.16;
+    let cs = clamp(g.preview.y, 0.0, 1.0);
+    let ks = clamp(g.preview.z, 0.0, 1.0);
+    // Soft thresholds keep the small per-vertex values of a noisy mesh from speckling.
+    let cavp = smoothstep(0.04, 0.40, cav);
+    let curvo = smoothstep(0.06, 0.45, curv);
+    let curvi = smoothstep(0.06, 0.45, -curv);
+    // Cavity: darken creases toward the material's deep shadow tint.
+    tone = mix(tone, deep * (0.20 + 0.25 * band), cavp * cs * 0.72);
+    tone = tone * (1.0 - 0.30 * cavp * cs * 0.45);
+    // Curvature: ridges get a worn highlight; concave spots darken a little.
+    tone = tone * (1.0 - 0.26 * curvi * ks);
+    tone = tone + vec3<f32>(1.00, 0.96, 0.88) * curvo * ks * (0.22 + 0.30 * band);
+    var col = tone / (1.0 + tone * 0.34);
+    col = pow(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    return col;
 }
 
 @fragment
@@ -437,6 +661,9 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     }
     if (g.params.w > 0.5) {
         alb = in.color;
+    }
+    if (g.preview.x > 0.5) {
+        return vec4<f32>(preview_shade(alb, deep, n, in.cavity, in.curvature), 1.0);
     }
     var col = alb * (amb * 0.86
         + vec3<f32>(1.06, 1.01, 0.94) * key_soft * 0.92
@@ -629,7 +856,7 @@ impl Renderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32, 4 => Float32, 5 => Float32],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -663,7 +890,7 @@ impl Renderer {
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32, 4 => Float32, 5 => Float32],
                 }],
             },
             fragment: Some(wgpu::FragmentState {
@@ -749,12 +976,18 @@ impl Renderer {
         }
         let colors = mesh.colors.filter(|c| c.len() == n);
         let materials = mesh.materials.filter(|m| m.len() == n);
+        // Mesh-derived detail attributes for the material preview, refreshed on every upload
+        // so they follow sculpt changes.
+        let (cavity, curvature) =
+            mesh_cavity_curvature(&mesh.positions[..n], &mesh.normals[..n], mesh.indices);
         let vertices: Vec<GpuVertex> = (0..n)
             .map(|i| GpuVertex {
                 pos: mesh.positions[i],
                 normal: mesh.normals[i],
                 color: colors.map(|c| c[i]).unwrap_or([1.0, 1.0, 1.0]),
                 mat: materials.map(|m| m[i].min(3) as f32).unwrap_or(0.0),
+                cavity: cavity[i],
+                curvature: curvature[i],
             })
             .collect();
         let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -868,6 +1101,12 @@ impl Renderer {
                 if use_materials { 1.0 } else { 0.0 },
                 if settings.light_background { 1.0 } else { 0.0 },
                 0.0,
+                0.0,
+            ],
+            preview: [
+                if settings.preview { 1.0 } else { 0.0 },
+                settings.cavity.clamp(0.0, 1.0),
+                settings.curvature.clamp(0.0, 1.0),
                 0.0,
             ],
         };

@@ -4,6 +4,7 @@
 use crate::app::{BakeSpace, EditorApp};
 use crate::theme;
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Pos2, Rect, Vec2};
+use glam::Vec3;
 use gouge_render::write_png;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -33,6 +34,51 @@ pub struct ScreenshotOptions {
     pub bake_maps: Option<String>,
     /// Resolution used with `bake` (default 512).
     pub bake_res: Option<u32>,
+    /// Material preview (cavity and curvature from the mesh) on for the screenshot.
+    pub preview: bool,
+    /// Cavity strength for the preview (0..1, default 0.7).
+    pub cavity: Option<f32>,
+    /// Curvature strength for the preview (0..1, default 0.6).
+    pub curvature: Option<f32>,
+    /// Surface curve points "x,y,z;x,y,z": adds a curve with the active brush settings and
+    /// shows its handles in the viewport.
+    pub surface_curve: Option<String>,
+    /// Close the surface curve shown with `surface_curve`.
+    pub curve_closed: bool,
+    /// Enable dynamic topology with default settings for the screenshot.
+    pub dyn_topo: bool,
+    /// Minimum brush radius in voxels for `dyn_topo` (default 4).
+    pub dyn_min_radius: Option<f32>,
+    /// Export the painted mask to this folder (mask.png) before the screenshot.
+    pub export_mask: Option<PathBuf>,
+    /// Import a painted mask PNG before the screenshot.
+    pub import_mask: Option<PathBuf>,
+}
+
+/// Parse "x,y,z;x,y,z" into world points.
+fn parse_curve_points(text: &str) -> Result<Vec<Vec3>, String> {
+    let mut out = Vec::new();
+    for part in text.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let nums: Vec<f32> = part
+            .split(',')
+            .map(|v| v.trim().parse::<f32>())
+            .collect::<Result<Vec<f32>, _>>()
+            .map_err(|_| format!("invalid point '{part}' (expected x,y,z)"))?;
+        if nums.len() != 3 || nums.iter().any(|v| !v.is_finite()) {
+            return Err(format!(
+                "invalid point '{part}' (expected three numbers x,y,z)"
+            ));
+        }
+        out.push(Vec3::new(nums[0], nums[1], nums[2]));
+    }
+    if out.len() < 2 {
+        return Err("a curve needs at least two points (x,y,z;x,y,z)".to_owned());
+    }
+    Ok(out)
 }
 
 pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
@@ -83,6 +129,30 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         if let Some(t) = &opts.tab {
             app.set_inspector_tab(t);
         }
+        app.set_preview_settings(
+            opts.preview,
+            opts.cavity.unwrap_or(0.7),
+            opts.curvature.unwrap_or(0.6),
+        );
+        if opts.dyn_topo {
+            let min_r = opts.dyn_min_radius.unwrap_or(4.0);
+            if !app.set_dynamic_topology(true, min_r, 1024.0, 3) {
+                return Err(format!(
+                    "dynamic topology before screenshot failed: {}",
+                    app.status_text()
+                ));
+            }
+        }
+        if let Some(text) = &opts.surface_curve {
+            let pts = parse_curve_points(text)?;
+            app.do_add_curve_points(&pts)?;
+            if opts.curve_closed {
+                app.do_close_curve(true);
+            }
+            let mid = (pts.len() - 1) / 2;
+            app.set_curve_selected_point(Some(mid));
+            app.set_curve_tool("edit");
+        }
         if opts.curve {
             app.set_falloff_curve(&[
                 [0.0, 1.0],
@@ -96,6 +166,25 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         if opts.unwrap {
             app.do_unwrap();
             app.wait_for_unwrap();
+        }
+        if let Some(path) = &opts.import_mask {
+            if !app.do_import_mask(&path.display().to_string()) {
+                return Err(format!(
+                    "import mask before screenshot failed: {}",
+                    app.status_text()
+                ));
+            }
+            app.wait_for_mesh();
+        }
+        if let Some(dir) = &opts.export_mask {
+            let res = app.mask_res();
+            app.do_export_mask(&dir.display().to_string(), res);
+            if !dir.join("mask.png").exists() {
+                return Err(format!(
+                    "export mask before screenshot failed: {}",
+                    app.status_text()
+                ));
+            }
         }
         if let Some(dir) = &opts.bake {
             app.set_bake_dir(&dir.display().to_string());

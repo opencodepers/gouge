@@ -1,6 +1,62 @@
 # Performance
 
-This page records what was measured for v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v1.4.0 on the build VM (measured 2026-12-22)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, **Intel Xeon E-2386G, 2 vCPUs visible** (earlier sessions reported an AMD Ryzen 7 3800X; the VM type is shared, the CPU model is whatever `lscpu` reports in that session), **3,910 MiB RAM (3.9 GiB)**, no display, Vulkan device `llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)` (software Vulkan; every render number below is a CPU / llvmpipe number), `gouge 1.4.0` and `gouge-editor 1.4.0` release binaries (`cargo build --release --locked -p gouge-cli -p gouge-app`). Script: `scripts/bench-v14.sh` (2 threads; CLI wall includes load, work and save; times are one run of the script on the shared VM).
+
+### Curve and spline sculpting (release binary, 2 threads)
+
+| Run | Sample points | Length | Dabs | Blocks changed | Stroke ms | CLI call ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| Sphere res 64, 5-point arc, radius 0.1, strength 0.6, samples/segment 12 | 49 | 0.643 | 27 | 36 | 15.2 | 23.9 |
+| Sphere res 64, same arc, samples/segment 48 | 193 | 0.643 | 27 | 36 | 11.9 | 23.4 |
+| Head res 96, 5-point brow, clay radius 0.08, strength 0.7, samples 16 | 65 | 0.565 | 30 | 59 | 16.9 | 29.2 |
+| Sphere res 64, handles: add curve (no sculpt), edit point 1 + out handle, close, 20 samples, then apply (inflate radius 0.09) | 100 | 1.370 | 67 | 44 | 31.6 | add 7.2, edit 8.7, apply 41.7 |
+
+Samples per segment changes the sampled polyline (49 against 193 points) but not the dabs (27): dabs are spaced by `spacing * radius` along the path, so the sculpted result and cost follow the path length, not the sampling density.
+
+### Dynamic topology (release binary, 2 threads): in-place refinement keeping sculpt layers
+
+| Run | Result |
+| --- | --- |
+| Sphere res 64 with layer "detail" (8 blocks); `dyn-topo --refine` 64 -> 128 | 386.1 ms CLI call, layer blocks 8 -> 36 |
+| Same; `dyn-topo --refine` 128 -> 256 | 1,745.4 ms CLI call, layer blocks 36 -> 160 |
+| Sphere res 32 with layer "detail"; draw stroke radius 0.04 strength 0.8 with `--dyn-topo` | 2 steps to res 128, 1 dab, 8 blocks changed, layer blocks 8 -> 44, 483.2 ms stroke (673.2 ms CLI call) |
+| Same stroke with dynamic topology off | 0 steps, res 32, 8 blocks changed, 0.4 ms stroke (13.5 ms CLI call) |
+| Head res 64 with layer "wrinkle"; clay stroke radius 0.03 strength 0.8 with `--dyn-topo` | 2 steps to res 256, 1 dab, 18 blocks changed, layer kept (18 blocks), 746,142 triangles, 1,353.8 ms stroke (2,960.7 ms CLI call including load, extraction and save) |
+
+The `--refine` CLI command also extracts the mesh to report triangle counts, which adds to its wall time; the stroke rows measure the refine inside a stroke. The res-256 refine is the cost driver (about 1.1 to 1.7 s on 2 vCPUs); the tiny stroke at res 32 pays 0.48 s for two steps to res 128.
+
+### Mask-aware deformation (release binary, 2 threads): Grab on the head res 64, nose, radius 0.12, strength 0.8
+
+| Mask state | Blocks changed | Stroke ms |
+| --- | --- | --- |
+| Mask all (every cell protected) | 0 | 1.9 |
+| Mask cleared | 4 | 1.8 to 2.3 |
+
+### Painted mask export and import (release binary, 2 threads): head res 64, unwrapped, cavity mask (38,984 protected cells, 468 blocks)
+
+| Run | Result |
+| --- | --- |
+| `mask-export --res 512` | 8,775 B PNG, 79.6 ms export (CLI call 90.2 ms) |
+| `mask-export --res 1024` | 18,440 B PNG, 215.2 ms export (CLI call 225.6 ms) |
+| `mask-export --res 2048` | 45,685 B PNG, 722.8 ms export (CLI call 733.4 ms) |
+| `mask-import --png mask.png` (1024 px, into a cleared copy) | 64,970 cells, 44,513 protected cells in 297 blocks, 238.7 ms import (CLI call 246.5 ms), saved file 2,492,628 B |
+| Re-export of the imported document at 1024 px | 18,440 B PNG (surface cells identical to the original export) |
+| Export without a UV layout | exit 1: "no UV layout: run `gouge unwrap PATH` first" |
+| Export with a stale layout (after a stroke) | exit 1; message starts with `UV layout does not match the mesh (` and gives the layout and mesh vertex and triangle counts |
+
+### Material preview (release binary, 2 threads, llvmpipe): head res 128, 1024 x 1024, 1x supersample, clay
+
+| Run | render_ms (in-process) | CLI call ms | PNG bytes | Pixels differing from plain by more than 2/255 |
+| --- | --- | --- | --- | --- |
+| Plain (preview off) | 187.4 | 310.9 | 480,760 | — |
+| Preview, cavity 0, curvature 0 | 201.6 | 308.2 | 446,569 | not compared with plain: the preview shader is a different lighting model, not a copy of the plain shader |
+| Preview, cavity 0.8, curvature 0.8 | 198.5 | 337.5 | 487,244 | 216,292 of 1,048,576 (20.6%), mean abs difference 0.0173 |
+
+Cavity and curvature alone (preview 0/0 against 0.8/0.8) change 68,521 pixels (6.5%, mean abs difference 0.0051) with the softened thresholds, against 172,363 pixels (16.4%) before the one-ring smoothing and soft thresholds, which also removed the speckle seen on low-resolution meshes. In these three runs the render time differences are within llvmpipe noise on the shared VM; the preview path adds one CPU pass over the mesh vertices when the mesh is uploaded (not timed separately).
 
 ## v1.3.0 on the build VM (measured 2026-12-21)
 

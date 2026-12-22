@@ -107,3 +107,23 @@ Headless screenshots can pass `--tab uv|export|paint|subtools`, `--theme dark|li
 - **Thickness is an inward SDF march** along the normal capped at `thickness_max_voxels`; open thin sheets clamp to 1.0. **Curvature** is a single-radius Laplacian curvature approximation, not a multi-scale measure; **AO** is a 12-direction local horizon estimate and **cavity** a single-radius Laplacian, as in v1.2.0.
 - **The UV bake reads the active level only** and (like the world bake) writes no alpha channel. Colour uses raw per-vertex polypaint, so unpainted areas are the paint base colour.
 - **EXR output is uncompressed half-float scanline RGB** (no tiled, mip-mapped or ZIP-compressed EXR, no float32 option).
+
+## Painted mask maps (v1.4.0)
+
+The protection mask can leave Gouge as a painted PNG and come back through the same UV layout. This is separate from the six baked maps: a mask map is single-channel data, not a bake of the field.
+
+- **Export**: `gouge mask-export head.gouge --out maps --res 1024` (MCP `export_mask_map {out, res}`, editor Paint tab **Mask map** card, **Export mask**) writes `maps/mask.png`: 8-bit greyscale, `res` square (16 to 4096, default 1024), 255 = fully masked, 0 = free. Each covered texel takes the mask value of the grid cell nearest to its surface point (no interpolation, so painted edges stay crisp); uncovered pixels are filled from their neighbours (edge bleed).
+- **Import**: `gouge mask-import head.gouge --png painted.png` (MCP `import_mask_map {png}`, editor **Import mask**) reads an 8-bit grey or RGB PNG (RGB uses the red channel; 255 = masked, 0 = free), maps every covered texel to the nearest grid cell (strongest value wins), then grows masked cells through the grid band around the surface into cells no texel claimed (stopping one cell away from an unmasked cell) so the imported mask has the thickness of a mask painted on the document. Cells claimed by zero texels are set to 0. One undo step.
+- **Requirements**: both need a current UV layout for the active subtool (`gouge unwrap PATH` first). A missing layout fails with a message that asks for `gouge unwrap PATH` first; a layout whose triangle count no longer matches the mesh fails with `UV layout does not match the mesh (...)`.
+
+Measured on the build VM (release binary, 2 threads, head res 64, unwrapped, cavity mask with 39,529 protected cells in 477 blocks):
+
+| Step | Result |
+| --- | --- |
+| `mask-export --res 512` | 8,775 B, 82.8 ms (CLI call 95.3 ms) |
+| `mask-export --res 1024` | 18,440 B, 255.0 ms (CLI call 272.3 ms) |
+| `mask-export --res 2048` | 45,685 B, 1,060.4 ms (CLI call 1,076.0 ms) |
+| `mask-import --png mask.png` (1024 px, into a cleared copy) | 44,513 protected cells in 297 mask blocks, 576.4 ms (CLI call 591.7 ms) |
+| Re-export of the imported document at 1024 | 18,440 B; the surface cells are identical, so the PNG matches the original export |
+
+Limits: UV space only (no world-projection mask map); 8-bit PNG only (no 16-bit); the mask is tied to the mesh and its UV layout, so after a remesh or re-unwrap the PNG must be re-imported into the new layout; importing a mask with a different UV layout misplaces it without an error, because only the mesh vertex and triangle counts are checked.

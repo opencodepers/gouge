@@ -12,11 +12,15 @@ use glam::Vec3;
 use gouge_core::brush::{BrushKind, CURVE_MAX_POINTS};
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::{
-    bake_maps, build_shape, load_doc, save_doc, voxelize_mesh, write_bake_files, BakeFormat,
-    BakeOptions, BakeView, BrushParams, Falloff, FalloffCurve, NormalSpace, UvBakeOptions,
-    UvLayout, UvOptions, SHAPE_NAMES, UV_MAP_NAMES,
+    bake_maps, build_shape, load_doc, sample_curve, save_doc, voxelize_mesh, write_bake_files,
+    BakeFormat, BakeOptions, BakeView, BrushParams, CurveEdit, CurvePoint, DynamicTopology,
+    Falloff, FalloffCurve, NormalSpace, SplineCurve, UvBakeOptions, UvLayout, UvOptions,
+    SHAPE_NAMES, UV_MAP_NAMES,
 };
-use gouge_mesh::{bake_uv_maps, extract_doc_mesh, unwrap_mesh, write_obj_uv, Mesh};
+use gouge_mesh::{
+    bake_uv_maps, export_mask_map, extract_doc_mesh, import_mask_map, unwrap_mesh, write_obj_uv,
+    Mesh,
+};
 use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -254,6 +258,45 @@ struct BakeDone {
     result: Result<BakeSummary, String>,
 }
 
+/// Active surface-curve tool in the viewport.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurveTool {
+    /// Normal sculpting (no curve tool).
+    None,
+    /// Clicks on the surface place control points of a new or selected curve.
+    Draw,
+    /// Drag control points and tangent handles of the selected curve.
+    Edit,
+}
+
+/// What a curve drag is moving.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CurveDragKind {
+    Point,
+    InHandle,
+    OutHandle,
+}
+
+/// One curve drag in progress. The document is edited once, on pointer release; while the
+/// pointer is down the overlay draws a preview of the moved point or handle.
+struct CurveDrag {
+    curve: usize,
+    point: usize,
+    kind: CurveDragKind,
+    /// Original world position of the control point.
+    orig_pos: Vec3,
+    /// World position of the grabbed control point or handle knob at drag start.
+    knob: Vec3,
+    /// World point under the pointer where it was pressed (on the camera-facing plane
+    /// through `knob`). Deltas are measured from here, so the knob does not jump when egui
+    /// starts the drag a few pixels after the press.
+    start_hit: Vec3,
+    /// Current world point on that plane.
+    current: Vec3,
+    plane_n: Vec3,
+    moved: bool,
+}
+
 pub struct EditorApp {
     doc: Option<SculptDoc>,
     mesh: Option<Mesh>,
@@ -382,6 +425,31 @@ pub struct EditorApp {
     drag: Option<StrokeDrag>,
     cursor_world: Option<Vec3>,
     adapter_desc: Option<String>,
+    // ---- v1.4: surface curves
+    curve_tool: CurveTool,
+    selected_curve: usize,
+    curve_selected_point: Option<usize>,
+    spline_drag: Option<CurveDrag>,
+    /// Points of a new curve being drawn: the document gets the curve on the second point.
+    curve_draft: Vec<Vec3>,
+    /// Viewport rectangle from the last frame (for curve hit testing and tests).
+    viewport_rect: Option<Rect>,
+    /// The next Draw click starts a new curve instead of appending to the selected curve.
+    curve_new: bool,
+    // ---- v1.4: dynamic topology (mirrored into the document when changed)
+    dyn_topo_enabled: bool,
+    dyn_min_radius: f32,
+    dyn_max_res: f32,
+    dyn_max_steps: u32,
+    /// Text of the last dynamic topology refinement, e.g. "res 32 -> 128, 2 steps".
+    last_refine: Option<String>,
+    // ---- v1.4: mask map import and export (Paint tab)
+    mask_res: u32,
+    mask_dir: String,
+    // ---- v1.4: material preview (cavity and curvature from the mesh)
+    preview: bool,
+    preview_cavity: f32,
+    preview_curvature: f32,
 }
 
 impl Default for EditorApp {
@@ -509,6 +577,23 @@ impl EditorApp {
             drag: None,
             cursor_world: None,
             adapter_desc: None,
+            curve_tool: CurveTool::None,
+            selected_curve: 0,
+            curve_selected_point: None,
+            spline_drag: None,
+            curve_draft: Vec::new(),
+            viewport_rect: None,
+            curve_new: false,
+            dyn_topo_enabled: false,
+            dyn_min_radius: 4.0,
+            dyn_max_res: 1024.0,
+            dyn_max_steps: 3,
+            last_refine: None,
+            mask_res: 1024,
+            mask_dir: "mask".to_owned(),
+            preview: false,
+            preview_cavity: 0.7,
+            preview_curvature: 0.6,
         }
     }
 
@@ -1161,6 +1246,14 @@ impl EditorApp {
         self.path = path;
         self.drag = None;
         self.last_remesh = None;
+        self.curve_tool = CurveTool::None;
+        self.selected_curve = 0;
+        self.curve_selected_point = None;
+        self.spline_drag = None;
+        self.curve_draft.clear();
+        self.curve_new = false;
+        self.last_refine = None;
+        self.refresh_dyn_topo_from_doc();
         self.fit_camera();
         self.request_mesh();
         self.set_status(StatusKind::Good, message);
@@ -1768,6 +1861,9 @@ impl EditorApp {
             supersample: 1,
             wireframe: self.wireframe,
             light_background: theme::mode() == theme::ThemeMode::Light,
+            preview: self.preview,
+            cavity: self.preview_cavity,
+            curvature: self.preview_curvature,
         };
         if self.renderer.is_none() {
             let created = Renderer::new();
@@ -1917,7 +2013,7 @@ impl EditorApp {
             pts.push(drag.current);
         }
         let stats = doc.finish_stroke(drag.session, &pts);
-        let msg = format!(
+        let mut msg = format!(
             "{} stroke: {} dabs, {} blocks changed. Undo memory {:.1} MiB ({} steps).",
             stats.brush,
             stats.dabs,
@@ -1925,8 +2021,999 @@ impl EditorApp {
             doc.history_bytes() as f64 / 1048576.0,
             doc.undo_depth()
         );
+        if stats.dyn_topo_steps > 0 {
+            if let Some(res) = stats.dyn_topo_res {
+                let steps = stats.dyn_topo_steps;
+                let prev = res / 2f32.powi(steps as i32);
+                let text = format!(
+                    "res {:.0} -> {:.0}, {} step{}",
+                    prev,
+                    res,
+                    steps,
+                    if steps == 1 { "" } else { "s" }
+                );
+                msg.push_str(&format!(" Dynamic topology: {text}."));
+                self.last_refine = Some(text);
+            }
+        }
         self.set_status(StatusKind::Info, msg);
         self.request_mesh();
+    }
+
+    // ---------------------------------------------------------------- v1.4 curves
+
+    fn curve_index(&self) -> Option<usize> {
+        let doc = self.doc.as_ref()?;
+        let n = doc.curves().len();
+        if n == 0 {
+            None
+        } else {
+            Some(self.selected_curve.min(n - 1))
+        }
+    }
+
+    /// Active curve tool: "none", "draw" or "edit".
+    pub fn curve_tool(&self) -> &'static str {
+        match self.curve_tool {
+            CurveTool::None => "none",
+            CurveTool::Draw => "draw",
+            CurveTool::Edit => "edit",
+        }
+    }
+
+    /// Select the curve tool: "none", "draw" or "edit". Returns false for an unknown name or
+    /// when there is no sculpt to draw on.
+    pub fn set_curve_tool(&mut self, tool: &str) -> bool {
+        let t = match tool {
+            "none" => CurveTool::None,
+            "draw" => CurveTool::Draw,
+            "edit" => CurveTool::Edit,
+            _ => return false,
+        };
+        if t != CurveTool::None && self.doc.is_none() {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return false;
+        }
+        self.curve_tool = t;
+        self.spline_drag = None;
+        self.curve_draft.clear();
+        self.curve_new = t == CurveTool::Draw && self.curve_index().is_none();
+        self.viewport_dirty = true;
+        true
+    }
+
+    fn toggle_curve_tool(&mut self, tool: CurveTool) {
+        if self.curve_tool == tool {
+            self.set_curve_tool("none");
+        } else {
+            let name = match tool {
+                CurveTool::Draw => "draw",
+                CurveTool::Edit => "edit",
+                CurveTool::None => "none",
+            };
+            self.set_curve_tool(name);
+        }
+    }
+
+    /// Number of curves on the active subtool.
+    pub fn curve_count(&self) -> usize {
+        self.doc.as_ref().map_or(0, |d| d.curves().len())
+    }
+
+    /// Index of the selected curve (0 when there is none).
+    pub fn selected_curve_index(&self) -> usize {
+        self.curve_index().unwrap_or(0)
+    }
+
+    /// Selected control point of the selected curve, if any.
+    pub fn curve_selected_point(&self) -> Option<usize> {
+        self.curve_selected_point
+    }
+
+    /// Select control point `point` of the selected curve (None clears the selection).
+    pub fn set_curve_selected_point(&mut self, point: Option<usize>) -> bool {
+        let Some(doc) = &self.doc else {
+            return false;
+        };
+        let Some(ci) = self.curve_index() else {
+            return false;
+        };
+        if let Some(p) = point {
+            if p >= doc.curves()[ci].points.len() {
+                return false;
+            }
+        }
+        self.curve_selected_point = point;
+        self.viewport_dirty = true;
+        true
+    }
+
+    /// Viewport rectangle from the last frame, in screen points.
+    pub fn viewport_rect(&self) -> Option<Rect> {
+        self.viewport_rect
+    }
+
+    /// Screen position of control point `point` of the selected curve, from the last frame.
+    pub fn curve_point_screen(&self, point: usize) -> Option<Pos2> {
+        let rect = self.viewport_rect?;
+        let doc = self.doc.as_ref()?;
+        let ci = self.curve_index()?;
+        let preview = self.curve_preview(&doc.curves()[ci]);
+        let p = preview.points.get(point)?;
+        self.project_world(p.position(), rect)
+    }
+
+    /// Screen position of the in/out handle knob of control point `point`, from the last frame.
+    pub fn curve_handle_screen(&self, point: usize, out: bool) -> Option<Pos2> {
+        let rect = self.viewport_rect?;
+        let doc = self.doc.as_ref()?;
+        let ci = self.curve_index()?;
+        let preview = self.curve_preview(&doc.curves()[ci]);
+        if point >= preview.points.len() {
+            return None;
+        }
+        let world = Self::curve_handle_knob(&preview, point, out);
+        self.project_world(world, rect)
+    }
+
+    /// Number of mask blocks on the active level.
+    pub fn mask_blocks(&self) -> usize {
+        self.doc
+            .as_ref()
+            .map_or(0, |d| d.volume.stats().mask_blocks)
+    }
+
+    /// The selected curve with its points and handles (a copy).
+    pub fn selected_curve(&self) -> Option<SplineCurve> {
+        let doc = self.doc.as_ref()?;
+        let ci = self.curve_index()?;
+        doc.curves().get(ci).cloned()
+    }
+
+    /// Dynamic topology settings stored in the open document.
+    pub fn doc_dynamic_topology(&self) -> Option<DynamicTopology> {
+        self.doc.as_ref().map(|d| d.dynamic_topology().clone())
+    }
+
+    /// Resolution of the active level in voxels per world unit.
+    pub fn active_res(&self) -> f32 {
+        self.doc.as_ref().map_or(0.0, |d| d.volume.res)
+    }
+
+    /// Select curve `index`; returns false when it does not exist.
+    pub fn select_curve(&mut self, index: usize) -> bool {
+        let Some(doc) = &self.doc else {
+            return false;
+        };
+        if index >= doc.curves().len() {
+            return false;
+        }
+        self.selected_curve = index;
+        self.curve_selected_point = None;
+        self.curve_draft.clear();
+        self.spline_drag = None;
+        self.curve_new = false;
+        self.viewport_dirty = true;
+        true
+    }
+
+    /// True when the active brush settings differ from the selected curve's settings.
+    fn curve_uses_other_brush(&self) -> bool {
+        let Some(doc) = &self.doc else {
+            return false;
+        };
+        let Some(ci) = self.curve_index() else {
+            return false;
+        };
+        let c = &doc.curves()[ci];
+        c.brush != self.brush.name()
+            || (c.radius - self.radius).abs() > 1e-5
+            || (c.strength - self.strength).abs() > 1e-5
+            || c.falloff != self.falloff.name()
+            || (c.spacing - self.spacing).abs() > 1e-5
+    }
+
+    fn refresh_dyn_topo_from_doc(&mut self) {
+        if let Some(doc) = &self.doc {
+            let d = doc.dynamic_topology();
+            self.dyn_topo_enabled = d.enabled;
+            self.dyn_min_radius = d.min_radius_voxels;
+            self.dyn_max_res = d.max_res;
+            self.dyn_max_steps = d.max_steps;
+        }
+    }
+
+    /// Add a curve through world `points` with the active brush settings and select it.
+    /// Returns the index of the new curve.
+    pub fn do_add_curve_points(&mut self, points: &[Vec3]) -> Result<usize, String> {
+        let mut curve = SplineCurve {
+            name: String::new(),
+            closed: false,
+            points: Vec::new(),
+            brush: self.brush.name().to_owned(),
+            radius: self.radius,
+            strength: self.strength,
+            falloff: self.falloff.name().to_owned(),
+            spacing: self.spacing,
+            samples: gouge_core::CURVE_DEFAULT_SAMPLES,
+        };
+        curve.points = points.iter().map(|&p| CurvePoint::new(p)).collect();
+        let Some(doc) = &mut self.doc else {
+            return Err("create a sculpt first".to_owned());
+        };
+        curve.name = format!("curve {}", doc.curves().len() + 1);
+        let info = doc.add_curve(curve)?;
+        self.selected_curve = info.index;
+        self.curve_selected_point = Some(info.points.saturating_sub(1));
+        self.curve_draft.clear();
+        self.curve_new = false;
+        self.set_status(
+            StatusKind::Info,
+            format!(
+                "Curve '{}': {} points, {:.2} units. Switch to Edit handles to drag points and handles, or sculpt along it.",
+                info.name, info.points, info.length
+            ),
+        );
+        self.viewport_dirty = true;
+        Ok(info.index)
+    }
+
+    fn curve_hit(&self, pos: Pos2, rect: Rect) -> Option<Vec3> {
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let doc = self.doc.as_ref()?;
+        doc.volume
+            .raycast(origin, dir, 200.0)
+            .map(|(_, hit, _)| hit)
+    }
+
+    /// Project a world point into viewport pixels. None when the point is behind the camera.
+    fn project_world(&self, world: Vec3, rect: Rect) -> Option<Pos2> {
+        let aspect = rect.width() / rect.height().max(1.0);
+        let clip = self.camera.view_proj(aspect) * world.extend(1.0);
+        if clip.w <= 1e-5 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !ndc.x.is_finite() || !ndc.y.is_finite() {
+            return None;
+        }
+        Some(Pos2::new(
+            rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+            rect.top() + (0.5 - ndc.y * 0.5) * rect.height(),
+        ))
+    }
+
+    /// World point under `pos` on the camera-facing plane through `through`.
+    fn world_on_plane(&self, pos: Pos2, rect: Rect, through: Vec3, plane_n: Vec3) -> Option<Vec3> {
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let denom = dir.dot(plane_n);
+        if denom.abs() < 1e-6 {
+            return None;
+        }
+        let t = (through - origin).dot(plane_n) / denom;
+        if t > 0.0 {
+            Some(origin + dir * t)
+        } else {
+            None
+        }
+    }
+
+    /// World position of the in/out tangent handle knob of `point`. An explicit handle sits at
+    /// its stored offset; an automatic (zero) handle shows a hollow knob along the automatic
+    /// tangent so it can be dragged out.
+    fn curve_handle_knob(curve: &SplineCurve, point: usize, out: bool) -> Vec3 {
+        let n = curve.points.len();
+        if n == 0 || point >= n {
+            return Vec3::ZERO;
+        }
+        let p = &curve.points[point];
+        let pos = p.position();
+        if out && p.has_out() {
+            return p.out_world();
+        }
+        if !out && p.has_in() {
+            return p.in_world();
+        }
+        let pts: Vec<Vec3> = curve.points.iter().map(|q| q.position()).collect();
+        let prev = if curve.closed {
+            pts[(point + n - 1) % n]
+        } else if point > 0 {
+            pts[point - 1]
+        } else {
+            pos
+        };
+        let next = if curve.closed {
+            pts[(point + 1) % n]
+        } else if point + 1 < n {
+            pts[point + 1]
+        } else {
+            pos
+        };
+        let tangent = if curve.closed {
+            (next - prev) * 0.5
+        } else if point == 0 {
+            next - pos
+        } else if point == n - 1 {
+            pos - prev
+        } else {
+            (next - prev) * 0.5
+        };
+        let len = tangent.length();
+        let dir = if len > 1e-6 { tangent / len } else { Vec3::X };
+        let reach = (curve.radius.max(0.04) * 1.1).clamp(0.06, 0.22);
+        if out {
+            pos + dir * reach
+        } else {
+            pos - dir * reach
+        }
+    }
+
+    /// The selected curve with the in-progress drag applied (for the overlay only).
+    fn curve_preview(&self, curve: &SplineCurve) -> SplineCurve {
+        let mut out = curve.clone();
+        if let Some(drag) = &self.spline_drag {
+            if drag.moved && drag.point < out.points.len() {
+                let delta = drag.current - drag.start_hit;
+                let p = &mut out.points[drag.point];
+                match drag.kind {
+                    CurveDragKind::Point => {
+                        p.pos = (drag.orig_pos + delta).to_array();
+                    }
+                    CurveDragKind::InHandle => {
+                        p.in_handle = (drag.knob + delta - drag.orig_pos).to_array();
+                    }
+                    CurveDragKind::OutHandle => {
+                        p.out_handle = (drag.knob + delta - drag.orig_pos).to_array();
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn curve_draw_click(&mut self, pos: Pos2, rect: Rect) {
+        let Some(hit) = self.curve_hit(pos, rect) else {
+            self.set_status(
+                StatusKind::Warn,
+                "No surface under the cursor. Click on the sculpt to place a curve point.",
+            );
+            return;
+        };
+        if self.curve_new || self.curve_index().is_none() {
+            self.curve_draft.push(hit);
+            if self.curve_draft.len() < 2 {
+                self.set_status(
+                    StatusKind::Info,
+                    "Curve: first point placed. Click again on the surface for the second point.",
+                );
+            } else {
+                let pts = std::mem::take(&mut self.curve_draft);
+                if let Err(e) = self.do_add_curve_points(&pts) {
+                    self.set_status(StatusKind::Error, format!("Cannot add curve: {e}"));
+                }
+            }
+            self.viewport_dirty = true;
+            return;
+        }
+        let Some(ci) = self.curve_index() else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let len = doc.curves()[ci].points.len();
+        let edit = CurveEdit {
+            add_point: Some((len, hit.to_array())),
+            ..CurveEdit::default()
+        };
+        match doc.edit_curve(ci, &edit) {
+            Ok(info) => {
+                self.curve_selected_point = Some(info.points.saturating_sub(1));
+                self.set_status(
+                    StatusKind::Info,
+                    format!("Curve '{}': {} points.", info.name, info.points),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Error, format!("Curve edit failed: {e}")),
+        }
+        self.viewport_dirty = true;
+    }
+
+    fn curve_edit_begin(&mut self, pos: Pos2, rect: Rect) {
+        let Some(ci) = self.curve_index() else {
+            self.set_status(
+                StatusKind::Info,
+                "No curve yet. Use Draw curve to place points first.",
+            );
+            return;
+        };
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let curve = &doc.curves()[ci];
+        let plane_n = -self.camera.forward();
+        // Handle knobs of the selected point are hit first: they sit on top of the curve.
+        if let Some(sp) = self.curve_selected_point {
+            if sp < curve.points.len() {
+                for (kind, world) in [
+                    (
+                        CurveDragKind::InHandle,
+                        Self::curve_handle_knob(curve, sp, false),
+                    ),
+                    (
+                        CurveDragKind::OutHandle,
+                        Self::curve_handle_knob(curve, sp, true),
+                    ),
+                ] {
+                    if let Some(pp) = self.project_world(world, rect) {
+                        if pp.distance(pos) <= 11.0 {
+                            let orig_pos = curve.points[sp].position();
+                            let start_hit = self
+                                .world_on_plane(pos, rect, world, plane_n)
+                                .unwrap_or(world);
+                            self.spline_drag = Some(CurveDrag {
+                                curve: ci,
+                                point: sp,
+                                kind,
+                                orig_pos,
+                                knob: world,
+                                start_hit,
+                                current: start_hit,
+                                plane_n,
+                                moved: false,
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for (i, p) in curve.points.iter().enumerate() {
+            if let Some(pp) = self.project_world(p.position(), rect) {
+                let d = pp.distance(pos);
+                if d <= 12.0 && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((i, d));
+                }
+            }
+        }
+        if let Some((i, _)) = best {
+            self.curve_selected_point = Some(i);
+            let orig_pos = curve.points[i].position();
+            let start_hit = self
+                .world_on_plane(pos, rect, orig_pos, plane_n)
+                .unwrap_or(orig_pos);
+            self.spline_drag = Some(CurveDrag {
+                curve: ci,
+                point: i,
+                kind: CurveDragKind::Point,
+                orig_pos,
+                knob: orig_pos,
+                start_hit,
+                current: start_hit,
+                plane_n,
+                moved: false,
+            });
+            self.viewport_dirty = true;
+        }
+    }
+
+    fn curve_edit_update(&mut self, pos: Pos2, rect: Rect) {
+        let Some(plane_n) = self.spline_drag.as_ref().map(|d| d.plane_n) else {
+            return;
+        };
+        let Some(through) = self.spline_drag.as_ref().map(|d| d.knob) else {
+            return;
+        };
+        let Some(world) = self.world_on_plane(pos, rect, through, plane_n) else {
+            return;
+        };
+        if let Some(drag) = &mut self.spline_drag {
+            drag.current = world;
+            if (drag.current - drag.start_hit).length() > 0.002 {
+                drag.moved = true;
+            }
+        }
+        self.viewport_dirty = true;
+    }
+
+    fn curve_edit_end(&mut self) {
+        let Some(drag) = self.spline_drag.take() else {
+            return;
+        };
+        if !drag.moved {
+            self.viewport_dirty = true;
+            return;
+        }
+        let delta = drag.current - drag.start_hit;
+        let (label, edit) = match drag.kind {
+            CurveDragKind::Point => (
+                format!("Moved curve point {}", drag.point + 1),
+                CurveEdit {
+                    point: Some(drag.point),
+                    pos: Some((drag.orig_pos + delta).to_array()),
+                    ..CurveEdit::default()
+                },
+            ),
+            CurveDragKind::InHandle => (
+                format!("Edited in-handle of point {}", drag.point + 1),
+                CurveEdit {
+                    point: Some(drag.point),
+                    in_handle: Some((drag.knob + delta - drag.orig_pos).to_array()),
+                    ..CurveEdit::default()
+                },
+            ),
+            CurveDragKind::OutHandle => (
+                format!("Edited out-handle of point {}", drag.point + 1),
+                CurveEdit {
+                    point: Some(drag.point),
+                    out_handle: Some((drag.knob + delta - drag.orig_pos).to_array()),
+                    ..CurveEdit::default()
+                },
+            ),
+        };
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        match doc.edit_curve(drag.curve, &edit) {
+            Ok(info) => self.set_status(
+                StatusKind::Info,
+                format!(
+                    "{label} on '{}'. Drag the handles to bend the curve.",
+                    info.name
+                ),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, format!("Curve edit failed: {e}")),
+        }
+        self.viewport_dirty = true;
+    }
+
+    fn curve_edit_click(&mut self, pos: Pos2, rect: Rect) {
+        let Some(ci) = self.curve_index() else {
+            self.set_status(
+                StatusKind::Info,
+                "No curve yet. Use Draw curve to place points first.",
+            );
+            return;
+        };
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let curve = &doc.curves()[ci];
+        let mut best: Option<(usize, f32)> = None;
+        for (i, p) in curve.points.iter().enumerate() {
+            if let Some(pp) = self.project_world(p.position(), rect) {
+                let d = pp.distance(pos);
+                if d <= 12.0 && best.is_none_or(|(_, bd)| d < bd) {
+                    best = Some((i, d));
+                }
+            }
+        }
+        match best {
+            Some((i, _)) => {
+                self.curve_selected_point = Some(i);
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Curve point {} selected. Drag the point or one of its two handle knobs.",
+                        i + 1
+                    ),
+                );
+            }
+            None => self.curve_selected_point = None,
+        }
+        self.viewport_dirty = true;
+    }
+
+    /// Sculpt along the selected curve with the curve's own brush settings. One undo step.
+    pub fn do_sculpt_curve(&mut self) {
+        let Some(ci) = self.curve_index() else {
+            self.set_status(
+                StatusKind::Warn,
+                "No curve to sculpt along. Draw a curve first.",
+            );
+            return;
+        };
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let name = doc.curves()[ci].name.clone();
+        match doc.apply_curve(ci) {
+            Ok(stats) => {
+                let mut msg = format!(
+                    "Sculpted along curve '{}': {} dabs, {} blocks changed.",
+                    name, stats.dabs, stats.blocks_changed
+                );
+                if stats.dyn_topo_steps > 0 {
+                    if let Some(res) = stats.dyn_topo_res {
+                        let steps = stats.dyn_topo_steps;
+                        let prev = res / 2f32.powi(steps as i32);
+                        let text = format!(
+                            "res {:.0} -> {:.0}, {} step{}",
+                            prev,
+                            res,
+                            steps,
+                            if steps == 1 { "" } else { "s" }
+                        );
+                        msg.push_str(&format!(" Dynamic topology: {text}."));
+                        self.last_refine = Some(text);
+                    }
+                }
+                self.set_status(StatusKind::Info, msg);
+                self.request_mesh();
+            }
+            Err(e) => self.set_status(StatusKind::Error, format!("Curve sculpt failed: {e}")),
+        }
+    }
+
+    /// Remove the selected curve. Undoable.
+    pub fn do_remove_curve(&mut self) {
+        let Some(ci) = self.curve_index() else {
+            self.set_status(StatusKind::Warn, "No curve to remove.");
+            return;
+        };
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        match doc.remove_curve(ci) {
+            Ok(info) => {
+                let n = doc.curves().len();
+                self.selected_curve = if n == 0 { 0 } else { ci.min(n - 1) };
+                self.curve_selected_point = None;
+                self.curve_draft.clear();
+                self.spline_drag = None;
+                if n == 0 {
+                    self.curve_new = self.curve_tool == CurveTool::Draw;
+                }
+                self.set_status(StatusKind::Info, format!("Removed curve '{}'.", info.name));
+            }
+            Err(e) => self.set_status(StatusKind::Error, format!("Curve remove failed: {e}")),
+        }
+        self.viewport_dirty = true;
+    }
+
+    /// Open or close the selected curve (closed curves join the last point to the first).
+    pub fn do_close_curve(&mut self, closed: bool) {
+        let Some(ci) = self.curve_index() else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let edit = CurveEdit {
+            closed: Some(closed),
+            ..CurveEdit::default()
+        };
+        match doc.edit_curve(ci, &edit) {
+            Ok(info) => self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Curve '{}' is now {}.",
+                    info.name,
+                    if info.closed { "closed" } else { "open" }
+                ),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, format!("Curve edit failed: {e}")),
+        }
+        self.viewport_dirty = true;
+    }
+
+    /// Change the samples per segment of the selected curve (1 to 64).
+    pub fn do_set_curve_samples(&mut self, samples: u32) {
+        let Some(ci) = self.curve_index() else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let edit = CurveEdit {
+            samples: Some(samples.clamp(1, 64)),
+            ..CurveEdit::default()
+        };
+        match doc.edit_curve(ci, &edit) {
+            Ok(info) => self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Curve '{}': {} samples per segment ({} sampled points).",
+                    info.name, info.samples, info.sample_points
+                ),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, format!("Curve edit failed: {e}")),
+        }
+    }
+
+    /// Reset the in and out handles of the selected control point to automatic tangents.
+    pub fn do_auto_handles(&mut self) {
+        let Some(ci) = self.curve_index() else {
+            return;
+        };
+        let Some(sp) = self.curve_selected_point else {
+            self.set_status(StatusKind::Warn, "Select a control point first.");
+            return;
+        };
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let edit = CurveEdit {
+            point: Some(sp),
+            in_handle: Some([0.0, 0.0, 0.0]),
+            out_handle: Some([0.0, 0.0, 0.0]),
+            ..CurveEdit::default()
+        };
+        match doc.edit_curve(ci, &edit) {
+            Ok(info) => self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Point {} of '{}' uses automatic handles.",
+                    sp + 1,
+                    info.name
+                ),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, format!("Curve edit failed: {e}")),
+        }
+        self.viewport_dirty = true;
+    }
+
+    /// Copy the active brush kind, radius, strength, falloff and spacing onto the selected curve.
+    pub fn do_use_brush_for_curve(&mut self) {
+        let Some(ci) = self.curve_index() else {
+            return;
+        };
+        let brush = self.brush.name().to_owned();
+        let radius = self.radius;
+        let strength = self.strength;
+        let falloff = self.falloff.name().to_owned();
+        let spacing = self.spacing;
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        let edit = CurveEdit {
+            brush: Some(brush),
+            radius: Some(radius),
+            strength: Some(strength),
+            falloff: Some(falloff),
+            spacing: Some(spacing),
+            ..CurveEdit::default()
+        };
+        match doc.edit_curve(ci, &edit) {
+            Ok(info) => self.set_status(
+                StatusKind::Info,
+                format!(
+                    "Curve '{}' now uses {} (radius {:.3}, strength {:.2}).",
+                    info.name, info.brush, info.radius, info.strength
+                ),
+            ),
+            Err(e) => self.set_status(StatusKind::Error, format!("Curve edit failed: {e}")),
+        }
+    }
+
+    /// Last dynamic topology refinement text, e.g. "res 32 -> 128, 2 steps".
+    pub fn last_refine_text(&self) -> Option<&str> {
+        self.last_refine.as_deref()
+    }
+
+    /// Dynamic topology settings shown in the editor: (enabled, min_radius_voxels, max_res, max_steps).
+    pub fn dynamic_topology_ui(&self) -> (bool, f32, f32, u32) {
+        (
+            self.dyn_topo_enabled,
+            self.dyn_min_radius,
+            self.dyn_max_res,
+            self.dyn_max_steps,
+        )
+    }
+
+    /// Enable or disable dynamic topology on the open document.
+    pub fn set_dynamic_topology_enabled(&mut self, enabled: bool) -> bool {
+        self.apply_dynamic_topology(
+            enabled,
+            self.dyn_min_radius,
+            self.dyn_max_res,
+            self.dyn_max_steps,
+        )
+    }
+
+    /// Set every dynamic topology setting on the open document. Returns false on a rejected value.
+    pub fn set_dynamic_topology(
+        &mut self,
+        enabled: bool,
+        min_radius_voxels: f32,
+        max_res: f32,
+        max_steps: u32,
+    ) -> bool {
+        self.apply_dynamic_topology(enabled, min_radius_voxels, max_res, max_steps)
+    }
+
+    fn apply_dynamic_topology(
+        &mut self,
+        enabled: bool,
+        min_radius_voxels: f32,
+        max_res: f32,
+        max_steps: u32,
+    ) -> bool {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return false;
+        };
+        let opts = DynamicTopology {
+            enabled,
+            min_radius_voxels,
+            max_res,
+            max_steps,
+        };
+        match doc.set_dynamic_topology(opts) {
+            Ok(d) => {
+                self.dyn_topo_enabled = d.enabled;
+                self.dyn_min_radius = d.min_radius_voxels;
+                self.dyn_max_res = d.max_res;
+                self.dyn_max_steps = d.max_steps;
+                self.set_status(
+                    StatusKind::Info,
+                    format!(
+                        "Dynamic topology {}: refine when the brush radius covers fewer than {:.1} voxels (max res {:.0}, up to {} step{}).",
+                        if d.enabled { "on" } else { "off" },
+                        d.min_radius_voxels,
+                        d.max_res,
+                        d.max_steps,
+                        if d.max_steps == 1 { "" } else { "s" }
+                    ),
+                );
+                true
+            }
+            Err(e) => {
+                self.refresh_dyn_topo_from_doc();
+                self.set_status(StatusKind::Warn, format!("Dynamic topology: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Material preview settings: (on, cavity strength, curvature strength).
+    pub fn preview_settings(&self) -> (bool, f32, f32) {
+        (self.preview, self.preview_cavity, self.preview_curvature)
+    }
+
+    /// Turn the material preview on or off and set its cavity and curvature strength (0..=1).
+    pub fn set_preview_settings(&mut self, on: bool, cavity: f32, curvature: f32) {
+        self.preview = on;
+        self.preview_cavity = cavity.clamp(0.0, 1.0);
+        self.preview_curvature = curvature.clamp(0.0, 1.0);
+        self.viewport_dirty = true;
+    }
+
+    /// Mask map export resolution in pixels.
+    pub fn mask_res(&self) -> u32 {
+        self.mask_res
+    }
+
+    /// Export the painted mask through the UV layout to `dir/mask.png` (8-bit greyscale, white =
+    /// masked). Refused with a clear status when the active subtool has no UV layout.
+    pub fn do_export_mask(&mut self, dir: &str, res: u32) {
+        let dir_text = dir.trim().to_owned();
+        let Some(doc) = &self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return;
+        };
+        if doc.uv_layout().is_none() {
+            self.set_status(
+                StatusKind::Warn,
+                "No UV layout. Run Unwrap in the UV tab first.",
+            );
+            return;
+        }
+        if dir_text.is_empty() {
+            self.set_status(StatusKind::Warn, "Pass an output folder for the mask map.");
+            return;
+        }
+        let uv = doc.uv_layout().expect("checked above").clone();
+        let out_dir = PathBuf::from(&dir_text);
+        let mesh = extract_doc_mesh(doc, false);
+        let masked_blocks = doc.volume.stats().mask_blocks;
+        let start = Instant::now();
+        match export_mask_map(&doc.volume, &mesh, &uv, res) {
+            Ok(png) => {
+                if let Err(e) = std::fs::create_dir_all(&out_dir) {
+                    self.set_status(
+                        StatusKind::Error,
+                        format!("Cannot create mask map folder: {e}"),
+                    );
+                    return;
+                }
+                let path = out_dir.join("mask.png");
+                match std::fs::write(&path, &png) {
+                    Ok(()) => {
+                        let ms = start.elapsed().as_secs_f64() * 1000.0;
+                        self.set_status(
+                            StatusKind::Good,
+                            format!(
+                                "Exported mask map ({}x{}, {} B, {} mask blocks) in {:.0} ms -> {}",
+                                res,
+                                res,
+                                png.len(),
+                                masked_blocks,
+                                ms,
+                                path.display()
+                            ),
+                        );
+                    }
+                    Err(e) => self.set_status(
+                        StatusKind::Error,
+                        format!("Cannot write {}: {e}", path.display()),
+                    ),
+                }
+            }
+            Err(e) => self.set_status(StatusKind::Warn, format!("Mask export failed: {e}")),
+        }
+    }
+
+    /// Import a painted mask PNG through the UV layout onto the active level's mask. Undoable.
+    /// Returns true when mask cells were applied.
+    pub fn do_import_mask(&mut self, path: &str) -> bool {
+        let Some(doc) = &mut self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return false;
+        };
+        if doc.uv_layout().is_none() {
+            self.set_status(
+                StatusKind::Warn,
+                "No UV layout. Run Unwrap in the UV tab first.",
+            );
+            return false;
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_status(
+                    StatusKind::Error,
+                    format!("Cannot read mask PNG {path}: {e}"),
+                );
+                return false;
+            }
+        };
+        let uv = doc.uv_layout().expect("checked above").clone();
+        let mesh = extract_doc_mesh(doc, false);
+        let cells = match import_mask_map(&doc.volume, &mesh, &uv, &bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_status(StatusKind::Error, format!("Mask import failed: {e}"));
+                return false;
+            }
+        };
+        if cells.is_empty() {
+            self.set_status(
+                StatusKind::Warn,
+                "Mask import found no pixels under the UV layout.",
+            );
+            return false;
+        }
+        match doc.paint_mask_cells(&cells) {
+            Ok(stats) => {
+                self.request_mesh();
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Imported mask from {}: {} cells, {} protected cells ({} mask blocks).",
+                        std::path::Path::new(path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_owned()),
+                        cells.len(),
+                        stats.protected_cells,
+                        stats.mask_blocks
+                    ),
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, format!("Mask import failed: {e}"));
+                false
+            }
+        }
     }
 
     // ---------------------------------------------------------------- UI
@@ -1979,6 +3066,10 @@ impl EditorApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        if self.curve_tool != CurveTool::None && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.set_curve_tool("none");
+            self.set_status(StatusKind::Info, "Curve tool closed.");
+        }
         let (undo, redo, save, open, new) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             let shift = i.modifiers.shift;
@@ -2390,6 +3481,347 @@ impl EditorApp {
                     }
                     ui.add_space(8.0);
 
+                    // ---- v1.4 Curves: draw a curve on the surface, edit its handles and sculpt along it.
+                    theme::section_label(ui, "Curves");
+                    ui.add_space(2.0);
+                    let has_doc = self.doc.is_some();
+                    let curve_sel = self.curve_index();
+                    let curve_total = self.curve_count();
+                    ui.horizontal(|ui| {
+                        let r = theme::icon_button(
+                            ui,
+                            "pencil",
+                            "Draw curve: click the surface to place control points",
+                            self.curve_tool == CurveTool::Draw,
+                            has_doc,
+                        );
+                        self.control_rects.insert("curve_draw_tool", r.rect);
+                        if r.clicked() {
+                            self.toggle_curve_tool(CurveTool::Draw);
+                        }
+                        let r = theme::icon_button(
+                            ui,
+                            "grabber",
+                            "Edit handles: drag a control point, its in-handle or its out-handle",
+                            self.curve_tool == CurveTool::Edit,
+                            has_doc,
+                        );
+                        self.control_rects.insert("curve_edit_tool", r.rect);
+                        if r.clicked() {
+                            self.toggle_curve_tool(CurveTool::Edit);
+                        }
+                        let r = theme::icon_button(
+                            ui,
+                            "plus",
+                            "New curve: the next two clicks start a new curve",
+                            false,
+                            has_doc,
+                        );
+                        self.control_rects.insert("curve_new", r.rect);
+                        if r.clicked() && has_doc {
+                            if self.curve_tool != CurveTool::Draw {
+                                self.set_curve_tool("draw");
+                            }
+                            self.curve_new = true;
+                            self.curve_draft.clear();
+                            self.set_status(
+                                StatusKind::Info,
+                                "New curve: click the surface to place its first point.",
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if curve_total > 1 {
+                                if theme::icon_button(ui, "arrow-down", "Next curve", false, true)
+                                    .clicked()
+                                {
+                                    let i = (self.selected_curve_index() + 1) % curve_total;
+                                    self.select_curve(i);
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        self.selected_curve_index() + 1,
+                                        curve_total
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::muted())
+                                    .family(FontFamily::Monospace),
+                                );
+                                if theme::icon_button(ui, "arrow-up", "Previous curve", false, true)
+                                    .clicked()
+                                {
+                                    let i = (self.selected_curve_index() + curve_total - 1)
+                                        % curve_total;
+                                    self.select_curve(i);
+                                }
+                            } else if curve_total == 1 {
+                                ui.label(
+                                    RichText::new("1 / 1")
+                                        .size(11.5)
+                                        .color(theme::muted())
+                                        .family(FontFamily::Monospace),
+                                );
+                            }
+                        });
+                    });
+                    let curve_info = self
+                        .doc
+                        .as_ref()
+                        .and_then(|d| d.curves_info().ok())
+                        .and_then(|v| curve_sel.and_then(|i| v.get(i).cloned()));
+                    if let Some(info) = curve_info {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&info.name)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::text()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} pts · {:.2} units",
+                                        info.points, info.length
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::muted())
+                                    .family(FontFamily::Monospace),
+                                );
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "Brush {} · radius {:.3} · strength {:.2} · {} samples/segment",
+                                info.brush, info.radius, info.strength, info.samples
+                            ))
+                            .size(11.0)
+                            .color(theme::faint()),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let r = theme::action_button(
+                                ui,
+                                "pulse",
+                                "Sculpt along curve",
+                                false,
+                                has_doc,
+                            )
+                            .on_hover_text(
+                                "Apply the curve's brush along the whole sampled spline as one undo step",
+                            );
+                            self.control_rects.insert("curve_sculpt", r.rect);
+                            if r.clicked() {
+                                self.do_sculpt_curve();
+                            }
+                            let r = theme::icon_button(
+                                ui,
+                                "trash",
+                                "Remove the selected curve (undoable)",
+                                false,
+                                has_doc,
+                            );
+                            self.control_rects.insert("curve_remove", r.rect);
+                            if r.clicked() {
+                                self.do_remove_curve();
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let r = compact_segment_button(ui, "Closed", info.closed)
+                                .on_hover_text("Join the last point back to the first");
+                            self.control_rects.insert("curve_closed", r.rect);
+                            if r.clicked() {
+                                self.do_close_curve(!info.closed);
+                            }
+                            ui.label(RichText::new("Samples").size(12.0).color(theme::muted()));
+                            let mut samples = info.samples;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut samples)
+                                        .range(1..=64)
+                                        .speed(0.25),
+                                )
+                                .on_hover_text("Samples along each segment between two control points")
+                                .changed()
+                            {
+                                self.do_set_curve_samples(samples);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let has_point = self.curve_selected_point.is_some();
+                            let r = ui
+                                .add_enabled(
+                                    has_point,
+                                    egui::Button::new(RichText::new("Auto handles").size(11.0)),
+                                )
+                                .on_hover_text(
+                                    "Reset the selected point's in and out handles to automatic tangents",
+                                );
+                            self.control_rects.insert("curve_auto_handles", r.rect);
+                            if r.clicked() {
+                                self.do_auto_handles();
+                            }
+                            if self.curve_uses_other_brush() {
+                                let r = ui
+                                    .add(egui::Button::new(RichText::new("Use brush").size(11.0)))
+                                    .on_hover_text(
+                                        "Give the curve the active brush kind, radius, strength, falloff and spacing",
+                                    );
+                                self.control_rects.insert("curve_use_brush", r.rect);
+                                if r.clicked() {
+                                    self.do_use_brush_for_curve();
+                                }
+                            }
+                        });
+                        let note = match (self.curve_tool, self.curve_selected_point) {
+                            (CurveTool::Edit, Some(i)) => format!(
+                                "Point {} selected: drag the point or its two handle knobs in the viewport. Broken lines are auto handles, filled knobs are explicit handles.",
+                                i + 1
+                            ),
+                            (CurveTool::Edit, None) => {
+                                "Click a control point in the viewport to select it, then drag the point or its handles.".to_owned()
+                            }
+                            (CurveTool::Draw, _) => {
+                                "Click the surface to add a point to this curve. Press Esc to leave the tool.".to_owned()
+                            }
+                            (CurveTool::None, _) => {
+                                "Pick Draw curve or Edit handles above to work on the curve in the viewport.".to_owned()
+                            }
+                        };
+                        ui.label(RichText::new(note).size(10.5).color(theme::faint()));
+                    } else {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(if has_doc {
+                                "No curve yet. Pick Draw curve (pencil) and click the surface to place control points; the second click creates the curve."
+                            } else {
+                                "Create a sculpt to draw surface curves."
+                            })
+                            .size(11.0)
+                            .color(theme::faint()),
+                        );
+                    }
+                    ui.add_space(8.0);
+
+                    // ---- v1.4 Dynamic topology: refine the active level in place when the brush is finer than the grid.
+                    theme::section_label(ui, "Dynamic topology");
+                    ui.add_space(2.0);
+                    let mut dt_enabled = self.dyn_topo_enabled;
+                    let toggle = ui
+                        .checkbox(&mut dt_enabled, RichText::new("Refine on the fly").size(12.0))
+                        .on_hover_text(
+                            "Before a stroke, refine the active level in place while the brush radius covers fewer than the minimum number of voxels. Sculpt layers, masks, polygroups and paint resample onto the finer grid.",
+                        );
+                    self.control_rects.insert("dyn_topo_toggle", toggle.rect);
+                    if toggle.changed() && !self.set_dynamic_topology_enabled(dt_enabled) {
+                        dt_enabled = self.dyn_topo_enabled;
+                        let _ = dt_enabled;
+                    }
+                    let dt_on = self.dyn_topo_enabled;
+                    let mut min_r = self.dyn_min_radius;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Min radius").size(12.0).color(theme::muted()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.1} voxels", min_r))
+                                    .size(12.0)
+                                    .color(theme::text())
+                                    .family(FontFamily::Monospace),
+                            );
+                        });
+                    });
+                    ui.add_enabled(
+                        has_doc,
+                        egui::Slider::new(&mut min_r, 1.5..=12.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .on_hover_text("A brush radius covering fewer voxels than this refines the grid before the stroke.");
+                    if (min_r - self.dyn_min_radius).abs() > 1e-4 {
+                        let _ = self.set_dynamic_topology(
+                            self.dyn_topo_enabled,
+                            min_r,
+                            self.dyn_max_res,
+                            self.dyn_max_steps,
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Max resolution").size(12.0).color(theme::muted()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut max_res = self.dyn_max_res;
+                            if ui
+                                .add_enabled(
+                                    has_doc,
+                                    egui::DragValue::new(&mut max_res)
+                                        .range(64.0..=2048.0)
+                                        .speed(8.0)
+                                        .suffix(" v/unit"),
+                                )
+                                .on_hover_text("Refinement stops at this resolution.")
+                                .changed()
+                            {
+                                let _ = self.set_dynamic_topology(
+                                    self.dyn_topo_enabled,
+                                    self.dyn_min_radius,
+                                    max_res,
+                                    self.dyn_max_steps,
+                                );
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Max steps").size(12.0).color(theme::muted()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut steps = self.dyn_max_steps;
+                            if ui
+                                .add_enabled(
+                                    has_doc,
+                                    egui::DragValue::new(&mut steps).range(1..=4).speed(0.1),
+                                )
+                                .on_hover_text("Largest number of doublings one stroke may do.")
+                                .changed()
+                            {
+                                let _ = self.set_dynamic_topology(
+                                    self.dyn_topo_enabled,
+                                    self.dyn_min_radius,
+                                    self.dyn_max_res,
+                                    steps,
+                                );
+                            }
+                        });
+                    });
+                    if let Some(doc) = &self.doc {
+                        let res = doc.volume.res;
+                        theme::kv_row(
+                            ui,
+                            "Active grid",
+                            &format!(
+                                "{:.0} v/unit · {:.2} mm voxel",
+                                res,
+                                gouge_core::doc::voxel_mm_for_res(res)
+                            ),
+                        );
+                    }
+                    if let Some(text) = &self.last_refine {
+                        theme::kv_row(ui, "Last refine", text);
+                    }
+                    ui.label(
+                        RichText::new(if dt_on && has_doc {
+                            "On: a brush that is finer than the grid doubles the resolution in place before the first dab. Layers stay on the active level; higher multires levels are removed (undo restores them)."
+                        } else if has_doc {
+                            "Off: brushes always work at the active grid resolution. Turn it on to add fine detail with small brushes without a manual subdivide."
+                        } else {
+                            "Create a sculpt to use dynamic topology."
+                        })
+                        .size(10.5)
+                        .color(theme::faint()),
+                    );
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
                     // Symmetry: mirror planes X, Y and Z, and radial copies around the Y axis.
                     let enabled = self.doc.is_some();
                     let mut sym = self.symmetry().unwrap_or_default();
@@ -2700,6 +4132,79 @@ impl EditorApp {
                             }
                         }
                     });
+                    // ---- v1.4 Material preview: cavity and curvature from the mesh.
+                    let mut prev_on = self.preview;
+                    let prev_resp = ui
+                        .checkbox(&mut prev_on, RichText::new("Material preview").size(12.0))
+                        .on_hover_text(
+                            "Studio preview material that reacts to the sculpt: darkens cavity creases and highlights convex curvature, both measured from the mesh.",
+                        );
+                    self.control_rects.insert("preview_toggle", prev_resp.rect);
+                    if prev_resp.changed() {
+                        self.set_preview_settings(
+                            prev_on,
+                            self.preview_cavity,
+                            self.preview_curvature,
+                        );
+                    }
+                    let mut cav = self.preview_cavity;
+                    let mut cur = self.preview_curvature;
+                    let mut preview_changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cavity").size(12.0).color(theme::muted()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.2}", cav))
+                                    .size(12.0)
+                                    .color(theme::text())
+                                    .family(FontFamily::Monospace),
+                            );
+                        });
+                    });
+                    if ui
+                        .add_enabled(
+                            self.preview,
+                            egui::Slider::new(&mut cav, 0.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        )
+                        .on_hover_text("How strongly concave creases darken in the preview")
+                        .changed()
+                    {
+                        preview_changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Curvature").size(12.0).color(theme::muted()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.2}", cur))
+                                    .size(12.0)
+                                    .color(theme::text())
+                                    .family(FontFamily::Monospace),
+                            );
+                        });
+                    });
+                    if ui
+                        .add_enabled(
+                            self.preview,
+                            egui::Slider::new(&mut cur, 0.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        )
+                        .on_hover_text("How strongly convex ridges and edges catch the light in the preview")
+                        .changed()
+                    {
+                        preview_changed = true;
+                    }
+                    if preview_changed {
+                        self.set_preview_settings(self.preview, cav, cur);
+                    }
+                    ui.label(
+                        RichText::new("Preview follows the sculpt: cavity and curvature are recomputed from the mesh on every extraction.")
+                            .size(10.5)
+                            .color(theme::faint()),
+                    );
+                    ui.add_space(4.0);
                     let mut floor = self.show_floor;
                     if ui
                         .checkbox(
@@ -2722,6 +4227,10 @@ impl EditorApp {
                         ui.separator();
                         ui.add_space(6.0);
                         self.ui_mask(ui);
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        self.ui_mask_map(ui);
                     }
                     InspectorTab::Uv => {
                         self.ui_uv(ui);
@@ -4983,6 +6492,94 @@ impl EditorApp {
         }
     }
 
+    /// Mask map panel in the Paint tab: export the painted mask to mask.png through the UV
+    /// layout and import a painted mask PNG back onto the surface.
+    fn ui_mask_map(&mut self, ui: &mut Ui) {
+        theme::section_label(ui, "Mask map");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Resolution").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (res, label) in [(2048u32, "2048"), (1024, "1024"), (512, "512")] {
+                    if compact_segment_button(ui, label, self.mask_res == res).clicked() {
+                        self.mask_res = res;
+                    }
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Folder").size(12.0).color(theme::muted()));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.mask_dir)
+                    .desired_width(200.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if theme::icon_button(
+                ui,
+                "folder-open",
+                "Pick the output folder for mask.png",
+                false,
+                true,
+            )
+            .clicked()
+            {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Mask map output folder")
+                    .pick_folder()
+                {
+                    self.mask_dir = dir.display().to_string();
+                }
+            }
+        });
+        let has_uv = self.has_uv();
+        let has_doc = self.doc.is_some();
+        let can_export = has_doc && has_uv;
+        ui.horizontal(|ui| {
+            let r = theme::action_button(ui, "download", "Export mask", false, can_export)
+                .on_hover_text(
+                    "Write the painted mask as mask.png (8-bit greyscale, white = masked) through the UV layout",
+                );
+            self.control_rects.insert("mask_export", r.rect);
+            if r.clicked() {
+                let dir = self.mask_dir.clone();
+                let res = self.mask_res;
+                self.do_export_mask(&dir, res);
+            }
+            let r = theme::action_button(ui, "upload", "Import mask", false, can_export)
+                .on_hover_text(
+                    "Read a painted mask PNG through the UV layout onto the surface (undoable)",
+                );
+            self.control_rects.insert("mask_import", r.rect);
+            if r.clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Painted mask PNG")
+                    .add_filter("PNG image", &["png"])
+                    .pick_file()
+                {
+                    self.do_import_mask(&path.display().to_string());
+                }
+            }
+        });
+        if !has_doc {
+            ui.label(
+                RichText::new("Create a sculpt first.")
+                    .size(11.0)
+                    .color(theme::warning()),
+            );
+        } else if !has_uv {
+            ui.label(
+                RichText::new("Unwrap first in the UV tab to map a mask to and from a PNG.")
+                    .size(11.0)
+                    .color(theme::warning()),
+            );
+        }
+        ui.label(
+            RichText::new("mask.png is 8-bit greyscale through the UV layout: white protects a cell, black leaves it free. Import sets the mask of the active level and is undoable.")
+                .size(10.5)
+                .color(theme::faint()),
+        );
+    }
+
     fn ui_subtools(&mut self, ui: &mut Ui) {
         theme::section_label(ui, "Subtools");
         ui.add_space(2.0);
@@ -5527,12 +7124,111 @@ impl EditorApp {
         }
     }
 
+    /// Draw the selected curve over the viewport: sampled spline, control points, draft
+    /// points of a new curve and, in Edit handles mode, the selected point's handle knobs.
+    fn paint_curve_overlay(&self, painter: &egui::Painter, rect: Rect) {
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        if self.curve_tool == CurveTool::None {
+            return;
+        }
+        // Draft points of a new curve.
+        for &p in &self.curve_draft {
+            if let Some(pp) = self.project_world(p, rect) {
+                painter.circle_filled(pp, 5.5, theme::surface());
+                painter.circle_stroke(pp, 5.5, Stroke::new(2.0_f32, theme::brand()));
+            }
+        }
+        let Some(ci) = self.curve_index() else {
+            return;
+        };
+        let curve = &doc.curves()[ci];
+        let preview = self.curve_preview(curve);
+        let sampled = sample_curve(&preview).unwrap_or_default();
+        let screen: Vec<Option<Pos2>> = sampled
+            .iter()
+            .map(|&w| self.project_world(w, rect))
+            .collect();
+        // Dark halo first so the curve reads on light and dark surfaces.
+        for pair in screen.windows(2) {
+            if let (Some(a), Some(b)) = (pair[0], pair[1]) {
+                painter.line_segment([a, b], Stroke::new(5.0_f32, theme::alpha(theme::bg(), 160)));
+            }
+        }
+        for pair in screen.windows(2) {
+            if let (Some(a), Some(b)) = (pair[0], pair[1]) {
+                painter.line_segment([a, b], Stroke::new(2.25_f32, theme::brand()));
+            }
+        }
+        // Control points.
+        for (i, pt) in preview.points.iter().enumerate() {
+            let Some(pp) = self.project_world(pt.position(), rect) else {
+                continue;
+            };
+            let selected = self.curve_selected_point == Some(i);
+            let half = if selected { 5.0 } else { 3.5 };
+            let r = Rect::from_center_size(pp, Vec2::splat(half * 2.0));
+            painter.rect_filled(
+                r,
+                CornerRadius::same(2),
+                if selected {
+                    theme::brand()
+                } else {
+                    theme::surface()
+                },
+            );
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(2),
+                Stroke::new(1.5_f32, theme::brand()),
+                StrokeKind::Inside,
+            );
+        }
+        // Tangent handles of the selected point (Edit handles mode).
+        if self.curve_tool == CurveTool::Edit {
+            if let Some(sp) = self.curve_selected_point {
+                if sp < preview.points.len() {
+                    let base = preview.points[sp].position();
+                    if let Some(pb) = self.project_world(base, rect) {
+                        for (out, explicit) in [
+                            (false, preview.points[sp].has_in()),
+                            (true, preview.points[sp].has_out()),
+                        ] {
+                            let world = Self::curve_handle_knob(&preview, sp, out);
+                            let Some(ph) = self.project_world(world, rect) else {
+                                continue;
+                            };
+                            painter.line_segment(
+                                [pb, ph],
+                                Stroke::new(3.0_f32, theme::alpha(theme::bg(), 170)),
+                            );
+                            painter.line_segment([pb, ph], Stroke::new(1.25_f32, theme::text()));
+                            if explicit {
+                                painter.circle_filled(ph, 5.5, theme::brand());
+                                painter.circle_stroke(ph, 5.5, Stroke::new(1.5_f32, theme::bg()));
+                            } else {
+                                painter.circle_filled(ph, 5.5, theme::bg());
+                                painter.circle_stroke(
+                                    ph,
+                                    5.5,
+                                    Stroke::new(1.75_f32, theme::brand()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn viewport_panel(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::bg()).inner_margin(Margin::same(12)))
             .show(ctx, |ui| {
                 let avail = ui.available_size();
                 let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
+                self.viewport_rect = Some(rect);
                 let painter = ui.painter_at(rect);
 
                 // Drop hint while files hover over the window.
@@ -5594,7 +7290,17 @@ impl EditorApp {
                     ctx.set_cursor_icon(CursorIcon::Grabbing);
                 } else if response.drag_started_by(PointerButton::Primary) && !shift {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        if self.guide_mode {
+                        if self.curve_tool == CurveTool::Edit {
+                            // Hit test at the press origin: egui starts a drag only after the
+                            // pointer has moved a few pixels past the press.
+                            let press = ui
+                                .ctx()
+                                .input(|i| i.pointer.press_origin())
+                                .unwrap_or(pos);
+                            self.curve_edit_begin(press, rect);
+                        } else if self.curve_tool == CurveTool::Draw {
+                            // Drawing is click based; a drag in Draw mode does nothing.
+                        } else if self.guide_mode {
                             self.guide_begin(pos, rect);
                         } else if self.colour_mode {
                             self.colour_begin(pos, rect);
@@ -5603,12 +7309,15 @@ impl EditorApp {
                         }
                     }
                 } else if response.dragged_by(PointerButton::Primary)
-                    && (self.drag.is_some()
+                    && (self.spline_drag.is_some()
+                        || self.drag.is_some()
                         || self.guide_drag.is_some()
                         || self.colour_drag.is_some())
                 {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        if self.guide_mode {
+                        if self.spline_drag.is_some() {
+                            self.curve_edit_update(pos, rect);
+                        } else if self.guide_mode {
                             self.guide_update(pos, rect);
                         } else if self.colour_mode {
                             self.colour_update(pos, rect);
@@ -5619,12 +7328,25 @@ impl EditorApp {
                     }
                 }
                 if response.drag_stopped() {
-                    if self.guide_drag.is_some() {
+                    if self.spline_drag.is_some() {
+                        self.curve_edit_end();
+                    } else if self.guide_drag.is_some() {
                         self.guide_end();
                     } else if self.colour_drag.is_some() {
                         self.colour_end();
                     } else {
                         self.end_stroke();
+                    }
+                }
+                // Curve tools work on plain clicks: Draw places a control point, Edit selects
+                // the nearest control point of the selected curve.
+                if response.clicked() {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        match self.curve_tool {
+                            CurveTool::Draw => self.curve_draw_click(pos, rect),
+                            CurveTool::Edit => self.curve_edit_click(pos, rect),
+                            CurveTool::None => {}
+                        }
                     }
                 }
 
@@ -5648,9 +7370,13 @@ impl EditorApp {
                     );
                 }
 
-                // Brush cursor ring.
+                // Curve overlay: spline, control points and (in Edit handles mode) the tangent
+                // handles of the selected point.
+                self.paint_curve_overlay(&painter, rect);
+
+                // Brush cursor ring (hidden while a curve tool is active).
                 if let (Some(pos), Some(world)) = (hover, self.cursor_world) {
-                    if !dragging || self.drag.is_some() {
+                    if self.curve_tool == CurveTool::None && (!dragging || self.drag.is_some()) {
                         let eye = self.camera.eye();
                         let dist = (world - eye).length().max(0.05);
                         let px_per_unit = rect.height() * 0.5 / ((self.camera.fov_y * 0.5).tan() * dist);
@@ -5662,7 +7388,23 @@ impl EditorApp {
                 }
 
                 // Corner hint, above the camera preset row along the bottom edge.
-                let hint = "Left drag  Sculpt     Right drag  Orbit     Shift + right / Middle  Pan     Wheel  Zoom";
+                let hint = match self.curve_tool {
+                    CurveTool::Draw => {
+                        if !self.curve_draft.is_empty() {
+                            "Draw curve  Click the surface to place the next point     Esc  Close tool"
+                        } else if self.curve_new || self.curve_count() == 0 {
+                            "Draw curve  Click the surface to place the first point     Esc  Close tool"
+                        } else {
+                            "Draw curve  Click the surface to add a point     Esc  Close tool"
+                        }
+                    }
+                    CurveTool::Edit => {
+                        "Edit handles  Drag a control point or a handle knob     Right drag  Orbit     Wheel  Zoom"
+                    }
+                    CurveTool::None => {
+                        "Left drag  Sculpt     Right drag  Orbit     Shift + right / Middle  Pan     Wheel  Zoom"
+                    }
+                };
                 let hint_pos = Pos2::new(rect.left() + 14.0, rect.bottom() - 46.0);
                 painter.text(
                     hint_pos,

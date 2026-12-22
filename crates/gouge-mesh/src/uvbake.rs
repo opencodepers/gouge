@@ -35,6 +35,7 @@ use gouge_core::paint::PAINT_BASE;
 use gouge_core::threads;
 use gouge_core::volume::Volume;
 use gouge_core::UvLayout;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -664,4 +665,244 @@ pub fn bake_uv_maps(
         islands: uv.islands.len(),
         ms,
     })
+}
+
+/// Mask value (`0..=1`) at the grid cell nearest to a world point. The painted mask lives on
+/// grid cells, so nearest-cell sampling keeps sharp mask edges crisp through export and makes
+/// import the exact inverse mapping.
+fn mask_at_world(vol: &Volume, w: Vec3) -> f32 {
+    let g = vol.world_to_grid(w);
+    let q = [g.x.round() as i32, g.y.round() as i32, g.z.round() as i32];
+    vol.mask_at(q) as f32 / 255.0
+}
+
+fn check_mask_layout(mesh: &Mesh, uv: &UvLayout) -> Result<(), String> {
+    if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) {
+        return Err(format!(
+            "UV layout does not match the mesh (layout: {} vertices / {} triangles, mesh: {} vertices / {} triangles): unwrap again",
+            uv.vertices,
+            uv.triangles,
+            mesh.positions.len(),
+            mesh.triangle_count()
+        ));
+    }
+    if mesh.positions.is_empty() || mesh.indices.len() < 3 {
+        return Err("cannot map a mask for an empty mesh".to_owned());
+    }
+    Ok(())
+}
+
+/// Export the painted protection mask of `vol` through the UV layout `uv` of `mesh` as an
+/// 8-bit greyscale PNG (`res` x `res` pixels): 255 = fully masked, 0 = free. Pixels covered by
+/// the mesh take the mask value of the nearest grid cell; uncovered pixels are filled
+/// from their neighbours for 8 pixels and the rest stay 0 (free). Returns the PNG bytes.
+pub fn export_mask_map(
+    vol: &Volume,
+    mesh: &Mesh,
+    uv: &UvLayout,
+    res: u32,
+) -> Result<Vec<u8>, String> {
+    check_mask_layout(mesh, uv)?;
+    if !(16..=4096).contains(&res) {
+        return Err(format!(
+            "mask map resolution must be between 16 and 4096 (got {res})"
+        ));
+    }
+    let tris = build_tris(mesh, uv);
+    let (g, cells) = build_grid(&tris, res);
+    let rows: Vec<u32> = (0..res).collect();
+    let row_results: Vec<Vec<f32>> = threads::map_chunks(&rows, |chunk| {
+        let mut out = Vec::with_capacity(chunk.len());
+        for &iy in chunk {
+            let mut row = vec![f32::NAN; res as usize];
+            let cy = (iy as usize * g) / res as usize;
+            for (ix, slot) in row.iter_mut().enumerate() {
+                let cx = (ix * g) / res as usize;
+                let cell = &cells[cy * g + cx];
+                if cell.is_empty() {
+                    continue;
+                }
+                let q = Vec2::new(
+                    (ix as f32 + 0.5) / res as f32,
+                    1.0 - (iy as f32 + 0.5) / res as f32,
+                );
+                for &ti in cell {
+                    let tri = &tris[ti as usize];
+                    let Some(b) = barycentric(tri.uv, q) else {
+                        continue;
+                    };
+                    let p = tri.p(b);
+                    let m = mask_at_world(vol, p);
+                    *slot = if m.is_finite() {
+                        m.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    break;
+                }
+            }
+            out.push(row);
+        }
+        out
+    });
+    let mut buf: Vec<f32> = Vec::with_capacity(res as usize * res as usize);
+    for row in row_results {
+        buf.extend_from_slice(&row);
+    }
+    pad_buffer(&mut buf, res, 1, 8);
+    let data: Vec<u8> = buf
+        .iter()
+        .map(|&v| if v.is_nan() { 0 } else { quant8(v) })
+        .collect();
+    encode_png_gray8(res, res, &data)
+}
+
+/// Import a painted mask PNG through the UV layout `uv` of `mesh` onto grid cells of `vol`.
+/// The PNG must be 8-bit greyscale or RGB (RGB takes the red channel). Every texel covered by
+/// a triangle sets the grid cell nearest to its surface point; when several texels map to one
+/// cell the strongest mask value wins. Masked cells then grow through the grid band around
+/// the surface (cells no texel claimed) up to one cell away from an unmasked cell, so an
+/// imported mask has the same shell thickness as a mask painted on the document directly.
+/// Returns `(grid cell, value 0..=255)` pairs sorted by cell, ready for
+/// `SculptDoc::paint_mask_cells`. 255 = fully masked, 0 = free.
+pub fn import_mask_map(
+    vol: &Volume,
+    mesh: &Mesh,
+    uv: &UvLayout,
+    png: &[u8],
+) -> Result<Vec<([i32; 3], u8)>, String> {
+    check_mask_layout(mesh, uv)?;
+    let (w, h, _gray, data) = gouge_core::bake::decode_png_map(png)?;
+    let pixels = w as usize * h as usize;
+    if pixels == 0 || data.len() % pixels != 0 {
+        return Err("mask PNG has an unsupported pixel layout".to_owned());
+    }
+    let ch = data.len() / pixels;
+    if !matches!(ch, 1 | 3 | 4) {
+        return Err(format!(
+            "mask PNG must be 8-bit greyscale or RGB (got {ch} channels per pixel)"
+        ));
+    }
+    let texel = |ix: usize, iy: usize| -> u8 {
+        let iy = iy.min(h as usize - 1);
+        let ix = ix.min(w as usize - 1);
+        data[(iy * w as usize + ix) * ch]
+    };
+    let res = w;
+    let tris = build_tris(mesh, uv);
+    // Rasterise at the PNG's own resolution so UV coordinates line up with texel centres
+    // whatever square size the image has.
+    let (g, cells) = build_grid(&tris, res);
+    let rows: Vec<u32> = (0..h).collect();
+    let row_results: Vec<Vec<([i32; 3], u8)>> = threads::map_chunks(&rows, |chunk| {
+        let mut out: Vec<Vec<([i32; 3], u8)>> = Vec::with_capacity(chunk.len());
+        for &iy in chunk {
+            let mut cells_row: BTreeMap<[i32; 3], u8> = BTreeMap::new();
+            let cy = (iy as usize * g) / h as usize;
+            for ix in 0..w as usize {
+                let cx = (ix * g) / w as usize;
+                let cell = &cells[cy * g + cx];
+                if cell.is_empty() {
+                    continue;
+                }
+                let q = Vec2::new(
+                    (ix as f32 + 0.5) / w as f32,
+                    1.0 - (iy as f32 + 0.5) / h as f32,
+                );
+                for &ti in cell {
+                    let tri = &tris[ti as usize];
+                    let Some(b) = barycentric(tri.uv, q) else {
+                        continue;
+                    };
+                    let gp = vol.world_to_grid(tri.p(b));
+                    let key = [
+                        gp.x.round() as i32,
+                        gp.y.round() as i32,
+                        gp.z.round() as i32,
+                    ];
+                    let v = texel(ix, iy as usize);
+                    let slot = cells_row.entry(key).or_insert(0);
+                    if v > *slot {
+                        *slot = v;
+                    }
+                    break;
+                }
+            }
+            out.push(cells_row.into_iter().collect());
+        }
+        out
+    });
+    let mut merged: BTreeMap<[i32; 3], u8> = BTreeMap::new();
+    for row in row_results {
+        for (k, v) in row {
+            let slot = merged.entry(k).or_insert(0);
+            if v > *slot {
+                *slot = v;
+            }
+        }
+    }
+    // A mask painted on the document covers the whole grid band around the surface
+    // (`|f| <= BAND`), but a texel only names the nearest cell. Texels also mark the cells
+    // they round to as unmasked (value 0), so the import grows each covered cell through the
+    // in-band cells that no texel claimed (the inside of the shell). That restores the shell
+    // thickness without leaking across the surface into unmasked areas.
+    const STEPS: [(i32, i32, i32); 6] = [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ];
+    // Cells next to an unmasked claim stay unmasked too, so rounding gaps on the surface do
+    // not let the growth leak into convex (unmasked) areas.
+    let mut blocked: BTreeSet<[i32; 3]> = merged
+        .iter()
+        .filter(|(_, v)| **v == 0)
+        .map(|(k, _)| *k)
+        .collect();
+    for &k in &blocked.clone() {
+        for (dx, dy, dz) in STEPS {
+            let p = [k[0] + dx, k[1] + dy, k[2] + dz];
+            if vol.sample_grid_f(p).abs() <= gouge_core::BAND {
+                blocked.insert(p);
+            }
+        }
+    }
+    let mut grown: BTreeMap<[i32; 3], u8> = BTreeMap::new();
+    for (&k, &v) in &merged {
+        if v > 0 {
+            grown.insert(k, v);
+        }
+    }
+    for _ in 0..8 {
+        let mut next = grown.clone();
+        for (&k, &v) in &grown {
+            for (dx, dy, dz) in STEPS {
+                let p = [k[0] + dx, k[1] + dy, k[2] + dz];
+                if blocked.contains(&p) || grown.contains_key(&p) {
+                    continue;
+                }
+                if vol.sample_grid_f(p).abs() > gouge_core::BAND {
+                    continue;
+                }
+                let slot = next.entry(p).or_insert(0);
+                if v > *slot {
+                    *slot = v;
+                }
+            }
+        }
+        if next.len() == grown.len() {
+            break;
+        }
+        grown = next;
+    }
+    // Unmasked cells claimed by a zero texel are returned with value 0, so importing a blank
+    // mask clears the cells under the surface.
+    for (&k, &v) in &merged {
+        if v == 0 {
+            grown.entry(k).or_insert(0);
+        }
+    }
+    Ok(grown.into_iter().collect())
 }

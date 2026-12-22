@@ -681,7 +681,7 @@ fn v04_topology_tools_cover_retopo_polygroups_masks_and_subtools() {
             "tools/list must include {tool}"
         );
     }
-    assert_eq!(names.len(), 63);
+    assert_eq!(names.len(), 72);
 
     call_ok(
         &mut s,
@@ -1241,8 +1241,8 @@ fn v10_layer_tools_remesh_split_and_retopo_loops() {
     let bytes = std::fs::read(&doc).unwrap();
     assert_eq!(
         u16::from_le_bytes([bytes[6], bytes[7]]),
-        7,
-        "file is format v7"
+        8,
+        "file is format v8"
     );
     // Reopen from disk: layers, selection and strengths come back.
     let reopened = call_ok(
@@ -1326,7 +1326,7 @@ fn v11_symmetry_lazy_and_format_v6() {
         "create_document",
         json!({"shape": "sphere", "res": 24, "path": p, "symmetry_y": true, "radial": 4}),
     );
-    assert_eq!(created["format_version"], 7);
+    assert_eq!(created["format_version"], 8);
     assert_eq!(created["symmetry_x"], false);
     assert_eq!(created["symmetry_y"], true);
     assert_eq!(created["symmetry_z"], false);
@@ -1371,7 +1371,7 @@ fn v11_symmetry_lazy_and_format_v6() {
     assert_eq!(again["symmetry_y"], true);
     assert_eq!(again["symmetry_z"], true);
     assert_eq!(again["radial"], 6);
-    assert_eq!(again["format_version"], 7);
+    assert_eq!(again["format_version"], 8);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

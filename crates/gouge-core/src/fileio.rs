@@ -33,7 +33,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
 /// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 7;
+pub const FORMAT_VERSION: u16 = 8;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -129,6 +129,9 @@ struct SubToolHeader {
     active_layer: Option<usize>,
     #[serde(default)]
     uv: Option<UvHeader>,
+    /// Surface curves of the subtool (format version 8).
+    #[serde(default)]
+    curves: Vec<crate::curve::SplineCurve>,
 }
 
 fn default_radial() -> u32 {
@@ -148,6 +151,9 @@ struct HeaderV3 {
     symmetry_z: bool,
     #[serde(default = "default_radial")]
     radial: u32,
+    /// Dynamic topology settings (format version 8).
+    #[serde(default)]
+    dyn_topo: crate::doc::DynamicTopology,
     active_subtool: usize,
     subtools: Vec<SubToolHeader>,
 }
@@ -190,6 +196,10 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
         let uv = match &owned {
             Some(st) => st.uv.as_ref(),
             None => self_uv(doc),
+        };
+        let curves = match &owned {
+            Some(st) => st.curves.clone(),
+            None => doc.curves().to_vec(),
         };
         let mut level_headers = Vec::with_capacity(levels.len());
         for vol in levels {
@@ -274,6 +284,7 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             layers: layer_headers,
             active_layer,
             uv: uv_header,
+            curves,
         });
     }
     let header = HeaderV3 {
@@ -285,6 +296,7 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
         symmetry_y: doc.symmetry_y,
         symmetry_z: doc.symmetry_z,
         radial: doc.radial_count(),
+        dyn_topo: doc.dynamic_topology().clone(),
         active_subtool: doc.active_subtool(),
         subtools: sub_headers,
     };
@@ -512,6 +524,11 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
             layers,
             active_layer: if version >= 5 { sh.active_layer } else { None },
             uv,
+            curves: if version >= 8 {
+                sh.curves.clone()
+            } else {
+                Vec::new()
+            },
             layer_bases: BTreeMap::new(),
         });
     }
@@ -529,6 +546,10 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
         doc.symmetry_y = header.symmetry_y;
         doc.symmetry_z = header.symmetry_z;
         doc.radial = header.radial.clamp(1, 32);
+    }
+    if version >= 8 {
+        // Older files default to dynamic topology off.
+        let _ = doc.set_dynamic_topology(header.dyn_topo.clone());
     }
     Ok(doc)
 }

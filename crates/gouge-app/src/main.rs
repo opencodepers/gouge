@@ -15,7 +15,18 @@ struct Args {
     smoke_test: bool,
     view: Option<String>,
     tab: Option<String>,
+    /// Bare `--curve`: open the custom falloff curve editor (Sculpt tab screenshots).
     curve: bool,
+    /// Surface curve points "x,y,z;x,y,z" (the value form of `--curve`).
+    surface_curve: Option<String>,
+    curve_closed: bool,
+    dyn_topo: bool,
+    dyn_min_radius: Option<f32>,
+    preview: bool,
+    cavity: Option<f32>,
+    curvature: Option<f32>,
+    export_mask: Option<PathBuf>,
+    import_mask: Option<PathBuf>,
     bake: Option<PathBuf>,
     theme: String,
     unwrap: bool,
@@ -23,6 +34,23 @@ struct Args {
     bake_format: String,
     bake_maps: Option<String>,
     bake_res: Option<u32>,
+}
+
+fn next_arg(items: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
+    items
+        .next()
+        .ok_or_else(|| format!("missing value for {name}"))
+}
+
+fn parse_unit(name: &str, text: &str) -> Result<f32, String> {
+    let v: f32 = text
+        .parse()
+        .map_err(|_| format!("{name} must be a number between 0 and 1"))?;
+    if v.is_finite() && (0.0..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{name} must be between 0 and 1"))
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -37,6 +65,15 @@ fn parse_args() -> Result<Args, String> {
         view: None,
         tab: None,
         curve: false,
+        surface_curve: None,
+        curve_closed: false,
+        dyn_topo: false,
+        dyn_min_radius: None,
+        preview: false,
+        cavity: None,
+        curvature: None,
+        export_mask: None,
+        import_mask: None,
         bake: None,
         theme: "dark".to_owned(),
         unwrap: false,
@@ -45,29 +82,62 @@ fn parse_args() -> Result<Args, String> {
         bake_maps: None,
         bake_res: None,
     };
-    let mut items = std::env::args().skip(1);
+    let mut items = std::env::args().skip(1).peekable();
     while let Some(item) = items.next() {
-        let mut next = |name: &str| -> Result<String, String> {
-            items
-                .next()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
         match item.as_str() {
-            "--open" => args.open = Some(PathBuf::from(next("--open")?)),
-            "--demo" => args.demo = Some(next("--demo")?),
-            "--screenshot" => args.screenshot = Some(PathBuf::from(next("--screenshot")?)),
-            "--view" => args.view = Some(next("--view")?),
-            "--tab" => args.tab = Some(next("--tab")?),
-            "--curve" => args.curve = true,
-            "--bake" => args.bake = Some(PathBuf::from(next("--bake")?)),
-            "--theme" => args.theme = next("--theme")?,
+            "--open" => args.open = Some(PathBuf::from(next_arg(&mut items, "--open")?)),
+            "--demo" => args.demo = Some(next_arg(&mut items, "--demo")?),
+            "--screenshot" => {
+                args.screenshot = Some(PathBuf::from(next_arg(&mut items, "--screenshot")?))
+            }
+            "--view" => args.view = Some(next_arg(&mut items, "--view")?),
+            "--tab" => args.tab = Some(next_arg(&mut items, "--tab")?),
+            "--curve" => {
+                // Two forms: bare `--curve` opens the falloff curve editor (older scripts);
+                // `--curve "x,y,z;x,y,z"` draws a surface spline through those world points.
+                // A point list can start with a negative coordinate, so only `--` flags end it.
+                match items.peek() {
+                    Some(next) if !next.starts_with("--") => {
+                        args.surface_curve = Some(next_arg(&mut items, "--curve")?);
+                    }
+                    _ => args.curve = true,
+                }
+            }
+            "--curve-closed" => args.curve_closed = true,
+            "--dyn-topo" => args.dyn_topo = true,
+            "--dyn-min-radius" => {
+                let v: f32 = next_arg(&mut items, "--dyn-min-radius")?
+                    .parse()
+                    .map_err(|_| "--dyn-min-radius must be a number".to_owned())?;
+                if !(v.is_finite() && (1.5..=32.0).contains(&v)) {
+                    return Err("--dyn-min-radius must be between 1.5 and 32".to_owned());
+                }
+                args.dyn_min_radius = Some(v);
+            }
+            "--preview" => args.preview = true,
+            "--cavity" => {
+                let text = next_arg(&mut items, "--cavity")?;
+                args.cavity = Some(parse_unit("--cavity", &text)?);
+            }
+            "--curvature" => {
+                let text = next_arg(&mut items, "--curvature")?;
+                args.curvature = Some(parse_unit("--curvature", &text)?);
+            }
+            "--export-mask" => {
+                args.export_mask = Some(PathBuf::from(next_arg(&mut items, "--export-mask")?));
+            }
+            "--import-mask" => {
+                args.import_mask = Some(PathBuf::from(next_arg(&mut items, "--import-mask")?));
+            }
+            "--bake" => args.bake = Some(PathBuf::from(next_arg(&mut items, "--bake")?)),
+            "--theme" => args.theme = next_arg(&mut items, "--theme")?,
             "--unwrap" => args.unwrap = true,
-            "--bake-space" => args.bake_space = next("--bake-space")?,
-            "--bake-format" => args.bake_format = next("--bake-format")?,
-            "--bake-maps" => args.bake_maps = Some(next("--bake-maps")?),
+            "--bake-space" => args.bake_space = next_arg(&mut items, "--bake-space")?,
+            "--bake-format" => args.bake_format = next_arg(&mut items, "--bake-format")?,
+            "--bake-maps" => args.bake_maps = Some(next_arg(&mut items, "--bake-maps")?),
             "--bake-res" => {
                 args.bake_res = Some(
-                    next("--bake-res")?
+                    next_arg(&mut items, "--bake-res")?
                         .parse()
                         .map_err(|_| "--bake-res must be a positive integer".to_owned())?,
                 )
@@ -75,12 +145,12 @@ fn parse_args() -> Result<Args, String> {
             "--social-card" => args.social_card = true,
             "--smoke-test" => args.smoke_test = true,
             "--width" => {
-                args.width = next("--width")?
+                args.width = next_arg(&mut items, "--width")?
                     .parse()
                     .map_err(|_| "--width must be a positive integer".to_owned())?
             }
             "--height" => {
-                args.height = next("--height")?
+                args.height = next_arg(&mut items, "--height")?
                     .parse()
                     .map_err(|_| "--height must be a positive integer".to_owned())?
             }
@@ -110,7 +180,16 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --social-card     With --screenshot, render the brand social card\n\
   --view MODE       Initial viewport view: clay, painted, mask or polygroup\n\
   --tab NAME        Initial inspector tab: sculpt, paint, uv, topology, subtools or export\n\
-  --curve           With --screenshot, open the custom falloff curve editor (Sculpt tab)\n\
+  --curve [PTS]     With --screenshot: bare --curve opens the falloff curve editor;\n\
+                    --curve \"x,y,z;x,y,z\" draws a surface curve through those world points\n\
+  --curve-closed    With --curve PTS, close the surface curve\n\
+  --dyn-topo        With --screenshot (or at start), turn dynamic topology on\n\
+  --dyn-min-radius F  Minimum brush radius in voxels for dynamic topology (1.5 to 32)\n\
+  --preview         Turn the material preview (cavity and curvature) on\n\
+  --cavity F        Preview cavity strength, 0 to 1 (default 0.7)\n\
+  --curvature F     Preview curvature strength, 0 to 1 (default 0.6)\n\
+  --export-mask DIR With --screenshot, write mask.png through the UV layout first\n\
+  --import-mask PNG With --screenshot, import a painted mask PNG first\n\
   --bake DIR        With --screenshot, bake the maps into DIR first (Export tab)\n\
   --bake-space SP   Bake space with --bake: world (default) or uv\n\
   --bake-format F   UV bake format: png (default), png16 or exr\n\
@@ -120,7 +199,8 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --theme MODE      Editor theme: dark (default) or light (Primer tokens)\n\
   --smoke-test      Open the windowed editor, hold the window for 6 seconds, then close (for CI)\n\
   --width N         Screenshot width (default 1440)\n\
-  --height N        Screenshot height (default 900)\n  --version         Print the version",
+  --height N        Screenshot height (default 900)\n\
+  --version         Print the version",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -151,6 +231,15 @@ fn main() -> ExitCode {
             bake_format: args.bake_format.clone(),
             bake_maps: args.bake_maps.clone(),
             bake_res: args.bake_res,
+            preview: args.preview,
+            cavity: args.cavity,
+            curvature: args.curvature,
+            surface_curve: args.surface_curve.clone(),
+            curve_closed: args.curve_closed,
+            dyn_topo: args.dyn_topo,
+            dyn_min_radius: args.dyn_min_radius,
+            export_mask: args.export_mask.clone(),
+            import_mask: args.import_mask.clone(),
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,
@@ -165,6 +254,11 @@ fn main() -> ExitCode {
     let smoke = args.smoke_test;
     let view = args.view.clone();
     let tab = args.tab.clone();
+    let preview_on = args.preview;
+    let cavity = args.cavity.unwrap_or(0.7);
+    let curvature = args.curvature.unwrap_or(0.6);
+    let dyn_topo = args.dyn_topo;
+    let dyn_min_radius = args.dyn_min_radius;
     let theme_mode = match theme::ThemeMode::parse(&args.theme) {
         Some(m) => m,
         None => {
@@ -190,6 +284,7 @@ fn main() -> ExitCode {
         Box::new(move |cc| {
             theme::setup(&cc.egui_ctx);
             let mut app = EditorApp::new();
+            app.set_preview_settings(preview_on, cavity, curvature);
             if let Some(demo) = &demo {
                 let _ = app.load_demo(demo);
             }
@@ -201,6 +296,9 @@ fn main() -> ExitCode {
             }
             if let Some(t) = &tab {
                 app.set_inspector_tab(t);
+            }
+            if dyn_topo {
+                app.set_dynamic_topology(true, dyn_min_radius.unwrap_or(4.0), 1024.0, 3);
             }
             if smoke {
                 app.set_smoke_exit(8.0);

@@ -79,3 +79,25 @@ Block count follows where the falloff weight is non-zero: the narrow curve touch
 - Curve points snap nowhere: they are free, but `x` cannot leave 0..1 and each new point must stay between its neighbours in `x`. No undo inside the curve editor (closing the preset discards the curve).
 - The curve is not stored in `.gouge` strokes (strokes are not stored; `.gouge` format stays v6). The editor keeps the curve in the session and screenshot flags can pass `--curve`.
 - Trim and Polish cut against the local tangent plane of each dab, so a long stroke across a strongly curved surface cuts a series of facets, not one global plane (use Flatten for a single plane).
+
+## v1.4.0: sculpting along curves and mask-aware deformation
+
+A **surface curve** is a cubic Hermite spline through 2 to 64 control points (open or closed) with per-point in/out tangent handles. With no handle set on a side, the tangent is the Catmull-Rom tangent from the neighbouring points. Each curve stores the brush settings used to sculpt along it: `brush` (draw, inflate, smooth, flatten, clay, trim, polish, pinch or grab), `radius` (world units, default 0.1), `strength` (-1..1, default 0.5), `falloff` (smooth, linear, dome, sharp or curve; default smooth), `spacing` (fraction of radius, default 0.25) and `samples` (samples per segment, 1 to 64, default 12).
+
+**Sculpting along a curve** (`apply_curve` / `gouge curve --apply` / editor **Sculpt along curve**) samples the spline, snaps every sample to the surface, and applies the curve's brush along the whole path as one undo step with the document symmetry. With dynamic topology on, the active level refines in place first when the brush radius is finer than the voxel grid. `curve_samples` returns the snapped polyline (world points) without sculpting, so the editor can draw it.
+
+```
+# Add a curve over the brow, edit its handles, then sculpt along it
+gouge curve head.gouge --points "-0.26,0.16,0.24;-0.12,0.20,0.26;0.02,0.21,0.27" --brush clay --radius 0.07 --strength 0.7 --name "brow arc"
+gouge curve head.gouge --edit 0 --point 1 --out 0.04,0.10,0.0 --closed --samples 20
+gouge curve head.gouge --apply 0
+gouge curve --list head.gouge
+gouge curve head.gouge --remove 0
+```
+
+- **Editor** (Sculpt tab, **Curves** card): **Draw curve** (pencil) places points on the surface; **Edit handles** (grabber) drags control points and handle knobs (the edit is applied once on release; Esc cancels); **New curve** (plus), previous/next, **Sculpt along curve** (pulse), **Remove** (trash), **Closed**, **Samples**, **Auto handles** and **Use brush** (copy the current brush size and strength). The viewport overlays the sampled spline, control points and handle knobs.
+- **MCP**: `add_curve`, `edit_curve`, `apply_curve`, `list_curves`, `remove_curve`.
+
+**Dynamic topology during curve and brush strokes.** With **Refine on the fly** on (Sculpt tab, **Dynamic topology** card), a stroke whose radius covers fewer than `min_radius_voxels` voxels (1.5 to 32, default 4) refines the active level in place: twice the resolution per step, up to `max_steps` (1 to 4, default 2) steps and `max_res` voxels per unit (default 1024). Sculpt layers of the active level are resampled and kept; higher multires levels are removed (undo restores). Measured on the build VM: sphere res 32 with layer "detail", radius 0.04 stroke, 2 steps to res 128 in 238 ms of stroke time (CLI call 312 ms); head res 64 with layer "wrinkle", radius 0.03 clay, 2 steps to res 256 (746,142 triangles) in 826 ms (CLI call 1,135 ms).
+
+**Mask-aware deformation.** Grab and Pinch weight their displacement by a 7-point blurred mask instead of skipping masked cells, and Draw blends its push by `(1 - mask)` at the dab centre. The other brushes keep the hard skip of cells with mask >= 128. When no cell in the dab is masked, the old formulas run unchanged (the golden hashes are identical). The Soft mask is not a separate control: paint a mask with the **Mask** brush or `gouge mask-*`, then sculpt with Grab, Pinch or Draw near the edge.
