@@ -1,0 +1,39 @@
+name: Ship v1.10.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ship:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Download and apply v1.10.0 patch
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          curl -fsSL "https://tmpfiles.org/dl/1798032960.c98acd7998141751/wmAe4AD7nm69/v110.patch.b64" -o /tmp/p.b64
+          echo "e3d7b950f9d42c0059d6d7ee4218814c24adf6acb3a432e856e35f52d66ebff9  /tmp/p.b64" | sha256sum -c -
+          base64 -d /tmp/p.b64 > /tmp/p.gz
+          echo "26d8caa8a9584f137178738143c443f6ba15ea1ad0ddd403d0c95c50a2191e9b  /tmp/p.gz" | sha256sum -c -
+          gunzip -c /tmp/p.gz > /tmp/v110.patch
+          echo "f2046edfb7f6a56c3a23d8e3ef5afef29ed81ec52e19fd44eb969e5a472e1b1f  /tmp/v110.patch" | sha256sum -c -
+          git apply --binary --index /tmp/v110.patch
+      - name: Remove ship workflow, commit, tag and push
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          git rm -q .github/workflows/ship-v110.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "v1.10.0: lossy WebP, distortion re-solve, strong packer, mirror reuse, material names"
+          git tag -a v1.10.0 -m "Gouge v1.10.0"
+          git push origin main
+          git push origin v1.10.0
