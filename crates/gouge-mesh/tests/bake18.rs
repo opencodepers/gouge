@@ -105,18 +105,19 @@ fn udim_layout_bakes_each_tile_in_uv_and_cage_modes() {
     }
     assert!(res.map_coverage.iter().any(|m| m.tile == 0));
     assert!(res.map_coverage.iter().any(|m| m.tile == 1));
-    // A layout without tri_island information falls back to tile 0 only and the single-tile
-    // path (plain file names).
+    // Since format v12 tiles come from the global UV coordinates, so a layout without
+    // tri_island information still bakes both tiles (file names carry the UDIM labels).
     let mut flat = uv.clone();
     flat.tri_island.clear();
     assert!(flat.is_udim(), "islands still claim tile 1");
     let res_flat = bake_uv_maps(&low_doc.volume, &low_mesh, &flat, &opts, &|_| {}).unwrap();
-    assert_eq!(res_flat.map_coverage.len(), 2);
-    assert_eq!(res_flat.files[0].file_name, "normal.png");
+    assert_eq!(res_flat.map_coverage.len(), 4);
+    assert_eq!(res_flat.files[0].file_name, "normal_1001.png");
     assert!(res_flat
         .map_coverage
         .iter()
-        .all(|m| m.tile == 0 && m.covered > 0));
+        .any(|m| m.tile == 1 && m.covered > 0));
+    assert!(res_flat.map_coverage.iter().all(|m| m.covered > 0));
 
     // Cage bake honours tiles too.
     let cage_opts = CageBakeOptions {

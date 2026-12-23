@@ -190,8 +190,8 @@ fn udim_tiles_and_coverage() {
     let want = (uv.islands[0].uv_area + uv.islands[1].uv_area) / 2.0;
     assert!((uv.coverage - want).abs() < 1e-6);
     assert!(uv.islands[1].tile == 3);
-    // UVs are tile-local and unchanged by the move.
-    assert_eq!(uv.uvs[3], [0.6, 0.6]);
+    // Since format v12 UVs are global: the move translates island 1 by the tile cell (+3, 0).
+    assert_eq!(uv.uvs[3], [3.6, 0.6]);
     assert!(set_island_tile(&mut uv, 0, 100).is_err());
     assert!(set_island_tile(&mut uv, 5, 0).is_err());
 }
@@ -221,17 +221,25 @@ fn repack_packs_every_tile_into_the_unit_square() {
         "fill ratio {}",
         stats.fill_ratio
     );
+    // Global UVs over the used tile grid (tiles 0 and 1 sit in 0..=2 on u).
     for c in &uv.uvs {
         assert!(
-            (0.0..=1.0).contains(&c[0]) && (0.0..=1.0).contains(&c[1]),
+            (0.0..=2.0).contains(&c[0]) && (0.0..=1.0).contains(&c[1]),
             "{c:?}"
         );
     }
     for isl in &uv.islands {
         let b = isl.bbox;
+        let (cu, cv) = gouge_core::uv::udim_cell(isl.tile);
+        let (cu, cv) = (cu as f32, cv as f32);
         assert!(
-            b[0] >= -1e-6 && b[1] >= -1e-6 && b[2] <= 1.0 + 1e-6 && b[3] <= 1.0 + 1e-6,
-            "{b:?}"
+            b[0] >= cu - 1e-6
+                && b[1] >= cv - 1e-6
+                && b[2] <= cu + 1.0 + 1e-6
+                && b[3] <= cv + 1.0 + 1e-6,
+            "island {} tile {} bbox {b:?}",
+            isl.index,
+            isl.tile
         );
     }
     // Tile 1 holds only the moved island.
@@ -253,7 +261,7 @@ fn repack_packs_every_tile_into_the_unit_square() {
     assert!(!uv.rotate_to_fit);
     assert!(stats2.fill_ratio > 0.05 && stats2.fill_ratio <= 1.0 + 1e-5);
     for c in &uv.uvs {
-        assert!((0.0..=1.0).contains(&c[0]) && (0.0..=1.0).contains(&c[1]));
+        assert!((0.0..=2.0).contains(&c[0]) && (0.0..=1.0).contains(&c[1]));
     }
     // Margin validation and mismatched mesh.
     let bad = UvPackOptions {
