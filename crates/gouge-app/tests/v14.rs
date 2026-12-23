@@ -701,6 +701,19 @@ fn screenshot_smoke_with_surface_curve_dynamic_topology_and_preview() {
         turntable_elevation: None,
         turntable_radius: None,
         gif_per_frame: false,
+        uv_island_b: None,
+        uv_cross_tile: false,
+        uv_stitch_pick: false,
+        margin_brush: None,
+        margin_value: None,
+        margin_radius: None,
+        margin_points: None,
+        cage_mesh_push: false,
+        cage_mesh_op: None,
+        ao_denoise_mode: None,
+        exr_compression: None,
+        exr_tiles: None,
+        tile_res: Vec::new(),
     };
     screenshot::run(&opts).expect("screenshot with curve and preview");
     let png = std::fs::read(&out).expect("screenshot written");

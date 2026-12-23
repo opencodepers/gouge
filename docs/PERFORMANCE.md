@@ -1070,3 +1070,95 @@ Showcase run (head res 32 painted, 24 frames around Y at 512 x 512, 12 fps): 898
 - **Multi-scale maps are wider-radius local estimates.** `ao_wide` and `curvature_wide` reuse the same horizon and Laplacian estimators with larger radii (64 and 16 voxels by default); they are not multi-bounce AO or a second curvature scale (no fine plus wide pair beyond the two maps).
 - **Turntable is a fixed-camera spin with a 256-colour GIF.** One global palette for all frames, delay in whole centiseconds (12 fps gives 8 cs), no video container.
 - **Not verified on this VM:** live windowed interaction (headless egui pointer frames and screenshots only), native file dialogs on a real desktop, hardware GPU timings and the macOS/Windows binaries. The Xvfb windowed smoke test runs in CI. All render numbers above are llvmpipe CPU/software numbers.
+
+## v1.9.0 numbers (2026-12-23)
+
+VM reported: Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X 8-Core Processor, 4 vCPUs visible, 15,988 MiB RAM, llvmpipe LLVM 20.1.2 (`llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`). Release binaries. Script: `scripts/bench-v19.sh`; every operation ran 3 times, medians below. All render numbers are software (llvmpipe) numbers.
+
+### Chart merging, stitching, cross-tile packing and per-tile resolution
+
+Head res 48 (26,228 triangles), automatic unwrap: 33 islands (limit 448), coverage 0.508.
+
+| Operation | Median CLI call | Runs | Result |
+| --- | --- | --- | --- |
+| `uv-merge` islands 0+3 (shared mesh seam edge) | 21.39 ms | 20.44 / 21.58 / 21.39 | islands 33 -> 32 (limit 448), 6,952 triangles merged, mesh edge yes, scale 1.0599, rotation -45.41 deg |
+| `uv-stitch` picked edges 0:0 and 30:0 | 19.71 ms | 18.43 / 20.03 / 19.71 | islands 33 -> 32 (limit 448), 573 triangles merged |
+| `uv --tile` island to UDIM 1002 | 19.23 ms | 19.02 / 20.87 / 19.23 | tiles [1001, 1002] |
+| `uv --pack` per tile, margin 2 px | 29.55 ms | 27.92 / 29.55 / 30.89 | fill ratio 0.4921, cross_tile false |
+| `uv --pack --cross-tile`, margin 2 px | 38.01 ms | 42.94 / 34.76 / 38.01 | fill ratio 0.4536, cross_tile true, 2 of 33 islands span tiles |
+| `bake` normal,ao, `--tile-res 1001=192 --tile-res 1002=128` | 297.57 ms | 319.26 / 278.44 / 297.57 | bake 264.67 ms; normal_1001 192x192 20,149 B, normal_1002 128x128 7,764 B, ao 8,306 B / 2,920 B; coverage 0.548 (1001) / 0.359 (1002) |
+
+Cross-tile packing had a lower fill ratio than per-tile packing on two tiles (0.4536 against 0.4921) because it packs all 33 islands into one shelf rectangle; its gain is that islands are allowed to span the border (2 did on this layout).
+
+### Painted margins and editable cage mesh
+
+Head res 24 (3,264 vertices) with a res-48 high level and two draw strokes; unwrapped at level 0. Brush point (0.0, 0.30, 0.28), 256 x 256 px, envelope 0.05 (offset/mesh) or 0.05, ray mode envelope 0.05.
+
+| Operation | Median CLI call | Runs | Result |
+| --- | --- | --- | --- |
+| `margin` paint, radius 0.2, value +0.1 | 18.00 ms | 22.74 / 16.90 / 18.00 | 62 vertices painted of 3,264; values +0.001..+0.014 (quadratic falloff), mean +0.006 |
+| `margin` erase, radius 0.15 | 16.91 ms | 16.91 / 16.85 / 17.33 | 10 erased, 52 painted remain |
+| `cage --push`, radius 0.2, delta +0.02 | 17.52 ms | 16.11 / 17.52 / 18.06 | 88 vertices moved |
+| `cage --smooth`, 2 iterations, factor 0.5 | 20.52 ms | 23.45 / 20.52 / 15.66 | Laplacian smooth over low adjacency |
+| `cage --inflate` / `--deflate`, 0.01 | 20.22 / 19.44 ms | 19.03 / 20.22 / 21.51 and 19.08 / 19.44 / 20.47 | cage mesh stored |
+| `cage --reset` | 17.93 ms | 26.98 / 16.86 / 17.93 | back to automatic offset shell |
+| Cage bake, `--cage-mode ray` | 600.92 ms | 613.75 / 600.92 / 521.75 | bake 489.7 ms; coverage 0.460; normal 39,761 B, ao 15,624 B, curvature 25,396 B |
+| Cage bake, offset shell, fallback margin 0.0 | 894.09 ms | 918.08 / 894.09 / 544.39 | bake 530.7 ms (one 544 ms CLI outlier); coverage 0.460; normal 39,755 B, ao 15,641 B, curvature 25,296 B |
+| Cage bake, offset shell, 62 painted margins (+0.1), fallback 0.0 | 798.76 ms | 626.90 / 798.76 / 854.40 | bake 826.4 ms; coverage 0.460; normal 39,756 B, ao 15,639 B, curvature 25,294 B; margin source painted |
+| Cage bake, cage mesh (push, smooth, inflate, deflate applied) | 987.47 ms | 987.47 / 953.92 / 1017.94 | bake 995.4 ms; coverage 0.460; normal 47,339 B, ao 15,678 B, curvature 25,324 B; source edited |
+
+The cage mesh changed the normal map by 19.1% in size against ray (39,761 to 47,339 B) and the AO/curvature maps by under 0.8%; coverage was the same 0.460 in every mode. The painted-margin bake changed file sizes by under 0.05% against the fallback 0.0 offset shell on this smooth head: the margin moves the shell by less than the 0.05 envelope and the nearest-hit rule picks the same high points; its effect on deep cavities was not measured separately. Cage mesh mode was slower than the ray mode (bake 995.4 ms against 489.7 ms) and close to the offset shell's first run (bake 669.3 ms in that run); the edited cage sits near the low surface but the cone rays and nearest-hit search dominate.
+
+### Cone AO presets and bilateral denoise
+
+Head res 48, unwrapped, UV-space 256 x 256 px, ao only, cone 60 degrees, denoise 1 pass. Pixel statistics over the PNG (`roughness` is the mean absolute difference to the right neighbour).
+
+| Run | Median CLI call | Runs | Samples / filter | Mean | Roughness | File |
+| --- | --- | --- | --- | --- | --- | --- |
+| default preset, Blur | 702.85 ms | 603.05 / 729.50 / 702.85 | 32 / blur | 158.00 | 8.00 | 11,010 B |
+| default preset, Bilateral | 695.03 ms | 694.07 / 695.03 / 777.81 | 32 / bilateral | 158.01 | 7.97 | 10,918 B |
+| quality preset, Bilateral | 1208.65 ms | 1208.65 / 1255.04 / 1179.26 | 64 / bilateral | 158.01 | 7.96 | 10,883 B |
+| high preset, Bilateral | 2680.04 ms | 2554.10 / 2903.83 / 2680.04 | 128 / bilateral | 158.03 | 7.96 | 10,886 B |
+
+Stated plainly: the measured quality change is small. Bilateral lowers neighbour roughness from 8.00 to 7.97 against blur at 32 samples (0.4%); raising samples from 32 to 64 with bilateral moves the mean by 0.00 and roughness from 7.97 to 7.96 (0.1%) while the bake takes 1.74 times as long; 128 is 3.86 times the 32-sample cost for another 0.00 mean change. That is why 32 is the default and 64/128 are named presets. The earlier v1.8.0 measurement on the same head with the same mean statistic was AO mean 157.00 (16 samples) to 158.00 (64 samples), also a small change.
+
+### Compressed and tiled 32-bit float EXR
+
+Head res 48, unwrapped, UV-space 512 x 512 px, maps ao and curvature, `--format exr32`.
+
+| Mode | Median CLI call | Runs | ao.exr + curvature.exr | Total | Size against none |
+| --- | --- | --- | --- | --- | --- |
+| None (scanlines) | 1223.78 ms | 1275.40 / 1223.78 / 1201.31 | 1,057,045 + 1,057,045 B | 2,114,090 B | 100% |
+| ZIP (16-line blocks) | 1289.00 ms | 1328.54 / 1276.53 / 1289.00 | 333,873 + 493,419 B | 827,292 B | -60.9% |
+| ZIPS (1-line blocks) | 1785.76 ms | 1785.76 / 1712.98 / 1796.85 | 390,437 + 550,913 B | 941,350 B | -55.5% |
+| ZIP, 64 px tiles | 1298.82 ms | 1547.04 / 1298.82 / 1259.95 | 339,573 + 499,471 B | 839,044 B | -60.3% |
+| ZIP, 128 px tiles | 1503.45 ms | 1426.26 / 1768.93 / 1503.45 | 334,966 + 492,598 B | 827,564 B | -60.9% |
+
+Bake time inside each call: 1165.0 ms none, 1243.7 ms ZIP, 1762.1 ms ZIPS, 1209.1 ms ZIP tile 64, 1437.4 ms ZIP tile 128. ZIP adds about 79 ms of encode time over uncompressed; ZIPS (one zlib stream per scanline) adds about 597 ms; tiling itself costs little. Files were decoded bit-exact with the official OpenEXR 3.5.5 Python module (no blending or lossy step).
+
+### Animated WebP against GIF
+
+Sphere res 32, painted, llvmpipe, 12 fps, `--view painted`.
+
+| Run | Median CLI call | Runs | GIF | WebP | WebP / GIF | Render + encode |
+| --- | --- | --- | --- | --- | --- | --- |
+| Spin y, 12 frames 256 px, global GIF palette | 878.52 ms | 961.82 / 820.79 / 878.52 | 123,641 B | 323,690 B | **2.62x** | 852.1 ms |
+| Spin y, 12 frames 256 px, per-frame GIF palette | 1410.30 ms | 1410.30 / 1226.96 / 1513.98 | 129,382 B | 323,690 B | **2.50x** | 1485.8 ms |
+| Orbit 0->360, elev 20, 12 frames 256 px, global GIF palette | 891.94 ms | 891.94 / 904.96 / 710.97 | 125,588 B | 344,560 B | **2.74x** | 691.7 ms |
+| Spin y, 24 frames 512 px, global GIF palette | 2376.21 ms | 2420.26 / 2376.21 / 2023.21 | 562,558 B | 1,626,012 B | **2.89x** | 2009.5 ms |
+
+The v1.8.0 ratio on the first run was 14.6x (WebP 1,801,466 B against GIF 123,641 B); the new encoder reaches **2.50x to 2.89x GIF at equal frames**, under the 3x target. PNG totals for reference: 666,067 B (12 frames 256 px) and 3,599,738 B (24 frames 512 px). CLI times include rendering, PNG/GIF/WebP encoding and file writes; the 12-frame 256 px render alone was 272 ms in v1.8.0, so LZ77/cache/transform encoding and searching is the larger part of the time now.
+
+### v1.9.0 showcase run
+
+Real files in `examples/renders/v19-*`: 23 files. Chart scene (head res 24 + res 48 high level, 39 islands, limit 448): merge 39 -> 38 (3,451 triangles, scale 0.9173, rotation 82.76 deg), stitch 39 -> 38 (32 triangles, scale 0.5765, rotation -102.68 deg), tile 1002 and cross-tile pack fill 0.4012 with 3 spanning islands, per-tile bake normal+ao at 512/256 px: `normal_1001.png` 107,059 B, `normal_1002.png` 22,504 B, `ao_1001.png` 38,987 B, `ao_1002.png` 8,218 B, coverage 0.528 (1001) / 0.275 (1002). Margin and cage scene at 512 px, envelope 0.08: 62 painted margins, cage push/smooth/inflate/deflate, ray 930.0 ms, offset shell 1,806.8 ms, cage mesh 2,020.5 ms, all coverage 0.460; EXR 32 cage maps uncompressed against ZIP with 64 px tiles: normal 3,154,233 -> 1,541,258 B (-51.1%), ao 1,057,045 -> 367,094 B (-65.3%), curvature 1,057,045 -> 450,337 B (-57.4%). AO at 512 px: blur 32, bilateral 32, 64 and 128 PNGs; WebP 12-frame 256 px turntable against GIF. Editor screenshots: `v19-{uv,bake,cage}-{dark,light}.png` (1440 x 900, both Primer themes).
+
+### v1.9.0 limits relevant to these numbers
+
+- **All render numbers are software (llvmpipe) numbers** on the named VM; no hardware GPU was available. The 12-frame turntable times include rendering.
+- **Chart merge/stitch is not a distortion optimiser.** Merged charts keep the fitted transform; coverage and sizes above are from the benchmark head; other meshes can leave the 10 x 10 UV grid and be refused.
+- **The painted margin and cage mesh effects are scene dependent.** On the smooth benchmark head the painted margin changed map sizes by under 0.05% and the cage mesh changed the normal map by 19.1%; deep cavities and undercuts were not measured separately.
+- **AO quality change is small** (see the table and the statement above), and bilateral denoise only runs with cone AO.
+- **EXR compression/tile files were decoded bit-exact with OpenEXR 3.5.5** but not opened in Blender or Nuke on this VM; timings include the shared bake, so the encode difference is the difference between the bake_ms values.
+- **WebP is still lossless** and 2.50x to 2.89x the GIF size; GIF remains the smaller file.
+- **Not verified:** live windowed interaction, hardware GPU timings, native file dialogs, macOS and Windows binaries on real machines.

@@ -368,7 +368,45 @@ Not done in v1.8.0 (stated plainly):
 - **Still unverified on the build VM:** live windowed interaction (only headless egui pointer frames and headless screenshots), native file dialogs on a real desktop, hardware GPU timings and the macOS/Windows binaries. Software rendering used llvmpipe (LLVM 20.1.2).
 - **Carried over from v1.7.0:** the lasso is plane-projected and per-cell; selective AO still lets the selected region be occluded by the unselected surface; clip-curve Stroke mode cuts a swath on one fitted plane; bake_deformers is a grid resample; shell extraction copies attributes on the band of the active level only; the thickness check is a sampled directional estimate; adaptive remesh density; voxel-blocky split cut; level-local linear layers; loop-guided retopology as triangle pairing, not a quad layout; hosted Stability provider mock-tested only; prompt grammar curated; image blockout single-view; lazy mouse is path smoothing only; radial symmetry is around Y only and capped at 32.
 
+## v1.9.0: chart merging and stitching, painted margins, editable cage mesh, bilateral AO and compressed EXR, LZ77 WebP, multi-tile atlas (done)
+
+Closes the 448-island limit workaround, the remaining v1.8.0 cage limits, and the bilateral/EXR and WebP rows of "Later ideas". Results are in [PERFORMANCE.md](PERFORMANCE.md), the [CHANGELOG](CHANGELOG.md) and decision records D-109 to D-116; baking details are in [BAKING.md](BAKING.md). `.gouge` moves to **format version 12**.
+
+- [x] **Chart merging and hand stitching**: `merge_islands` along a shared mesh seam edge, `stitch_edges` on two picked edges with an orientation-preserving similarity fit, `IslandMergeResult` with before/after island counts, `UV_ISLAND_LIMIT = 448` shown in the UV panel and reported in JSON; undoable and saved; CLI `uv-merge`, `uv-stitch`, batch `uv` merge/stitch, MCP `merge_uv_islands`, `stitch_uv_edges`, editor chart count / limit, two-island Merge and Stitch pick tool
+- [x] **Painted per-vertex bake margins**: `vertex_margin` on `CageBakeOptions` (NaN = unpainted, fallback `margin`), interpolated per texel and honoured by the offset-shell bounds and all cone rays; doc paint/erase/clear/info as undoable saved state; CLI `margin`, batch `margin`, MCP `paint_margin` / `clear_margin` / `margin_info`, editor **Bake margin** brush rows and viewport brush
+- [x] **Editable cage mesh**: `CageMode::Mesh`, `cage_mesh` on the bake options, `auto_cage`, `cage_push`, `cage_smooth` (Laplacian), `cage_inflate` / deflate, `cage_valid`; doc set/clear/info undoable and saved; auto offset shell stays as its own labelled option; coverage per map for every mode; CLI `cage`, batch `cage`, MCP `cage_push` / `cage_smooth` / `cage_inflate` / `cage_reset` / `cage_info`, editor **Projection** row, Push / Smooth / Inflate / Deflate / Reset and cage wire preview
+- [x] **Bilateral AO denoise and cone AO presets**: `AoDenoiseMode::{Blur, Bilateral}` (5 x 5 range-weighted, default Bilateral), `DEFAULT_AO_SAMPLES = 32` with `AoQualityPreset::{Default 32, Quality 64, High 128}`; the measured gain from 64 over 32 was small (AO mean 158.01 to 158.01, roughness 7.97 to 7.96), stated plainly in the docs; CLI/MCP/batch fields and editor selectors
+- [x] **Compressed and tiled 32-bit float EXR**: `ExrCompression::{None, Zip, Zips}`, `ExrWriteOptions { compression, tiles }`, `encode_exr_f32_with`, `decode_exr_f32`; 512 px ao+curvature 2,114,090 B uncompressed to 827,292 B ZIP (-60.9%), ZIPS 941,350 B, ZIP tile 64 839,044 B; validated with OpenEXR 3.5.5; CLI/MCP/batch fields and editor EXR row
+- [x] **Real LZ77 WebP encoder**: LZ77 backward references with lazy matching, 256-entry colour cache, subtract-green and predictor transforms (16 x 16 tiles); measured 2.50x to 2.89x GIF at equal frames (12-frame 256 px spin 2.62x), under the 3x target; pixel-exact tests against Pillow
+- [x] **Multi-tile atlas editing**: global UDIM corner UVs, `UvIsland.tiles` and spanning islands, `cross_tile` packing over the used tile-grid rectangle, per-tile resolution (`tile_res`, `res_for_tile`) honoured by baking and per-tile file export; CLI/MCP/batch fields and editor Cross checkbox, Tile res row and spanning-aware active-tile UV canvas
+- [x] **Full quality UI**: new controls inside the 900 px fold at 1440 x 900 in both Primer themes, Octicons only, real tooltips; dark and light screenshots `examples/renders/v19-{uv,bake,cage}-{dark,light}.png`
+- [x] **`.gouge` format version 12**: global UVs, per-island `tiles`, cage vertices and painted margins in the payload; v1 to v11 files open (tile-local UVs shifted to global, `tiles = [tile]`, no cage or margins) and rewrite as v12
+- [x] **CLI, batch, MCP**: 71 commands (adds `uv-merge`, `uv-stitch`, `margin`, `cage`), batch steps `margin`, `cage`, `uv` merge/stitch and `pack.cross_tile`; MCP **104 tools**; server version `1.9.0`
+- [x] **Tests**: new `crates/gouge-core/tests/exr19.rs` (6) and `tests/webp.rs` (5), `crates/gouge-mesh/tests/bake19.rs` (4), `crates/gouge-cli/tests/v19.rs` (6), `crates/gouge-mcp/tests/v19.rs` (4), `crates/gouge-app/tests/v19.rs` (3); format-version assertions moved to 12; all tests pass; fmt and clippy with `-D warnings` pass; Xvfb windowed smoke runs in CI
+- [x] **Measured pass**: `scripts/bench-v19.sh` runs every measured operation 3 times on the named VM (merge/stitch, cross-tile pack, per-tile res bake, margin paint/erase, cage ops and three cage bake modes, AO presets and blur vs bilateral, EXR compression/tiles, WebP against GIF); tables in [PERFORMANCE.md](PERFORMANCE.md)
+- [x] **Showcase**: `scripts/build-v19-showcase.sh` produced 23 v1.9.0 files in `examples/renders/v19-*` and `assets/showcase/` (cross-tile per-tile-res bakes, painted-margin and cage-mesh maps, uncompressed against ZIP-tiled EXR, blur against bilateral AO, WebP against GIF, and 1440 x 900 dark and light editor screenshots of the UV, Bake and Cage panels)
+- [x] **Docs**: README, ROADMAP, CHANGELOG, SPEC (format v12), PERFORMANCE, BAKING, CLI, MCP, DECISIONS (D-109 to D-116) and `docs/releases/v1.9.0.md`
+- [x] **Release v1.9.0** with annotated tag, 9 assets, verified hashes and release notes
+
+Not done in v1.9.0 (stated plainly):
+
+- **Chart merge only joins islands that share a 3D mesh edge**; other pairs need two picked edges for stitching, the similarity fit cannot mirror a chart and rejects transforms outside the 10 x 10 UV grid, and merged charts are not re-solved for lower distortion.
+- **Cross-tile packing is a shelf pack over the used tile-grid rectangle**, not a global atlas optimiser; it can leave unused tile space and per-tile packing leaves spanning islands unchanged.
+- **The cage mesh has the low mesh topology** (one position per low vertex) with normal-direction push, Laplacian smooth and inflate/deflate; there is no shrinkwrap, snapping to high features, or topology change. Cage rays still use the low normal cone and nearest-hit rule, so deep undercuts can miss.
+- **Bilateral denoise is a fixed 5 x 5 filter** over covered pixels and only runs with cone AO; AO stays a local cone estimate, not path traced.
+- **EXR has no mipmaps, alpha or multi-level files**; ZIP/ZIPS/tiled files are validated with the OpenEXR 3.5.5 Python module bit-exact, not opened inside Blender or Nuke on this VM.
+- **WebP stays lossless VP8L** (no lossy VP8, no animation optimiser beyond LZ77/cache/transforms): 2.50x to 2.89x GIF, below the 3x target but still larger than GIF.
+- **Unwrap remains automatic LSCM** with dihedral and seam cuts; the 448-island limit still applies and the user reduces the count by merging or stitching.
+- **Still unverified on the build VM:** live windowed interaction (only headless egui pointer frames and headless screenshots), native file dialogs on a real desktop, hardware GPU timings and the macOS/Windows binaries. Software rendering used llvmpipe (LLVM 20.1.2).
+
 ## Later ideas (not scheduled)
+
+- Hair and fiber brushes, cloth simulation brushes
+- Path-traced or multi-bounce AO, temporal or edge-directed denoise
+- Turntable easing and keyframes, video containers (MP4/WebM), an optimised lossy WebP path
+- Tablet pressure support (wintab/xinput and udev on Linux)
+
+
 
 - Hair and fiber brushes, cloth simulation brushes
 - Chart merging and hand stitching for the 448-island limit; multi-tile atlas editing and cross-tile packing; painted per-vertex bake margins and an editable cage mesh

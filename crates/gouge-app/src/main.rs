@@ -72,6 +72,19 @@ struct Args {
     turntable_elevation: Option<f32>,
     turntable_radius: Option<f32>,
     gif_per_frame: bool,
+    uv_island_b: Option<usize>,
+    uv_cross_tile: bool,
+    uv_stitch_pick: bool,
+    margin_brush: Option<String>,
+    margin_value: Option<f32>,
+    margin_radius: Option<f32>,
+    margin_points: Option<String>,
+    cage_mesh_push: bool,
+    cage_mesh_op: Option<String>,
+    ao_denoise_mode: Option<String>,
+    exr_compression: Option<String>,
+    exr_tiles: Option<u32>,
+    tile_res: Vec<String>,
 }
 
 fn next_arg(items: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
@@ -157,6 +170,19 @@ fn parse_args() -> Result<Args, String> {
         turntable_elevation: None,
         turntable_radius: None,
         gif_per_frame: false,
+        uv_island_b: None,
+        uv_cross_tile: false,
+        uv_stitch_pick: false,
+        margin_brush: None,
+        margin_value: None,
+        margin_radius: None,
+        margin_points: None,
+        cage_mesh_push: false,
+        cage_mesh_op: None,
+        ao_denoise_mode: None,
+        exr_compression: None,
+        exr_tiles: None,
+        tile_res: Vec::new(),
     };
     let mut items = std::env::args().skip(1).peekable();
     while let Some(item) = items.next() {
@@ -283,6 +309,49 @@ fn parse_args() -> Result<Args, String> {
                 )
             }
             "--uv-pick-edge" => args.uv_pick_edge = true,
+            "--uv-island-b" => {
+                args.uv_island_b = Some(
+                    next_arg(&mut items, "--uv-island-b")?
+                        .parse()
+                        .map_err(|_| "--uv-island-b must be an island index".to_owned())?,
+                )
+            }
+            "--uv-cross-tile" => args.uv_cross_tile = true,
+            "--uv-stitch-pick" => args.uv_stitch_pick = true,
+            "--margin-brush" => args.margin_brush = Some(next_arg(&mut items, "--margin-brush")?),
+            "--margin-value" => {
+                args.margin_value = Some(
+                    next_arg(&mut items, "--margin-value")?
+                        .parse()
+                        .map_err(|_| "--margin-value must be a number".to_owned())?,
+                )
+            }
+            "--margin-radius" => {
+                args.margin_radius = Some(
+                    next_arg(&mut items, "--margin-radius")?
+                        .parse()
+                        .map_err(|_| "--margin-radius must be a number".to_owned())?,
+                )
+            }
+            "--margin-points" => {
+                args.margin_points = Some(next_arg(&mut items, "--margin-points")?)
+            }
+            "--cage-mesh-push" => args.cage_mesh_push = true,
+            "--cage-mesh-op" => args.cage_mesh_op = Some(next_arg(&mut items, "--cage-mesh-op")?),
+            "--ao-denoise-mode" => {
+                args.ao_denoise_mode = Some(next_arg(&mut items, "--ao-denoise-mode")?)
+            }
+            "--exr-compression" => {
+                args.exr_compression = Some(next_arg(&mut items, "--exr-compression")?)
+            }
+            "--exr-tiles" => {
+                args.exr_tiles = Some(
+                    next_arg(&mut items, "--exr-tiles")?
+                        .parse()
+                        .map_err(|_| "--exr-tiles must be an integer from 1 to 4096".to_owned())?,
+                )
+            }
+            "--tile-res" => args.tile_res.push(next_arg(&mut items, "--tile-res")?),
             "--cage-mode" => args.cage_mode = Some(next_arg(&mut items, "--cage-mode")?),
             "--bake-margin" => {
                 args.bake_margin = Some(
@@ -443,14 +512,27 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --uv-no-pack-rotate  Pack without rotating islands to fit\n\
   --uv-tile N       Assign the selected island to UDIM tile N (1001 to 1100) and activate it\n\
   --uv-pick-edge    Turn the per-edge seam pick tool on\n\
-  --cage-mode MODE  Cage projection: ray (default) or offset (shows the Offset shell controls)\n\
-  --bake-margin F   Per-vertex bake margin in world units, -0.5 to 0.5 (offset shell)\n\
-  --cage-rays N     Offset-shell rays per texel, 1 to 9 (default 5)\n\
-  --cage-cone F     Offset-shell cone half-angle in degrees, 0 to 60 (default 20)\n\
+  --uv-island-b N   Second island (B) for the Merge button (v1.9)\n\
+  --uv-cross-tile   Cross-tile packing across the used tile grid (v1.9)\n\
+  --uv-stitch-pick  Turn the stitch edge pick tool on (v1.9)\n\
+  --margin-brush T  Painted bake-margin brush: paint or erase (v1.9)\n\
+  --margin-value F  Painted bake margin in world units, -0.5 to 0.5\n\
+  --margin-radius F Margin brush radius in world units\n\
+  --margin-points PTS  Paint or erase a margin stroke along x,y,z;...\n\
+  --cage-mesh-push  Turn the cage push brush on (v1.9)\n\
+  --cage-mesh-op OPS  Comma list of cage mesh ops: init, smooth, inflate, deflate, push, reset\n\
+  --cage-mode MODE  Cage projection: ray (default), offset or mesh (Cage mesh)\n\
+  --bake-margin F   Fallback per-vertex bake margin in world units, -0.5 to 0.5\n\
+  --cage-rays N     Offset-shell and cage-mesh rays per texel, 1 to 9 (default 5)\n\
+  --cage-cone F     Cage ray cone half-angle in degrees, 0 to 60 (default 20)\n\
   --ao-cone          Cone-traced AO with denoise for bakes\n\
-  --ao-samples N    Cone AO rays per texel, 1 to 256 (default 64)\n\
+  --ao-samples N    Cone AO rays per texel, 1 to 256 (default 32; 64 and 128 are the quality presets)\n\
   --ao-cone-deg F   Cone AO half-angle in degrees, 0 to 90 (default 60)\n\
   --ao-denoise N    Cone AO denoise passes, 0 to 4 (default 1)\n\
+  --ao-denoise-mode M  AO denoise filter: bilateral (default) or blur\n\
+  --exr-compression C  EXR compression: none (default), zip or zips\n\
+  --exr-tiles N     EXR tile edge in pixels (default scanlines)\n\
+  --tile-res U:R    Per-tile resolution override, UDIM:resolution (repeatable)\n\
   --bake-format F   Bake format: png (default), png16, exr or exr32 (32-bit float EXR)\n\
   --bake-maps LIST  Comma list of UV bake maps (default: all six)\n\
   --bake-res N      Bake resolution with --bake (default 512)\n\
@@ -537,6 +619,19 @@ fn main() -> ExitCode {
             turntable_elevation: args.turntable_elevation,
             turntable_radius: args.turntable_radius,
             gif_per_frame: args.gif_per_frame,
+            uv_island_b: args.uv_island_b,
+            uv_cross_tile: args.uv_cross_tile,
+            uv_stitch_pick: args.uv_stitch_pick,
+            margin_brush: args.margin_brush.clone(),
+            margin_value: args.margin_value,
+            margin_radius: args.margin_radius,
+            margin_points: args.margin_points.clone(),
+            cage_mesh_push: args.cage_mesh_push,
+            cage_mesh_op: args.cage_mesh_op.clone(),
+            ao_denoise_mode: args.ao_denoise_mode.clone(),
+            exr_compression: args.exr_compression.clone(),
+            exr_tiles: args.exr_tiles,
+            tile_res: args.tile_res.clone(),
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,

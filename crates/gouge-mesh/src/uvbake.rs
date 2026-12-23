@@ -26,12 +26,12 @@
 use crate::Mesh;
 use glam::{Vec2, Vec3};
 use gouge_core::bake::{
-    BakeFile, BakeFormat, CageBakeOptions, CageMode, FieldSampler, MapCoverage, NormalSpace,
-    UvBakeOptions, UvBakeResult, UV_MAP_NAMES,
+    AoDenoiseMode, BakeFile, BakeFormat, CageBakeOptions, CageMode, FieldSampler, MapCoverage,
+    NormalSpace, UvBakeOptions, UvBakeResult, MAX_CAGE_MARGIN, MIN_CAGE_MARGIN, UV_MAP_NAMES,
 };
 use gouge_core::imageio::{
-    encode_exr_f32, encode_exr_rgb, encode_png_gray16, encode_png_gray8, encode_png_rgb16,
-    encode_png_rgb8,
+    encode_exr_f32_with, encode_exr_rgb, encode_png_gray16, encode_png_gray8, encode_png_rgb16,
+    encode_png_rgb8, ExrWriteOptions,
 };
 use gouge_core::paint::PAINT_BASE;
 use gouge_core::threads;
@@ -90,6 +90,8 @@ struct Tri {
     p: [Vec3; 3],
     n: [Vec3; 3],
     uv: [Vec2; 3],
+    /// Mesh vertex index of each triangle corner (for per-vertex data such as cage margins).
+    vi: [u32; 3],
     c: [[f32; 3]; 3],
     /// Per-vertex smoothed tangent axis (from adjacent triangles, seam aware).
     t: [Vec3; 3],
@@ -143,6 +145,7 @@ fn build_tris(mesh: &Mesh, uv: &UvLayout) -> Vec<Tri> {
         p: [Vec3; 3],
         n: [Vec3; 3],
         uv: [Vec2; 3],
+        vi: [u32; 3],
         c: [[f32; 3]; 3],
         tx: Vec3,
         bx: Vec3,
@@ -254,6 +257,7 @@ fn build_tris(mesh: &Mesh, uv: &UvLayout) -> Vec<Tri> {
             p,
             n,
             uv: uvc,
+            vi: [idx[0] as u32, idx[1] as u32, idx[2] as u32],
             c,
             tx,
             bx,
@@ -293,6 +297,7 @@ fn build_tris(mesh: &Mesh, uv: &UvLayout) -> Vec<Tri> {
             p: raw.p,
             n: raw.n,
             uv: raw.uv,
+            vi: raw.vi,
             c: raw.c,
             t: tans,
             bt: bitans,
@@ -640,7 +645,13 @@ fn quant16(v: f32) -> u16 {
     (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16
 }
 
-fn encode_map(kind: MapKind, res: u32, buf: &[f32], format: BakeFormat) -> Result<Vec<u8>, String> {
+fn encode_map(
+    kind: MapKind,
+    res: u32,
+    buf: &[f32],
+    format: BakeFormat,
+    exr: ExrWriteOptions,
+) -> Result<Vec<u8>, String> {
     let ch = kind.channels();
     let rgb = ch == 3;
     let n = res as usize * res as usize;
@@ -678,12 +689,13 @@ fn encode_map(kind: MapKind, res: u32, buf: &[f32], format: BakeFormat) -> Resul
         }
         BakeFormat::Exr32 => {
             // 32-bit float EXR: RGB for the colour maps, one Y channel for scalars, unclamped.
+            // Compression and optional tiles come from the bake options (v1.9.0).
             if rgb {
                 let d: Vec<f32> = buf.iter().take(n * 3).map(|&v| clean(v)).collect();
-                encode_exr_f32(res, res, 3, &d)
+                encode_exr_f32_with(res, res, 3, &d, &exr)
             } else {
                 let d: Vec<f32> = buf.iter().take(n).map(|&v| clean(v)).collect();
-                encode_exr_f32(res, res, 1, &d)
+                encode_exr_f32_with(res, res, 1, &d, &exr)
             }
         }
     }
@@ -796,6 +808,60 @@ fn denoise_ao(buf: &mut [f32], res: u32, passes: u32) {
     }
 }
 
+/// Bilateral AO denoise (v1.9.0): `passes` passes of a 5 x 5 range-weighted filter over
+/// covered (non-NaN) neighbours. Spatial sigma is 1.5 pixels, range sigma 0.08 in AO units, so
+/// flat noise is smoothed while contact edges keep their contrast. Uncovered pixels stay NaN
+/// and covered pixels are never added or removed.
+fn denoise_ao_bilateral(buf: &mut [f32], res: u32, passes: u32) {
+    let r = res as usize;
+    let inv_2s2 = 1.0 / (2.0 * 1.5 * 1.5);
+    let inv_2r2 = 1.0 / (2.0 * 0.08 * 0.08);
+    for _ in 0..passes.min(4) {
+        let prev = buf.to_vec();
+        for y in 0..r {
+            for x in 0..r {
+                let i = y * r + x;
+                let centre = prev[i];
+                if centre.is_nan() {
+                    continue;
+                }
+                let mut sum = 0.0f32;
+                let mut wsum = 0.0f32;
+                for dy in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= r as i32 || ny >= r as i32 {
+                            continue;
+                        }
+                        let v = prev[ny as usize * r + nx as usize];
+                        if v.is_nan() {
+                            continue;
+                        }
+                        let d = v - centre;
+                        let ws = (-(dx * dx + dy * dy) as f32 * inv_2s2).exp();
+                        let wr = (-d * d * inv_2r2).exp();
+                        let w = ws * wr;
+                        sum += v * w;
+                        wsum += w;
+                    }
+                }
+                if wsum > 0.0 {
+                    buf[i] = sum / wsum;
+                }
+            }
+        }
+    }
+}
+
+/// Denoise one AO buffer with the selected filter.
+fn denoise_ao_with(buf: &mut [f32], res: u32, passes: u32, mode: AoDenoiseMode) {
+    match mode {
+        AoDenoiseMode::Blur => denoise_ao(buf, res, passes),
+        AoDenoiseMode::Bilateral => denoise_ao_bilateral(buf, res, passes),
+    }
+}
+
 /// Rasterise one map of size `res` x `res` with `ch` channels over `tris` (UVs are local to
 /// one tile). Rows run in parallel; `shade_px` writes a pixel for one triangle hit and
 /// returns the number of channels written (0 leaves the texel uncovered). A fresh
@@ -861,29 +927,71 @@ where
     buf
 }
 
-/// True when the layout spans UDIM tiles and its triangle-to-island map is complete and
-/// valid, so every triangle has a real tile. Without that map every triangle counts as tile
-/// 0 and the bake uses the single-tile path.
-fn udim_tiles(ntris: usize, uv: &UvLayout) -> bool {
-    uv.is_udim()
-        && uv.tri_island.len() == ntris
-        && uv
-            .tri_island
-            .iter()
-            .all(|&i| (i as usize) < uv.islands.len())
-}
-
-/// Triangles of one UDIM tile (`None` = the whole mesh / single-tile layout).
-fn tile_subset(tris: &[Tri], uv: &UvLayout, tile: Option<u32>) -> Vec<Tri> {
+/// Triangles of one UDIM tile (`None` = the whole mesh / single-tile layout). Since format
+/// v12 the triangle UVs are global: for a tile the triangle is kept when its global UV
+/// bounding box overlaps the tile cell, and its UVs are shifted to tile-local coordinates
+/// (`[0, 1]^2`). A triangle that spans a tile border is drawn into every tile it touches.
+fn tile_subset(tris: &[Tri], tile: Option<u32>) -> Vec<Tri> {
     match tile {
         None => tris.to_vec(),
-        Some(t) => tris
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| uv.triangle_tile(*i) == t)
-            .map(|(_, tr)| tr.clone())
-            .collect(),
+        Some(t) => {
+            let cu = (t % 10) as f32;
+            let cv = (t / 10) as f32;
+            let eps = 1e-6f32;
+            let mut out = Vec::new();
+            for tr in tris {
+                let mut lo = Vec2::splat(f32::INFINITY);
+                let mut hi = Vec2::splat(f32::NEG_INFINITY);
+                for uv in tr.uv {
+                    lo = lo.min(uv);
+                    hi = hi.max(uv);
+                }
+                if hi.x <= cu + eps || lo.x >= cu + 1.0 - eps {
+                    continue;
+                }
+                if hi.y <= cv + eps || lo.y >= cv + 1.0 - eps {
+                    continue;
+                }
+                let mut c = tr.clone();
+                for uv in c.uv.iter_mut() {
+                    uv.x -= cu;
+                    uv.y -= cv;
+                }
+                out.push(c);
+            }
+            out
+        }
     }
+}
+
+/// Sorted UDIM tiles touched by the global UVs of the triangles (clamped to the 10 x 10
+/// UDIM grid).
+fn uv_tiles(tris: &[Tri]) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    for tr in tris {
+        let mut lo = Vec2::splat(f32::INFINITY);
+        let mut hi = Vec2::splat(f32::NEG_INFINITY);
+        for uv in tr.uv {
+            lo = lo.min(uv);
+            hi = hi.max(uv);
+        }
+        if !lo.x.is_finite() || !hi.x.is_finite() {
+            continue;
+        }
+        let cu0 = (lo.x.floor().max(0.0) as i32).min(9);
+        let cu1 = (hi.x.floor().max(0.0) as i32).min(9);
+        let cv0 = (lo.y.floor().max(0.0) as i32).min(9);
+        let cv1 = (hi.y.floor().max(0.0) as i32).min(9);
+        for cv in cv0..=cv1 {
+            for cu in cu0..=cu1 {
+                seen.insert((cv * 10 + cu) as u32);
+            }
+        }
+    }
+    if seen.is_empty() {
+        seen.insert(0);
+    }
+    seen.into_iter().collect()
 }
 
 /// File name of one map file, with the UDIM suffix when the layout uses tiles.
@@ -930,18 +1038,23 @@ pub fn bake_uv_maps(
     if enabled.is_empty() {
         return Err("no maps selected".to_owned());
     }
-    // UDIM: a layout with any island outside tile 0 and a valid triangle-to-island map is
-    // baked once per used tile. A single tile layout (or a layout without a usable
-    // `tri_island` map, where every triangle falls back to tile 0) keeps the v1.7.0
-    // single-buffer path and file names.
-    let tiles: Vec<Option<u32>> = if udim_tiles(tris.len(), uv) {
-        uv.tiles_used().into_iter().map(Some).collect()
-    } else {
+    // UDIM: when the global UVs touch any tile other than tile 0 the layout is baked once
+    // per used tile (a triangle that spans a tile border is drawn into every tile). A single
+    // tile layout keeps the v1.7.0 single-buffer path and file names.
+    let used_tiles = uv_tiles(&tris);
+    let tiles: Vec<Option<u32>> = if used_tiles == [0] {
         vec![None]
+    } else {
+        used_tiles.into_iter().map(Some).collect()
     };
     let total_rows: usize = enabled
         .iter()
-        .map(|&i| opts.res_for(UV_MAP_NAMES[i]) as usize * tiles.len())
+        .map(|&i| {
+            tiles
+                .iter()
+                .map(|t| opts.res_for_tile(UV_MAP_NAMES[i], t.unwrap_or(0)) as usize)
+                .sum::<usize>()
+        })
         .sum();
     let done = AtomicUsize::new(0);
     progress(0.0);
@@ -954,10 +1067,10 @@ pub fn bake_uv_maps(
     for (ei, &mi) in enabled.iter().enumerate() {
         let name = UV_MAP_NAMES[mi];
         let kind = MapKind::from_index(mi);
-        let res = opts.res_for(name);
         let ch = kind.channels();
         for &tile in &tiles {
-            let subset = tile_subset(&tris, uv, tile);
+            let res = opts.res_for_tile(name, tile.unwrap_or(0));
+            let subset = tile_subset(&tris, tile);
             let mut buf = rasterize_rows(
                 &subset,
                 res,
@@ -986,10 +1099,10 @@ pub fn bake_uv_maps(
             });
             if opts.ao_cone && opts.ao_denoise > 0 && matches!(kind, MapKind::Ao | MapKind::AoWide)
             {
-                denoise_ao(&mut buf, res, opts.ao_denoise);
+                denoise_ao_with(&mut buf, res, opts.ao_denoise, opts.ao_denoise_mode);
             }
             pad_buffer(&mut buf, res, ch, opts.padding);
-            let data = encode_map(kind, res, &buf, opts.format)?;
+            let data = encode_map(kind, res, &buf, opts.format, opts.exr_options())?;
             let file_name = map_file_name(name, opts.format, tile);
             files.push(BakeFile {
                 map: name.to_owned(),
@@ -1002,14 +1115,12 @@ pub fn bake_uv_maps(
             });
         }
     }
-    // Overall coverage: the largest enabled map, summed over its tiles.
+    // Overall coverage: the enabled map with the most texels, summed over its tiles.
     let mut coverage = 0.0f32;
-    let mut coverage_res = 0u32;
-    for (ei, &mi) in enabled.iter().enumerate() {
-        let res = opts.res_for(UV_MAP_NAMES[mi]);
-        let (cov, pix) = map_totals[ei];
-        if res >= coverage_res && pix > 0 {
-            coverage_res = res;
+    let mut coverage_pix = 0u64;
+    for &(cov, pix) in &map_totals {
+        if pix > coverage_pix {
+            coverage_pix = pix;
             coverage = cov as f32 / pix as f32;
         }
     }
@@ -1668,6 +1779,24 @@ fn curvature_at(sampler: &mut FieldSampler, p: Vec3, voxel: f32, radius_voxels: 
 /// normal, which becomes the tangent-space normal map in the low mesh's smoothed per-vertex
 /// tangent frame. AO and curvature are measured on the high field at the hit point; a
 /// separate high mesh supports the normal map only. Deterministic; rows run in parallel.
+/// Painted per-vertex bake margin at one texel: barycentric interpolation of the vertex
+/// margins (`NaN` = unpainted -> fallback `opts.margin`), clamped to the supported range.
+fn cage_margin_at(tri: &Tri, opts: &CageBakeOptions, b: [f32; 3]) -> f32 {
+    let Some(margins) = &opts.vertex_margin else {
+        return opts.margin;
+    };
+    if margins.is_empty() {
+        return opts.margin;
+    }
+    let mut m = 0.0f32;
+    for c in 0..3 {
+        let v = margins.get(tri.vi[c] as usize).copied().unwrap_or(f32::NAN);
+        let v = if v.is_nan() { opts.margin } else { v };
+        m += v * b[c];
+    }
+    m.clamp(MIN_CAGE_MARGIN, MAX_CAGE_MARGIN)
+}
+
 pub fn bake_cage_maps(
     low_mesh: &Mesh,
     uv: &UvLayout,
@@ -1695,6 +1824,23 @@ pub fn bake_cage_maps(
                 .to_owned(),
         );
     }
+    let nverts = low_mesh.positions.len();
+    if let Some(margins) = &opts.vertex_margin {
+        if !margins.is_empty() && margins.len() != nverts {
+            return Err(format!(
+                "painted bake margins have {} values for a mesh with {nverts} vertices: repaint the margins",
+                margins.len()
+            ));
+        }
+    }
+    if let Some(cage) = &opts.cage_mesh {
+        if cage.len() != nverts {
+            return Err(format!(
+                "cage mesh has {} vertices for a mesh with {nverts} vertices: reset the cage mesh to auto",
+                cage.len()
+            ));
+        }
+    }
     let tris = build_tris(low_mesh, uv);
     let enabled: Vec<usize> = (0..CAGE_MAP_NAMES.len())
         .filter(|&i| opts.enabled(CAGE_MAP_NAMES[i]))
@@ -1715,14 +1861,20 @@ pub fn bake_cage_maps(
         CageHigh::Volume(v) => v.bounds().map(|(lo, hi)| (hi - lo).length()).unwrap_or(1.0),
     };
     let max_t = opts.envelope * 2.0 + high_diag;
-    let tiles: Vec<Option<u32>> = if udim_tiles(tris.len(), uv) {
-        uv.tiles_used().into_iter().map(Some).collect()
-    } else {
+    let used_tiles = uv_tiles(&tris);
+    let tiles: Vec<Option<u32>> = if used_tiles == [0] {
         vec![None]
+    } else {
+        used_tiles.into_iter().map(Some).collect()
     };
     let total_rows: usize = enabled
         .iter()
-        .map(|&i| opts.res_for(CAGE_MAP_NAMES[i]) as usize * tiles.len())
+        .map(|&i| {
+            tiles
+                .iter()
+                .map(|t| opts.res_for_tile(CAGE_MAP_NAMES[i], t.unwrap_or(0)) as usize)
+                .sum::<usize>()
+        })
         .sum();
     let done = AtomicUsize::new(0);
     progress(0.0);
@@ -1737,10 +1889,10 @@ pub fn bake_cage_maps(
             1 => MapKind::Ao,
             _ => MapKind::Curvature,
         };
-        let res = opts.res_for(name);
         let ch = kind.channels();
         for &tile in &tiles {
-            let subset = tile_subset(&tris, uv, tile);
+            let res = opts.res_for_tile(name, tile.unwrap_or(0));
+            let subset = tile_subset(&tris, tile);
             let mut buf = rasterize_rows(
                 &subset,
                 res,
@@ -1766,14 +1918,26 @@ pub fn bake_cage_maps(
                             None
                         }
                     } else {
-                        // Offset-shell projection (v1.8.0): the outer shell vertex sits at
-                        // `p + n * (envelope + margin)` and the inner bound at
-                        // `p + n * (margin - envelope)`. The margin is applied per vertex along
-                        // its normal: positive pushes the shell outward, negative pulls it in.
-                        let outer_off = (opts.envelope + opts.margin).max(0.0);
-                        let inner_off = opts.margin - opts.envelope;
-                        let len = (outer_off - inner_off).max(1e-5);
-                        let origin = p + n_low * outer_off;
+                        // Offset-shell (v1.8.0) and cage-mesh (v1.9.0) projection.
+                        // Offset shell: the outer vertex sits at `p + n * (envelope + margin)`
+                        // and the inner bound at `p + n * (margin - envelope)`, where `margin`
+                        // is the painted per-vertex margin interpolated at this texel (the
+                        // fallback `opts.margin` applies to vertices with no paint).
+                        // Cage mesh: the ray starts at the interpolated position of the edited
+                        // cage mesh vertex; both modes cast the same cone of rays inward and
+                        // keep the high hit nearest to the low point.
+                        let (origin, len) = if opts.mode == CageMode::Mesh {
+                            let cage = opts.cage_mesh.as_ref().expect("mesh mode validated");
+                            let cp = Vec3::from_array(cage[tri.vi[0] as usize]) * b[0]
+                                + Vec3::from_array(cage[tri.vi[1] as usize]) * b[1]
+                                + Vec3::from_array(cage[tri.vi[2] as usize]) * b[2];
+                            (cp, (cp - p).length() + max_t)
+                        } else {
+                            let margin = cage_margin_at(tri, opts, b);
+                            let outer_off = (opts.envelope + margin).max(0.0);
+                            let inner_off = margin - opts.envelope;
+                            (p + n_low * outer_off, (outer_off - inner_off).max(1e-5))
+                        };
                         let mut dirs: Vec<Vec3> = Vec::with_capacity(opts.rays as usize);
                         dirs.push(-n_low);
                         if opts.rays > 1 && opts.cone_deg > 0.0 {
@@ -1928,10 +2092,10 @@ pub fn bake_cage_maps(
                 coverage: covered as f32 / pixels as f32,
             });
             if kind == MapKind::Ao && opts.ao_cone && opts.ao_denoise > 0 {
-                denoise_ao(&mut buf, res, opts.ao_denoise);
+                denoise_ao_with(&mut buf, res, opts.ao_denoise, opts.ao_denoise_mode);
             }
             pad_buffer(&mut buf, res, ch, opts.padding);
-            let data = encode_map(kind, res, &buf, opts.format)?;
+            let data = encode_map(kind, res, &buf, opts.format, opts.exr_options())?;
             let file_name = map_file_name(name, opts.format, tile);
             files.push(BakeFile {
                 map: name.to_owned(),
@@ -1945,12 +2109,10 @@ pub fn bake_cage_maps(
         }
     }
     let mut coverage = 0.0f32;
-    let mut coverage_res = 0u32;
-    for (ei, &mi) in enabled.iter().enumerate() {
-        let res = opts.res_for(CAGE_MAP_NAMES[mi]);
-        let (cov, pix) = map_totals[ei];
-        if res >= coverage_res && pix > 0 {
-            coverage_res = res;
+    let mut coverage_pix = 0u64;
+    for &(cov, pix) in &map_totals {
+        if pix > coverage_pix {
+            coverage_pix = pix;
             coverage = cov as f32 / pix as f32;
         }
     }

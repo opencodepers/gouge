@@ -9,22 +9,23 @@ use eframe::egui::{
     TextureOptions, Ui, Vec2,
 };
 use glam::Vec3;
-use gouge_core::bake::CageMode;
+use gouge_core::bake::{AoDenoiseMode, AoQualityPreset, CageMode};
 use gouge_core::brush::{BrushKind, CURVE_MAX_POINTS};
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::select::SelectMode;
-use gouge_core::uv::{parse_udim, udim_label};
+use gouge_core::uv::{parse_udim, udim_label, UV_ISLAND_LIMIT};
 use gouge_core::{
     bake_maps, build_shape, encode_gif_with, encode_webp_anim, load_doc, sample_curve, save_doc,
     voxelize_mesh, write_bake_files, BakeFormat, BakeOptions, BakeView, BrushParams,
     CageBakeOptions, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind, DynamicTopology,
-    Falloff, FalloffCurve, NormalSpace, ShellSource, SplineCurve, ThicknessReport, UvBakeOptions,
-    UvLayout, UvOptions, SHAPE_NAMES, UV_MAP_NAMES,
+    ExrCompression, Falloff, FalloffCurve, NormalSpace, ShellSource, SplineCurve, ThicknessReport,
+    UvBakeOptions, UvLayout, UvOptions, SHAPE_NAMES, UV_MAP_NAMES,
 };
 use gouge_mesh::{
-    bake_cage_maps, bake_uv_maps, cage_wire, edit_island, ensure_tri_island, export_mask_map,
-    extract_doc_mesh, import_mask_map, pick_seam_edge, pick_seam_edge_in_view, repack_uv,
-    seam_segments, selection_colors, set_island_tile, unwrap_mesh_with_seams, write_obj_uv,
+    auto_cage, bake_cage_maps, bake_uv_maps, cage_inflate, cage_push, cage_smooth, cage_wire,
+    edit_island, ensure_tri_island, export_mask_map, extract_doc_mesh, import_mask_map,
+    merge_islands, pick_seam_edge, pick_seam_edge_in_view, repack_uv, seam_segments,
+    selection_colors, set_island_tile, stitch_edges, unwrap_mesh_with_seams, write_obj_uv,
     CageHigh, IslandEdit, Mesh, UvPackOptions,
 };
 use gouge_render::{
@@ -403,6 +404,14 @@ struct CurveDrag {
     moved: bool,
 }
 
+/// Active painted bake-margin brush (v1.9.0).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MarginTool {
+    None,
+    Paint,
+    Erase,
+}
+
 pub struct EditorApp {
     doc: Option<SculptDoc>,
     mesh: Option<Mesh>,
@@ -631,6 +640,22 @@ pub struct EditorApp {
     turntable_elevation: f32,
     turntable_radius: f32,
     turntable_palette: String,
+    // ---- v1.9: chart merge/stitch, cross-tile packing, margins, cage mesh, filters, EXR, tiles
+    uv_cross_tile: bool,
+    uv_island_b: usize,
+    stitch_pick: bool,
+    stitch_picks: Vec<(usize, usize)>,
+    margin_tool: MarginTool,
+    margin_value: f32,
+    margin_radius: f32,
+    margin_drag: Option<Vec<Vec3>>,
+    cage_mesh_push: bool,
+    cage_delta: f32,
+    cage_drag: Option<Vec<Vec3>>,
+    ao_denoise_mode: AoDenoiseMode,
+    exr_compression: ExrCompression,
+    exr_tiles: Option<u32>,
+    tile_res: Vec<(u32, u32)>,
 }
 
 impl Default for EditorApp {
@@ -832,7 +857,7 @@ impl EditorApp {
             cage_rays: 5,
             cage_cone: 20.0,
             ao_cone: false,
-            ao_samples: 64,
+            ao_samples: gouge_core::bake::DEFAULT_AO_SAMPLES,
             ao_cone_deg: 60.0,
             ao_denoise: 1,
             bake_coverage: Vec::new(),
@@ -841,6 +866,21 @@ impl EditorApp {
             turntable_elevation: 15.0,
             turntable_radius: 0.0,
             turntable_palette: "global".to_owned(),
+            uv_cross_tile: false,
+            uv_island_b: 1,
+            stitch_pick: false,
+            stitch_picks: Vec::new(),
+            margin_tool: MarginTool::None,
+            margin_value: 0.1,
+            margin_radius: 0.15,
+            margin_drag: None,
+            cage_mesh_push: false,
+            cage_delta: 0.02,
+            cage_drag: None,
+            ao_denoise_mode: AoDenoiseMode::Bilateral,
+            exr_compression: ExrCompression::None,
+            exr_tiles: None,
+            tile_res: Vec::new(),
         }
     }
 
@@ -1290,6 +1330,707 @@ impl EditorApp {
         Ok(())
     }
 
+    // ------------------------------------------------------ v1.9 merge/stitch, margins, cage, filters
+
+    /// Set the v1.9 UV editing options: second island for merging (B), cross-tile packing and
+    /// the stitch edge pick tool (tests and screenshots).
+    pub fn set_uv_v19_options(
+        &mut self,
+        island_b: usize,
+        cross_tile: bool,
+        stitch_pick: bool,
+    ) -> Result<(), String> {
+        self.uv_island_b = island_b;
+        self.uv_cross_tile = cross_tile;
+        self.set_stitch_pick(stitch_pick);
+        Ok(())
+    }
+
+    /// Second island index used by the Merge button.
+    pub fn uv_island_b(&self) -> usize {
+        self.uv_island_b
+    }
+
+    /// True when the packer runs across the whole used tile grid.
+    pub fn uv_cross_tile(&self) -> bool {
+        self.uv_cross_tile
+    }
+
+    /// Turn the stitch edge pick tool on or off. With it on, two clicks on mesh edges in the
+    /// viewport pick the two edges to stitch; the tool turns itself off after the second pick.
+    pub fn set_stitch_pick(&mut self, on: bool) {
+        self.stitch_pick = on;
+        if on {
+            self.seam_tool = false;
+            self.seam_drag = None;
+            self.seam_pick = false;
+            self.lasso_tool = false;
+            self.lasso_drag = None;
+            self.stitch_picks.clear();
+            self.margin_tool = MarginTool::None;
+            self.margin_drag = None;
+            self.cage_mesh_push = false;
+            self.cage_drag = None;
+            self.curve_tool = CurveTool::None;
+            self.guide_mode = false;
+            self.colour_mode = false;
+            self.set_status(
+                StatusKind::Info,
+                "Stitch: click a mesh edge on the first island, then an edge on the second island.",
+            );
+        }
+    }
+
+    /// True while the stitch edge pick tool is on.
+    pub fn stitch_pick_active(&self) -> bool {
+        self.stitch_pick
+    }
+
+    /// Picked stitch edges as `(triangle, edge slot)` pairs (0 to 2).
+    pub fn stitch_picks(&self) -> &[(usize, usize)] {
+        &self.stitch_picks
+    }
+
+    /// Set the stitch edge picks directly (tests and scripted stitching): up to two
+    /// `(triangle, edge slot)` pairs; two picks close the pick tool.
+    pub fn set_stitch_picks(&mut self, picks: &[(usize, usize)]) -> Result<(), String> {
+        if picks.len() > 2 {
+            return Err("stitch accepts at most two picked edges".to_owned());
+        }
+        for &(tri, slot) in picks {
+            if slot > 2 {
+                return Err(format!("triangle edge slot {slot} is outside 0..=2"));
+            }
+            if let Some(uv) = self.doc.as_ref().and_then(|d| d.uv_layout()) {
+                if tri >= uv.triangles {
+                    return Err(format!(
+                        "stitch edge triangle {tri} is out of range ({} triangles)",
+                        uv.triangles
+                    ));
+                }
+            }
+        }
+        self.stitch_picks = picks.to_vec();
+        if self.stitch_picks.len() == 2 {
+            self.stitch_pick = false;
+        }
+        Ok(())
+    }
+
+    /// Remove the picked stitch edges.
+    pub fn do_clear_stitch_picks(&mut self) -> bool {
+        let had = !self.stitch_picks.is_empty();
+        self.stitch_picks.clear();
+        if had {
+            self.set_status(StatusKind::Info, "Cleared stitch edge picks.");
+        }
+        had
+    }
+
+    /// Merge the selected island (A) and the second island (B) into one chart when they share
+    /// a 3D mesh edge (undoable). Reports the island count before and after.
+    pub fn do_merge_islands(&mut self) -> bool {
+        let Some((mesh, mut uv)) = self.uv_edit_begin() else {
+            return false;
+        };
+        let n = uv.islands.len();
+        if n < 2 {
+            self.set_uv_edit_status(StatusKind::Warn, "Need at least two UV islands to merge.");
+            return false;
+        }
+        let a = self.uv_selected_island.min(n - 1);
+        let b = self.uv_island_b.min(n - 1);
+        if a == b {
+            self.set_uv_edit_status(
+                StatusKind::Warn,
+                format!("Islands A and B are both {a}: pick two different islands to merge."),
+            );
+            return false;
+        }
+        match merge_islands(&mesh, &mut uv, a, b) {
+            Ok(res) => {
+                self.uv_selected_island = res.island;
+                self.uv_island_b = if res.islands_after > 1 {
+                    (res.island + 1) % res.islands_after
+                } else {
+                    0
+                };
+                let status = format!(
+                    "Merged islands {a} and {b}: {} -> {} charts ({} triangles, UV scale {:.3}, rotation {:+.1} deg)",
+                    res.islands_before,
+                    res.islands_after,
+                    res.triangles_merged,
+                    res.uv_scale,
+                    res.uv_rotation_deg
+                );
+                self.uv_fill_ratio = None;
+                self.finish_uv_edit(uv, "merge UV islands", status)
+            }
+            Err(e) => {
+                self.set_uv_edit_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Stitch the two picked edges into one chart (undoable). Reports the island count before
+    /// and after.
+    pub fn do_stitch_edges(&mut self) -> bool {
+        let Some((mesh, mut uv)) = self.uv_edit_begin() else {
+            return false;
+        };
+        if self.stitch_picks.len() != 2 {
+            self.set_uv_edit_status(
+                StatusKind::Warn,
+                format!(
+                    "Stitch needs two picked edges ({} picked): click Pick, then two edges in the viewport.",
+                    self.stitch_picks.len()
+                ),
+            );
+            return false;
+        }
+        let (edge_a, edge_b) = (self.stitch_picks[0], self.stitch_picks[1]);
+        match stitch_edges(&mesh, &mut uv, edge_a, edge_b) {
+            Ok(res) => {
+                self.stitch_picks.clear();
+                self.uv_selected_island = res.island;
+                let status = format!(
+                    "Stitched edges: {} -> {} charts ({} triangles, UV scale {:.3}, rotation {:+.1} deg)",
+                    res.islands_before,
+                    res.islands_after,
+                    res.triangles_merged,
+                    res.uv_scale,
+                    res.uv_rotation_deg
+                );
+                self.uv_fill_ratio = None;
+                self.finish_uv_edit(uv, "stitch UV edges", status)
+            }
+            Err(e) => {
+                self.set_uv_edit_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    fn stitch_pick_click(&mut self, pos: Pos2, rect: Rect) {
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let mesh = match &self.mesh {
+            Some(m) => m.clone(),
+            None => match &self.doc {
+                Some(d) => extract_doc_mesh(d, false),
+                None => {
+                    self.set_status(StatusKind::Warn, "Create a sculpt first.");
+                    return;
+                }
+            },
+        };
+        match pick_seam_edge(&mesh, [origin.x, origin.y, origin.z], [dir.x, dir.y, dir.z]) {
+            Some(pick) => {
+                if self.stitch_picks.len() >= 2 {
+                    self.stitch_picks.clear();
+                }
+                self.stitch_picks.push((pick.triangle, pick.edge_slot));
+                let n = self.stitch_picks.len();
+                if n == 2 {
+                    self.stitch_pick = false;
+                    self.set_status(
+                        StatusKind::Good,
+                        "Picked 2 stitch edges: click Join to stitch them into one chart.",
+                    );
+                } else {
+                    self.set_status(
+                        StatusKind::Info,
+                        format!(
+                            "Picked stitch edge 1/2 (triangle {}, edge slot {}): click an edge on the second island.",
+                            pick.triangle, pick.edge_slot
+                        ),
+                    );
+                }
+            }
+            None => self.set_status(StatusKind::Warn, "No mesh edge under the click."),
+        }
+    }
+
+    /// Set the painted bake-margin brush: `tool` is `none`, `paint` or `erase`; `value` is the
+    /// margin in world units (-0.5 to 0.5) and `radius` the brush radius in world units.
+    pub fn set_margin_brush(&mut self, tool: &str, value: f32, radius: f32) -> Result<(), String> {
+        let t = match tool.to_ascii_lowercase().as_str() {
+            "none" | "off" => MarginTool::None,
+            "paint" => MarginTool::Paint,
+            "erase" => MarginTool::Erase,
+            other => {
+                return Err(format!(
+                    "unknown margin brush '{other}' (expected paint, erase or none)"
+                ))
+            }
+        };
+        if !(value.is_finite() && (-0.5..=0.5).contains(&value)) {
+            return Err(format!("painted bake margin {value} is outside -0.5..=0.5"));
+        }
+        if !(radius.is_finite() && radius > 0.0) {
+            return Err("margin brush radius must be a number > 0".to_owned());
+        }
+        self.margin_tool = t;
+        self.margin_value = value;
+        self.margin_radius = radius;
+        self.margin_drag = None;
+        if t != MarginTool::None {
+            self.seam_tool = false;
+            self.seam_pick = false;
+            self.lasso_tool = false;
+            self.stitch_pick = false;
+            self.cage_mesh_push = false;
+            self.cage_drag = None;
+            self.curve_tool = CurveTool::None;
+            self.guide_mode = false;
+            self.colour_mode = false;
+            self.set_status(
+                StatusKind::Info,
+                if t == MarginTool::Paint {
+                    "Margin paint brush on: drag across the surface to paint per-vertex bake margins."
+                } else {
+                    "Margin erase brush on: drag across the surface to erase painted margins."
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Cone AO rays per texel.
+    pub fn ao_samples(&self) -> u32 {
+        self.ao_samples
+    }
+
+    /// Painted bake-margin brush radius in world units.
+    pub fn margin_radius(&self) -> f32 {
+        self.margin_radius
+    }
+
+    /// Active margin brush name: `none`, `paint` or `erase`.
+    pub fn margin_brush_name(&self) -> &'static str {
+        match self.margin_tool {
+            MarginTool::None => "none",
+            MarginTool::Paint => "paint",
+            MarginTool::Erase => "erase",
+        }
+    }
+
+    /// Summary of the painted bake margins of the active subtool.
+    pub fn margin_info(&self) -> Option<gouge_core::BakeMarginInfo> {
+        self.doc
+            .as_ref()
+            .map(|d| d.bake_margin_info(self.bake_margin))
+    }
+
+    /// Remove every painted bake margin of the active subtool (undoable).
+    pub fn do_clear_bake_margins(&mut self) -> bool {
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        match doc.clear_bake_margins() {
+            Ok(st) => {
+                self.viewport_dirty = true;
+                self.set_status(
+                    StatusKind::Good,
+                    format!("Cleared painted bake margins ({} erased).", st.erased),
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    fn margin_begin(&mut self, pos: Pos2, rect: Rect) {
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let hit = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.volume.raycast(origin, dir, 200.0));
+        match hit {
+            Some((_, p, _)) => {
+                self.margin_drag = Some(vec![p]);
+            }
+            None => self.set_status(StatusKind::Warn, "No surface under the cursor."),
+        }
+    }
+
+    fn margin_update(&mut self, pos: Pos2, rect: Rect) {
+        if self.margin_drag.is_none() {
+            return;
+        }
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let hit = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.volume.raycast(origin, dir, 200.0));
+        if let Some((_, p, _)) = hit {
+            if let Some(pts) = &mut self.margin_drag {
+                let last = *pts.last().unwrap();
+                if (p - last).length() > self.margin_radius.max(0.005) * 0.25 {
+                    pts.push(p);
+                }
+            }
+        }
+    }
+
+    fn margin_end(&mut self) {
+        let Some(pts) = self.margin_drag.take() else {
+            return;
+        };
+        if let Err(e) = self.apply_margin_stroke(&pts) {
+            self.set_status(StatusKind::Error, e);
+        }
+    }
+
+    /// Apply one margin brush stroke along a world-space path (one undo step): paint the brush
+    /// value or erase to the fallback margin for every mesh vertex inside the brush radius.
+    pub fn apply_margin_stroke(&mut self, points: &[Vec3]) -> Result<usize, String> {
+        let value = match self.margin_tool {
+            MarginTool::None => return Err("the margin brush is off".to_owned()),
+            MarginTool::Paint => Some(self.margin_value),
+            MarginTool::Erase => None,
+        };
+        if points.is_empty() {
+            return Err("margin stroke is empty".to_owned());
+        }
+        let radius = self.margin_radius;
+        let fallback = self.bake_margin;
+        let Some(doc) = &mut self.doc else {
+            return Err("Create a sculpt first.".to_owned());
+        };
+        let low = extract_doc_mesh(doc, false);
+        let pts: Vec<[f32; 3]> = points.iter().map(|p| p.to_array()).collect();
+        let st = doc.paint_bake_margins(&low.positions, &pts, radius, value, fallback)?;
+        self.viewport_dirty = true;
+        self.set_status(
+            StatusKind::Good,
+            format!(
+                "Margin {}: {} vertex/vertices touched, {} of {} painted.",
+                st.action, st.touched, st.painted, st.vertices
+            ),
+        );
+        Ok(st.touched)
+    }
+
+    fn cage_base(&self) -> Option<(Mesh, Vec<[f32; 3]>)> {
+        let doc = self.doc.as_ref()?;
+        let low = extract_doc_mesh(doc, false);
+        let cage = if doc.cage_mesh().is_empty() {
+            let m = doc.bake_margins();
+            let vm = if m.is_empty() { None } else { Some(m) };
+            auto_cage(&low, self.cage_envelope, vm, self.bake_margin)
+        } else {
+            doc.cage_mesh().to_vec()
+        };
+        Some((low, cage))
+    }
+
+    /// Initialise the editable cage mesh from the automatic offset shell when it is empty.
+    /// Undoable.
+    pub fn ensure_cage_mesh(&mut self) -> bool {
+        let Some(doc) = &self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return false;
+        };
+        if !doc.cage_mesh().is_empty() {
+            return true;
+        }
+        let Some((_low, cage)) = self.cage_base() else {
+            return false;
+        };
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        match doc.set_cage_mesh(cage, "edit cage mesh") {
+            Ok(info) => {
+                self.viewport_dirty = true;
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Cage mesh initialised from the auto offset shell ({} vertices).",
+                        info.vertices
+                    ),
+                );
+                true
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Apply a cage mesh operation: `smooth` (Laplacian), `inflate`, `deflate`, `reset` (back
+    /// to auto) or `init` (initialise from auto). Undoable.
+    pub fn do_cage_op(&mut self, op: &str) -> bool {
+        let opn = op.to_ascii_lowercase();
+        if opn == "init" || opn == "edit" {
+            return self.ensure_cage_mesh();
+        }
+        if opn == "reset" {
+            let Some(doc) = &mut self.doc else {
+                return false;
+            };
+            match doc.clear_cage_mesh() {
+                Ok(_) => {
+                    self.cage_mesh_push = false;
+                    self.viewport_dirty = true;
+                    self.set_status(
+                        StatusKind::Info,
+                        "Cage mesh reset to the auto offset shell.",
+                    );
+                    true
+                }
+                Err(e) => {
+                    self.set_status(StatusKind::Error, e);
+                    false
+                }
+            }
+        } else {
+            let Some((low, cage)) = self.cage_base() else {
+                self.set_status(StatusKind::Warn, "Create a sculpt first.");
+                return false;
+            };
+            let delta = self.cage_delta;
+            let (after, label) = match opn.as_str() {
+                "smooth" => (cage_smooth(&cage, &low, 8, 0.5), "smooth cage mesh"),
+                "inflate" => (cage_inflate(&cage, &low, delta), "inflate cage mesh"),
+                "deflate" => (cage_inflate(&cage, &low, -delta), "deflate cage mesh"),
+                other => {
+                    self.set_status(
+                        StatusKind::Error,
+                        format!("unknown cage operation '{other}'"),
+                    );
+                    return false;
+                }
+            };
+            let Some(doc) = &mut self.doc else {
+                return false;
+            };
+            match doc.set_cage_mesh(after, label) {
+                Ok(info) => {
+                    self.viewport_dirty = true;
+                    self.set_status(
+                        StatusKind::Good,
+                        format!("Cage mesh {opn}: {} vertices.", info.vertices),
+                    );
+                    true
+                }
+                Err(e) => {
+                    self.set_status(StatusKind::Error, e);
+                    false
+                }
+            }
+        }
+    }
+
+    fn cage_begin(&mut self, pos: Pos2, rect: Rect) {
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let hit = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.volume.raycast(origin, dir, 200.0));
+        match hit {
+            Some((_, p, _)) => self.cage_drag = Some(vec![p]),
+            None => self.set_status(StatusKind::Warn, "No surface under the cursor."),
+        }
+    }
+
+    fn cage_update(&mut self, pos: Pos2, rect: Rect) {
+        if self.cage_drag.is_none() {
+            return;
+        }
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let hit = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.volume.raycast(origin, dir, 200.0));
+        if let Some((_, p, _)) = hit {
+            if let Some(pts) = &mut self.cage_drag {
+                let last = *pts.last().unwrap();
+                if (p - last).length() > (self.radius * 0.2).max(0.005) {
+                    pts.push(p);
+                }
+            }
+        }
+    }
+
+    fn cage_end(&mut self) {
+        let Some(pts) = self.cage_drag.take() else {
+            return;
+        };
+        let delta = self.cage_delta;
+        if let Err(e) = self.apply_cage_stroke(&pts, delta) {
+            self.set_status(StatusKind::Error, e);
+        }
+    }
+
+    /// Push the cage mesh along the low mesh normals inside the brush radius (one undo step).
+    /// The cage mesh is initialised from the auto offset shell when it is still empty.
+    pub fn apply_cage_stroke(&mut self, points: &[Vec3], delta: f32) -> Result<usize, String> {
+        if points.is_empty() {
+            return Err("cage push stroke is empty".to_owned());
+        }
+        if !delta.is_finite() {
+            return Err("cage push delta must be a finite number".to_owned());
+        }
+        let Some((low, base)) = self.cage_base() else {
+            return Err("Create a sculpt first.".to_owned());
+        };
+        let pts: Vec<[f32; 3]> = points.iter().map(|p| p.to_array()).collect();
+        let (after, moved) = cage_push(&base, &low, &pts, self.radius.max(0.005), delta);
+        if moved == 0 {
+            return Ok(0);
+        }
+        let Some(doc) = &mut self.doc else {
+            return Err("Create a sculpt first.".to_owned());
+        };
+        let info = doc.set_cage_mesh(after, "push cage mesh")?;
+        self.viewport_dirty = true;
+        self.set_status(
+            StatusKind::Good,
+            format!(
+                "Cage mesh pushed: {moved} vertices, {} cage vertices.",
+                info.vertices
+            ),
+        );
+        Ok(moved)
+    }
+
+    /// Turn the cage push brush on or off. With it on, a drag in the viewport pushes the cage
+    /// mesh along the low vertex normals by `cage_delta` inside the brush radius.
+    pub fn set_cage_push(&mut self, on: bool) {
+        self.cage_mesh_push = on;
+        self.cage_drag = None;
+        if on {
+            self.margin_tool = MarginTool::None;
+            self.margin_drag = None;
+            self.seam_tool = false;
+            self.seam_pick = false;
+            self.lasso_tool = false;
+            self.stitch_pick = false;
+            self.curve_tool = CurveTool::None;
+            self.guide_mode = false;
+            self.colour_mode = false;
+            self.set_status(
+                StatusKind::Info,
+                "Cage push on: drag across the surface to push the cage mesh.",
+            );
+        }
+    }
+
+    /// True while the cage push brush is on.
+    pub fn cage_push_active(&self) -> bool {
+        self.cage_mesh_push
+    }
+
+    /// Set the AO denoise mode of cone-traced AO: `blur` (3 x 3 average) or `bilateral`
+    /// (5 x 5 edge-preserving filter, the default).
+    pub fn set_ao_denoise_mode(&mut self, mode: &str) -> Result<(), String> {
+        let m = AoDenoiseMode::parse(mode).ok_or_else(|| {
+            format!("unknown AO denoise mode '{mode}' (expected blur or bilateral)")
+        })?;
+        self.ao_denoise_mode = m;
+        Ok(())
+    }
+
+    /// AO denoise mode name: `blur` or `bilateral`.
+    pub fn ao_denoise_mode_name(&self) -> &'static str {
+        self.ao_denoise_mode.name()
+    }
+
+    /// Set the cone AO sample preset: `default` (32), `quality` (64) or `high` (128).
+    pub fn set_ao_preset(&mut self, name: &str) -> Result<(), String> {
+        let p = AoQualityPreset::parse(name).ok_or_else(|| {
+            format!("unknown AO preset '{name}' (expected default, quality or high)")
+        })?;
+        self.ao_samples = p.samples();
+        Ok(())
+    }
+
+    /// Name of the current cone AO sample preset: `default`, `quality`, `high` or `custom`.
+    pub fn ao_preset_name(&self) -> &'static str {
+        match self.ao_samples {
+            32 => "default",
+            64 => "quality",
+            128 => "high",
+            _ => "custom",
+        }
+    }
+
+    /// Set the EXR writer options of float EXR bakes (v1.9.0): compression `none`, `zip` or
+    /// `zips`, and an optional square tile edge in pixels (`None` = scanlines, 1 to 4096).
+    pub fn set_exr_options(&mut self, compression: &str, tiles: Option<u32>) -> Result<(), String> {
+        let c = match compression.to_ascii_lowercase().as_str() {
+            "none" | "off" | "0" => ExrCompression::None,
+            "zip" => ExrCompression::Zip,
+            "zips" => ExrCompression::Zips,
+            other => {
+                return Err(format!(
+                    "unknown EXR compression '{other}' (expected none, zip or zips)"
+                ))
+            }
+        };
+        if let Some(t) = tiles {
+            if !(1..=4096).contains(&t) {
+                return Err(format!("EXR tile size {t} is outside 1..=4096"));
+            }
+        }
+        self.exr_compression = c;
+        self.exr_tiles = tiles;
+        Ok(())
+    }
+
+    /// EXR compression name: `none`, `zip` or `zips`.
+    pub fn exr_compression_name(&self) -> &'static str {
+        self.exr_compression.as_str()
+    }
+
+    /// EXR tile edge in pixels, or `None` for scanline files.
+    pub fn exr_tiles(&self) -> Option<u32> {
+        self.exr_tiles
+    }
+
+    /// Set the output resolution override of one UDIM tile (tile index 0 = UDIM 1001, 512
+    /// typical; 0 removes the override and uses the default resolution).
+    pub fn set_tile_res(&mut self, tile: u32, res: u32) -> Result<(), String> {
+        if tile >= gouge_core::uv::MAX_UDIM_TILES {
+            return Err(format!("tile {tile} is outside 0..100"));
+        }
+        if res != 0 && !(16..=4096).contains(&res) {
+            return Err(format!("tile resolution {res} is outside 16..=4096"));
+        }
+        self.tile_res.retain(|(t, _)| *t != tile);
+        if res != 0 {
+            self.tile_res.push((tile, res));
+            self.tile_res.sort_unstable();
+        }
+        Ok(())
+    }
+
+    /// Per-tile resolution overrides `(tile, resolution)`.
+    pub fn tile_res(&self) -> &[(u32, u32)] {
+        &self.tile_res
+    }
+
     fn uv_edit_begin(&mut self) -> Option<(Mesh, UvLayout)> {
         let Some(doc) = &self.doc else {
             self.set_status(StatusKind::Warn, "Create a sculpt first.");
@@ -1392,13 +2133,14 @@ impl EditorApp {
         let opts = UvPackOptions {
             margin_px: self.uv_pack_margin,
             rotate_to_fit: self.uv_pack_rotate,
+            cross_tile: self.uv_cross_tile,
         };
         match repack_uv(&mesh, &mut uv, &opts) {
             Ok(st) => {
                 self.uv_fill_ratio = Some(st.fill_ratio);
                 let coverage = uv.coverage * 100.0;
                 let status = format!(
-                    "Packed {} island(s) into {} tile(s) at {:.1} px margin ({}): fill {:.1}%, coverage {:.1}%",
+                    "Packed {} island(s) into {} tile(s) at {:.1} px margin ({}): fill {:.1}%, coverage {:.1}%{}",
                     st.islands,
                     st.tiles.len(),
                     self.uv_pack_margin,
@@ -1408,7 +2150,12 @@ impl EditorApp {
                         "no rotation"
                     },
                     st.fill_ratio * 100.0,
-                    coverage
+                    coverage,
+                    if st.cross_tile {
+                        ", cross-tile"
+                    } else {
+                        ""
+                    }
                 );
                 self.finish_uv_edit(uv, "pack UV islands", status)
             }
@@ -1527,7 +2274,7 @@ impl EditorApp {
         ao_denoise: u32,
     ) -> Result<(), String> {
         let m = CageMode::parse(mode)
-            .ok_or_else(|| format!("unknown cage mode '{mode}' (expected ray or offset)"))?;
+            .ok_or_else(|| format!("unknown cage mode '{mode}' (expected ray, offset or mesh)"))?;
         if !(margin.is_finite() && (-0.5..=0.5).contains(&margin)) {
             return Err(format!("bake margin {margin} is outside -0.5..=0.5"));
         }
@@ -1556,6 +2303,9 @@ impl EditorApp {
         self.ao_samples = ao_samples;
         self.ao_cone_deg = ao_cone_deg;
         self.ao_denoise = ao_denoise;
+        if m == CageMode::Mesh && self.doc.is_some() {
+            self.ensure_cage_mesh();
+        }
         self.viewport_dirty = true;
         Ok(())
     }
@@ -1634,6 +2384,11 @@ impl EditorApp {
         self.seam_drag = None;
         if on {
             self.seam_pick = false;
+            self.stitch_pick = false;
+            self.margin_tool = MarginTool::None;
+            self.margin_drag = None;
+            self.cage_mesh_push = false;
+            self.cage_drag = None;
             self.lasso_tool = false;
             self.lasso_drag = None;
             self.curve_tool = CurveTool::None;
@@ -1711,6 +2466,11 @@ impl EditorApp {
         self.seam_drag = None;
         if on {
             self.seam_tool = false;
+            self.stitch_pick = false;
+            self.margin_tool = MarginTool::None;
+            self.margin_drag = None;
+            self.cage_mesh_push = false;
+            self.cage_drag = None;
             self.lasso_tool = false;
             self.lasso_drag = None;
             self.curve_tool = CurveTool::None;
@@ -1852,6 +2612,11 @@ impl EditorApp {
         if on {
             self.seam_tool = false;
             self.seam_drag = None;
+            self.stitch_pick = false;
+            self.margin_tool = MarginTool::None;
+            self.margin_drag = None;
+            self.cage_mesh_push = false;
+            self.cage_drag = None;
             self.curve_tool = CurveTool::None;
             self.guide_mode = false;
             self.colour_mode = false;
@@ -2388,6 +3153,9 @@ impl EditorApp {
         if self.bake_running {
             return;
         }
+        if self.bake_mode == BakeMode::Cage && self.cage_mode == CageMode::Mesh {
+            self.ensure_cage_mesh();
+        }
         let Some(doc) = &self.doc else {
             self.set_status(StatusKind::Warn, "Create a sculpt first.");
             return;
@@ -2410,6 +3178,22 @@ impl EditorApp {
         self.bake_status_kind = StatusKind::Info;
 
         if self.bake_mode == BakeMode::Cage {
+            let vertex_margin = {
+                let m = doc.bake_margins();
+                if m.is_empty() {
+                    None
+                } else {
+                    Some(m.to_vec())
+                }
+            };
+            let cage_mesh = {
+                let c = doc.cage_mesh();
+                if c.is_empty() {
+                    None
+                } else {
+                    Some(c.to_vec())
+                }
+            };
             let opts = CageBakeOptions {
                 resolution: self.bake_res,
                 map_res: [0; 3],
@@ -2421,12 +3205,18 @@ impl EditorApp {
                 select_only: self.bake_select_only,
                 mode: self.cage_mode,
                 margin: self.bake_margin,
+                vertex_margin,
+                cage_mesh,
                 rays: self.cage_rays,
                 cone_deg: self.cage_cone,
                 ao_cone: self.ao_cone,
                 ao_samples: self.ao_samples,
                 ao_cone_deg: self.ao_cone_deg,
                 ao_denoise: self.ao_denoise,
+                ao_denoise_mode: self.ao_denoise_mode,
+                exr_compression: self.exr_compression,
+                exr_tiles: self.exr_tiles,
+                tile_res: self.tile_res.clone(),
                 ..CageBakeOptions::default()
             };
             if let Err(e) = opts.validate() {
@@ -2546,6 +3336,10 @@ impl EditorApp {
                 ao_samples: self.ao_samples,
                 ao_cone_deg: self.ao_cone_deg,
                 ao_denoise: self.ao_denoise,
+                ao_denoise_mode: self.ao_denoise_mode,
+                exr_compression: self.exr_compression,
+                exr_tiles: self.exr_tiles,
+                tile_res: self.tile_res.clone(),
             };
             if let Err(e) = opts.validate() {
                 self.bake_running = false;
@@ -3555,12 +4349,33 @@ impl EditorApp {
         }
         if self.cage_preview && self.bake_mode == BakeMode::Cage {
             if let Some(m) = mesh {
-                for s in cage_wire(m, self.cage_envelope) {
-                    lines.push(LineSeg {
-                        a: s[0],
-                        b: s[1],
-                        color: [1.0, 0.55, 0.15],
-                    });
+                let cage = if self.cage_mode == CageMode::Mesh {
+                    self.doc
+                        .as_ref()
+                        .map(|d| d.cage_mesh())
+                        .filter(|c| c.len() == m.positions.len())
+                        .map(|c| c.to_vec())
+                } else {
+                    None
+                };
+                if let Some(cage) = cage {
+                    for tri in m.indices.as_chunks::<3>().0 {
+                        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                            lines.push(LineSeg {
+                                a: cage[a as usize],
+                                b: cage[b as usize],
+                                color: [1.0, 0.55, 0.15],
+                            });
+                        }
+                    }
+                } else {
+                    for s in cage_wire(m, self.cage_envelope) {
+                        lines.push(LineSeg {
+                            a: s[0],
+                            b: s[1],
+                            color: [1.0, 0.55, 0.15],
+                        });
+                    }
                 }
             }
         }
@@ -5513,6 +6328,18 @@ impl EditorApp {
                 self.set_seam_pick(false);
                 self.set_status(StatusKind::Info, "Edge pick tool closed.");
             }
+            if self.stitch_pick {
+                self.stitch_pick = false;
+                self.set_status(StatusKind::Info, "Stitch pick closed.");
+            }
+            if self.margin_tool != MarginTool::None {
+                let _ = self.set_margin_brush("none", self.margin_value, self.margin_radius);
+                self.set_status(StatusKind::Info, "Margin brush closed.");
+            }
+            if self.cage_mesh_push {
+                self.set_cage_push(false);
+                self.set_status(StatusKind::Info, "Cage push brush closed.");
+            }
             if self.lasso_tool {
                 self.set_lasso_tool(false);
                 self.set_status(StatusKind::Info, "Lasso tool closed.");
@@ -6737,6 +7564,9 @@ impl EditorApp {
                         self.ui_blockout(ui);
                     }
                     InspectorTab::Export => {
+                    // Compact vertical rhythm so Turntable, Bake and the v1.9 controls stay
+                    // inside the 900 px fold.
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     // ---- Turntable (top row so both Bake and Turntable stay inside the fold)
                     self.ui_turntable(ui);
                     ui.add_space(8.0);
@@ -8679,8 +9509,9 @@ impl EditorApp {
         }
     }
 
-    /// Cone AO controls shared by the UV and cage bake panels: cone toggle, sample count,
-    /// cone half-angle and denoise passes.
+    /// Cone AO controls shared by the UV and cage bake panels: cone toggle, sample preset
+    /// (Default 32 / Quality 64 / High 128), half-angle, denoise passes and the denoise filter
+    /// (Blur or Bilateral, v1.9.0).
     fn ui_cone_ao(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let r = ui
@@ -8690,16 +9521,35 @@ impl EditorApp {
                 );
             self.control_rects.insert("ao_cone_toggle", r.rect);
             ui.label(RichText::new("Samples").size(12.0).color(theme::muted()));
-            let r = ui
-                .add_enabled(
-                    self.ao_cone,
-                    egui::DragValue::new(&mut self.ao_samples)
-                        .range(1..=256)
-                        .speed(4)
-                        .max_decimals(0),
-                )
-                .on_hover_text("AO cone rays per texel (1 to 256; 64 is the default)");
-            self.control_rects.insert("ao_samples", r.rect);
+            for (preset, key) in [
+                (AoQualityPreset::Default, "ao_preset_32"),
+                (AoQualityPreset::Quality, "ao_preset_64"),
+                (AoQualityPreset::High, "ao_preset_128"),
+            ] {
+                let selected = self.ao_samples == preset.samples();
+                let r = ui
+                    .add_enabled_ui(self.ao_cone, |ui| {
+                        compact_segment_button(ui, &preset.samples().to_string(), selected)
+                    })
+                    .inner
+                    .on_hover_text(format!(
+                        "{}: {} cone AO rays per texel{}",
+                        preset.label(),
+                        preset.samples(),
+                        if preset == AoQualityPreset::Default {
+                            " (default: the measured AO mean gain of 64 over 32 was small, 157.00 -> 158.00, so the cost is not worth the default)"
+                        } else {
+                            "; quality preset"
+                        }
+                    ));
+                self.control_rects.insert(key, r.rect);
+                if selected {
+                    self.control_rects.insert("ao_samples", r.rect);
+                }
+                if r.clicked() {
+                    self.ao_samples = preset.samples();
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Cone").size(12.0).color(theme::muted()));
@@ -8723,13 +9573,45 @@ impl EditorApp {
                     egui::DragValue::new(&mut self.ao_denoise)
                         .range(0..=4)
                         .speed(0.25)
-                        .suffix(" passes")
+                        .suffix(" p")
                         .max_decimals(0),
                 )
-                .on_hover_text(
-                    "3x3 edge-aware denoise passes over the cone AO map (0 to 4; 1 is the default)",
-                );
+                .on_hover_text("Denoise passes over the cone AO map (0 to 4; 1 is the default)");
             self.control_rects.insert("ao_denoise", r.rect);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = ui
+                    .add_enabled_ui(self.ao_cone, |ui| {
+                        compact_segment_button(
+                            ui,
+                            "Bilateral",
+                            self.ao_denoise_mode == AoDenoiseMode::Bilateral,
+                        )
+                    })
+                    .inner
+                    .on_hover_text(
+                        "Bilateral: 5 x 5 range-weighted filter (spatial sigma 1.5 px, range sigma 0.08) that keeps AO edges crisp (default)",
+                    );
+                self.control_rects.insert("ao_denoise_bilateral", r.rect);
+                if r.clicked() {
+                    self.ao_denoise_mode = AoDenoiseMode::Bilateral;
+                }
+                let r = ui
+                    .add_enabled_ui(self.ao_cone, |ui| {
+                        compact_segment_button(
+                            ui,
+                            "Blur",
+                            self.ao_denoise_mode == AoDenoiseMode::Blur,
+                        )
+                    })
+                    .inner
+                    .on_hover_text(
+                        "Blur: the v1.8.0 3 x 3 weighted average over covered neighbours (centre 4, edges 2, corners 1)",
+                    );
+                self.control_rects.insert("ao_denoise_blur", r.rect);
+                if r.clicked() {
+                    self.ao_denoise_mode = AoDenoiseMode::Blur;
+                }
+            });
         });
     }
 
@@ -8741,11 +9623,24 @@ impl EditorApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = compact_segment_button(ui, "Offset shell", self.cage_mode == CageMode::Offset)
                     .on_hover_text(
-                        "Offset-shell cage: the low mesh is pushed out by envelope + margin (outer) and pulled in to margin - envelope (inner); rays inside a cone project each low point along its normal through the high surface",
+                        "Offset-shell cage: the low mesh is pushed out by envelope + fallback margin and, where painted, the per-vertex margin (outer) and pulled in to margin - envelope (inner); rays inside a cone project each low point along its normal through the high surface",
                     );
                 self.control_rects.insert("cage_mode_offset", r.rect);
                 if r.clicked() {
                     self.cage_mode = CageMode::Offset;
+                    self.cage_mesh_push = false;
+                    self.viewport_dirty = true;
+                }
+                let r = compact_segment_button(ui, "Cage mesh", self.cage_mode == CageMode::Mesh)
+                    .on_hover_text(
+                        "Cage mesh: rays start at the interpolated position of the editable cage mesh, which is initialised from the auto offset shell and can be pushed, smoothed, inflated, deflated or reset; the high hit nearest to the low point wins",
+                    );
+                self.control_rects.insert("cage_mode_mesh", r.rect);
+                if r.clicked() {
+                    self.cage_mode = CageMode::Mesh;
+                    if self.doc.is_some() {
+                        self.ensure_cage_mesh();
+                    }
                     self.viewport_dirty = true;
                 }
                 let r = compact_segment_button(ui, "Cage ray", self.cage_mode == CageMode::Ray)
@@ -8755,6 +9650,7 @@ impl EditorApp {
                 self.control_rects.insert("cage_mode_ray", r.rect);
                 if r.clicked() {
                     self.cage_mode = CageMode::Ray;
+                    self.cage_mesh_push = false;
                     self.viewport_dirty = true;
                 }
             });
@@ -8779,25 +9675,170 @@ impl EditorApp {
                 }
             });
         });
+        let (painted_count, margin_verts) = self
+            .doc
+            .as_ref()
+            .map(|d| {
+                let info = d.bake_margin_info(self.bake_margin);
+                (info.painted, info.vertices)
+            })
+            .unwrap_or((0, 0));
         ui.horizontal(|ui| {
             ui.label(RichText::new("Margin").size(12.0).color(theme::muted()));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut self.bake_margin)
+                        .range(-0.5..=0.5)
+                        .speed(0.01)
+                        .fixed_decimals(2),
+                )
+                .on_hover_text(
+                    "Fallback per-vertex bake margin in world units (-0.5 to 0.5) for unpainted vertices and the auto cage: the outer shell sits at envelope + margin, the inner bound at margin - envelope; painted vertex margins override it per vertex",
+                );
+            self.control_rects.insert("cage_margin", r.rect);
+            let r = ui
+                .label(
+                    RichText::new(if margin_verts > 0 {
+                        format!("{painted_count}/{margin_verts} painted")
+                    } else {
+                        "no paint".to_owned()
+                    })
+                    .size(10.5)
+                    .color(theme::faint()),
+                )
+                .on_hover_text(
+                    "Painted per-vertex bake margins of the active subtool; unpainted vertices use the fallback margin",
+                );
+            self.control_rects.insert("margin_painted", r.rect);
+            let r = ui
+                .add_enabled(
+                    painted_count > 0,
+                    egui::Button::new(RichText::new("Clear").size(11.0)),
+                )
+                .on_hover_text("Erase every painted bake margin of the active subtool (undoable)");
+            self.control_rects.insert("margin_clear", r.rect);
+            if r.clicked() {
+                self.do_clear_bake_margins();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Brush").size(12.0).color(theme::muted()));
+            let r = compact_segment_button(ui, "Paint", self.margin_tool == MarginTool::Paint)
+                .on_hover_text(
+                    "Paint margin brush: turn on, then drag across the surface in the viewport to paint the per-vertex bake margin (one undo step per stroke)",
+                );
+            self.control_rects.insert("margin_brush_paint", r.rect);
+            if r.clicked() {
+                let tool = if self.margin_tool == MarginTool::Paint {
+                    "none"
+                } else {
+                    "paint"
+                };
+                let _ = self.set_margin_brush(tool, self.margin_value, self.margin_radius);
+            }
+            let r = compact_segment_button(ui, "Erase", self.margin_tool == MarginTool::Erase)
+                .on_hover_text(
+                    "Erase margin brush: turn on, then drag across the surface in the viewport to erase painted margins back to the fallback margin",
+                );
+            self.control_rects.insert("margin_brush_erase", r.rect);
+            if r.clicked() {
+                let tool = if self.margin_tool == MarginTool::Erase {
+                    "none"
+                } else {
+                    "erase"
+                };
+                let _ = self.set_margin_brush(tool, self.margin_value, self.margin_radius);
+            }
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut self.margin_value)
+                        .range(-0.5..=0.5)
+                        .speed(0.01)
+                        .prefix("v ")
+                        .fixed_decimals(2),
+                )
+                .on_hover_text("Painted bake margin value in world units (-0.5 to 0.5)");
+            self.control_rects.insert("margin_value", r.rect);
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut self.margin_radius)
+                        .range(0.01..=1.0)
+                        .speed(0.01)
+                        .prefix("r ")
+                        .fixed_decimals(2),
+                )
+                .on_hover_text("Margin brush radius in world units (0.01 to 1)");
+            self.control_rects.insert("margin_radius", r.rect);
+        });
+        if self.cage_mode == CageMode::Mesh {
+            let cage_on = self.doc.as_ref().is_some_and(|d| !d.cage_mesh().is_empty());
+            let cage_verts = self.doc.as_ref().map(|d| d.cage_mesh().len()).unwrap_or(0);
+            ui.horizontal(|ui| {
+                let r = compact_segment_button(ui, "Push", self.cage_mesh_push)
+                    .on_hover_text(
+                        "Push cage brush: turn on, then drag across the surface to push the cage mesh along the low normals by the delta inside the brush radius (one undo step per stroke)",
+                    );
+                self.control_rects.insert("cage_push_toggle", r.rect);
+                if r.clicked() {
+                    self.set_cage_push(!self.cage_mesh_push);
+                }
+                let r = compact_segment_button(ui, "Smooth", false)
+                    .on_hover_text(
+                        "Laplacian smooth the cage mesh over the low mesh adjacency (8 passes, factor 0.5; undoable)",
+                    );
+                self.control_rects.insert("cage_smooth", r.rect);
+                if r.clicked() {
+                    self.do_cage_op("smooth");
+                }
+                let r = compact_segment_button(ui, "Inflate", false)
+                    .on_hover_text("Inflate the cage mesh along the low normals by the delta (undoable)");
+                self.control_rects.insert("cage_inflate", r.rect);
+                if r.clicked() {
+                    self.do_cage_op("inflate");
+                }
+                let r = compact_segment_button(ui, "Deflate", false)
+                    .on_hover_text("Deflate the cage mesh along the low normals by the delta (undoable)");
+                self.control_rects.insert("cage_deflate", r.rect);
+                if r.clicked() {
+                    self.do_cage_op("deflate");
+                }
+                let r = compact_segment_button(ui, "Reset", false)
+                    .on_hover_text("Reset the cage mesh to the auto offset shell (undoable)");
+                self.control_rects.insert("cage_reset", r.rect);
+                if r.clicked() {
+                    self.do_cage_op("reset");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Delta").size(12.0).color(theme::muted()));
                 let r = ui
-                    .add_enabled(
-                        self.cage_mode == CageMode::Offset,
-                        egui::DragValue::new(&mut self.bake_margin)
-                            .range(-0.5..=0.5)
-                            .speed(0.01)
-                            .suffix(" units")
-                            .fixed_decimals(2),
+                    .add(
+                        egui::DragValue::new(&mut self.cage_delta)
+                            .range(0.001..=0.5)
+                            .speed(0.002)
+                            .fixed_decimals(3),
                     )
                     .on_hover_text(
-                        "Per-vertex bake margin in world units, positive or negative (offset shell only): the outer shell sits at envelope + margin, the inner bound at margin - envelope",
+                        "Distance in world units pushed per cage stroke and per Inflate or Deflate click (0.001 to 0.5)",
                     );
-                self.control_rects.insert("cage_margin", r.rect);
+                self.control_rects.insert("cage_delta", r.rect);
+                let r = ui.label(
+                    RichText::new(if cage_on {
+                        format!("Cage mesh: edited ({cage_verts} verts)")
+                    } else {
+                        "Cage mesh: auto offset shell".to_owned()
+                    })
+                    .size(10.5)
+                    .color(if cage_on {
+                        theme::success()
+                    } else {
+                        theme::faint()
+                    }),
+                );
+                self.control_rects.insert("cage_status", r.rect);
             });
-        });
-        if self.cage_mode == CageMode::Offset {
+        }
+        if self.cage_mode != CageMode::Ray {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Rays").size(12.0).color(theme::muted()));
                 let r = ui
@@ -8877,6 +9918,7 @@ impl EditorApp {
                 }
             });
         });
+        self.ui_exr_row(ui);
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.cage_normal, RichText::new("Normal").size(12.0))
                 .on_hover_text(
@@ -8907,6 +9949,7 @@ impl EditorApp {
                 .on_hover_text("Output size in pixels per side (16 to 4096)");
             });
         });
+        self.ui_tile_res_row(ui);
         ui.horizontal(|ui| {
             let r = ui
                 .checkbox(&mut self.bake_select_only, RichText::new("Selected only").size(12.0))
@@ -8960,7 +10003,7 @@ impl EditorApp {
         self.bake_action_row(ui, can_bake);
         self.bake_result_rows(ui);
         ui.label(
-            RichText::new("Cage high-to-low: normal, AO and curvature are transferred from the top multires level down to the active level's mesh and active UV set. Cage ray marches one ray inward from low point + normal * envelope; Offset shell casts inside the offset shell with the per-vertex bake margin.")
+            RichText::new("Cage high-to-low: normal, AO and curvature are transferred from the top multires level down to the active level's mesh and active UV set. Cage ray marches one ray inward from low point + normal * envelope; Offset shell and Cage mesh cast inside a cone from the offset shell or the edited cage mesh, with the fallback and painted per-vertex bake margins. AO denoise: Blur or edge-preserving Bilateral; EXR 32: none, ZIP or ZIPS with optional tiles. Default AO is 32 samples (measured gain of 64 over 32 was small).")
                 .size(11.0)
                 .color(theme::faint()),
         );
@@ -9226,6 +10269,112 @@ impl EditorApp {
         }
     }
 
+    /// EXR writer row (format EXR 32 only): compression None / ZIP / ZIPS and an optional
+    /// square tile edge (0 = scanline blocks).
+    fn ui_exr_row(&mut self, ui: &mut Ui) {
+        if self.bake_format != BakeFormat::Exr32 {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("EXR").size(12.0).color(theme::muted()));
+            for (c, label, key, tip) in [
+                (
+                    ExrCompression::None,
+                    "None",
+                    "exr_none",
+                    "Uncompressed 32-bit float EXR (scanline or tiled blocks)",
+                ),
+                (
+                    ExrCompression::Zip,
+                    "ZIP",
+                    "exr_zip",
+                    "ZIP compression: zlib over 16-scanline blocks (or one whole tile); a real compressed EXR that Blender and Nuke open",
+                ),
+                (
+                    ExrCompression::Zips,
+                    "ZIPS",
+                    "exr_zips",
+                    "ZIPS compression: zlib over each single scanline (or one whole tile)",
+                ),
+            ] {
+                let r = compact_segment_button(ui, label, self.exr_compression == c)
+                    .on_hover_text(tip);
+                self.control_rects.insert(key, r.rect);
+                if r.clicked() {
+                    self.exr_compression = c;
+                }
+            }
+            let mut tiles = self.exr_tiles.unwrap_or(0);
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut tiles)
+                        .range(0..=4096)
+                        .speed(8)
+                        .prefix("tile ")
+                        .max_decimals(0),
+                )
+                .on_hover_text(
+                    "Square EXR tile edge in pixels (16 to 256 typical; 0 = scanline blocks); tiled files store one compressed block per tile",
+                );
+            self.control_rects.insert("exr_tiles", r.rect);
+            if r.changed() {
+                self.exr_tiles = if tiles == 0 {
+                    None
+                } else {
+                    Some(tiles.clamp(1, 4096))
+                };
+            }
+        });
+    }
+
+    /// Per-tile resolution row for multi-tile layouts (v1.9.0): one resolution override per
+    /// used UDIM tile (0 = bake default).
+    fn ui_tile_res_row(&mut self, ui: &mut Ui) {
+        let Some(layout) = self.uv_layout().cloned() else {
+            return;
+        };
+        let tiles = layout.tiles_used();
+        if tiles.is_empty() {
+            return;
+        }
+        let mut changes: Vec<(u32, u32)> = Vec::new();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Tile res").size(12.0).color(theme::muted()));
+            for (i, &tile) in tiles.iter().take(4).enumerate() {
+                let udim = udim_label(tile);
+                let mut res = self
+                    .tile_res
+                    .iter()
+                    .find(|(t, _)| *t == tile)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(0);
+                ui.label(
+                    RichText::new(udim.to_string())
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut res)
+                            .range(0..=4096)
+                            .speed(32)
+                            .max_decimals(0),
+                    )
+                    .on_hover_text(format!(
+                        "Output resolution of UDIM {udim} in pixels, overriding the default and per-map resolutions for every map of this tile (0 = use the default)"
+                    ));
+                let key = ["tile_res_0", "tile_res_1", "tile_res_2", "tile_res_3"][i];
+                self.control_rects.insert(key, r.rect);
+                if r.changed() {
+                    changes.push((tile, res));
+                }
+            }
+        });
+        for (tile, res) in changes {
+            let _ = self.set_tile_res(tile, res);
+        }
+    }
+
     fn ui_bake_field(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Space").size(12.0).color(theme::muted()));
@@ -9272,6 +10421,7 @@ impl EditorApp {
                     }
                 });
             });
+            self.ui_exr_row(ui);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Normals").size(12.0).color(theme::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -9373,6 +10523,7 @@ impl EditorApp {
             });
         });
         if uv {
+            self.ui_tile_res_row(ui);
             let enabled: Vec<&str> = UV_MAP_NAMES
                 .iter()
                 .copied()
@@ -9472,6 +10623,8 @@ impl EditorApp {
     }
 
     fn ui_uv(&mut self, ui: &mut Ui) {
+        // Compact vertical rhythm so every UV control stays inside the 900 px fold.
+        ui.spacing_mut().item_spacing.y = 2.0;
         // ---- UV sets card (v1.7.0): several sets per subtool, one active set for export/bake.
         theme::section_label(ui, "UV sets");
         ui.add_space(2.0);
@@ -9705,11 +10858,17 @@ impl EditorApp {
                     "Island to move, rotate, scale or assign to a UDIM tile (drag or type the index)",
                 );
             self.control_rects.insert("uv_island", r.rect);
-            ui.label(
-                RichText::new(format!("of {island_count}"))
-                    .size(11.0)
-                    .color(theme::faint()),
-            );
+            let over = island_count > UV_ISLAND_LIMIT;
+            let r = ui
+                .label(
+                    RichText::new(format!("of {island_count} / {UV_ISLAND_LIMIT}"))
+                        .size(11.0)
+                        .color(if over { theme::danger() } else { theme::faint() }),
+                )
+                .on_hover_text(format!(
+                    "{island_count} UV island(s) (charts) of the {UV_ISLAND_LIMIT}-island limit: merge or stitch charts to stay under it"
+                ));
+            self.control_rects.insert("uv_charts_count", r.rect);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = ui
                     .add(
@@ -9725,6 +10884,73 @@ impl EditorApp {
                 self.control_rects.insert("uv_snap", r.rect);
                 ui.label(RichText::new("Snap").size(12.0).color(theme::muted()));
             });
+        });
+        if island_count > 0 && self.uv_island_b >= island_count {
+            self.uv_island_b = if island_count > 1 {
+                (self.uv_selected_island.min(island_count - 1) + 1) % island_count
+            } else {
+                0
+            };
+        }
+        ui.horizontal(|ui| {
+            let r = ui
+                .add_enabled(
+                    island_count > 1,
+                    egui::DragValue::new(&mut self.uv_island_b)
+                        .range(0..=island_count.saturating_sub(1))
+                        .speed(0.25)
+                        .prefix("B ")
+                        .max_decimals(0),
+                )
+                .on_hover_text(
+                    "Second island (B) for Merge: island A is the Island field above; Merge needs the two islands to share a 3D mesh edge",
+                );
+            self.control_rects.insert("uv_island_b", r.rect);
+            let r = ui
+                .add_enabled(
+                    has_uv && island_count > 1,
+                    egui::Button::new(RichText::new("Merge").size(11.5)),
+                )
+                .on_hover_text(
+                    "Merge islands A and B into one chart along their shared mesh edge (undoable); reports the island count before and after",
+                );
+            self.control_rects.insert("uv_merge_apply", r.rect);
+            if r.clicked() {
+                self.do_merge_islands();
+            }
+            let r = compact_segment_button(ui, "Stitch", self.stitch_pick)
+                .on_hover_text(
+                    "Stitch: pick two mesh edges across two islands in the viewport (or the UV view), then click Join",
+                );
+            self.control_rects.insert("uv_stitch_toggle", r.rect);
+            if r.clicked() {
+                self.set_stitch_pick(!self.stitch_pick);
+            }
+            let picks = self.stitch_picks.len();
+            let r = ui
+                .add_enabled(
+                    has_uv && picks == 2,
+                    egui::Button::new(RichText::new("Join").size(11.5)),
+                )
+                .on_hover_text(
+                    "Join the two picked edges into one chart with a similarity transform (undoable); reports the island count before and after",
+                );
+            self.control_rects.insert("uv_stitch_apply", r.rect);
+            if r.clicked() {
+                self.do_stitch_edges();
+            }
+            if picks > 0 {
+                let r = ui
+                    .add_enabled(
+                        true,
+                        egui::Button::new(RichText::new(format!("Clr {picks}")).size(11.0)),
+                    )
+                    .on_hover_text("Clear the picked stitch edges");
+                self.control_rects.insert("uv_stitch_clear", r.rect);
+                if r.clicked() {
+                    self.do_clear_stitch_picks();
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Move").size(12.0).color(theme::muted()));
@@ -9837,9 +11063,15 @@ impl EditorApp {
                 .on_hover_text("Gap between islands in atlas pixels when packing (0 to 32)");
             self.control_rects.insert("uv_pack_margin", r.rect);
             let r = ui
-                .checkbox(&mut self.uv_pack_rotate, RichText::new("Rotate").size(12.0).color(theme::text()))
+                .checkbox(&mut self.uv_pack_rotate, RichText::new("Rot").size(12.0).color(theme::text()))
                 .on_hover_text("Rotate islands by 0 or 90 degrees to fit the atlas when packing");
             self.control_rects.insert("uv_pack_rotate", r.rect);
+            let r = ui
+                .checkbox(&mut self.uv_cross_tile, RichText::new("Cross").size(12.0).color(theme::text()))
+                .on_hover_text(
+                    "Cross-tile packing: pack every island across the used tile grid as one rectangle, so islands may span tile borders; never over the outer grid border and never over another island",
+                );
+            self.control_rects.insert("uv_cross_tile", r.rect);
             let r = ui
                 .add_enabled(
                     has_uv,
@@ -9930,7 +11162,7 @@ impl EditorApp {
                         .max_decimals(0),
                 )
                 .on_hover_text(
-                    "UDIM tile of the selected island (1001 to 1100); island UVs stay local to their tile and bake and export offset them by the tile",
+                    "Move the selected island's global UVs to this UDIM tile (1001 to 1100); an island may span tiles and bake and export honour every tile it touches",
                 );
             self.control_rects.insert("uv_island_tile", r.rect);
             if r.changed() {
@@ -9942,10 +11174,11 @@ impl EditorApp {
         if let Some(layout) = layout_now {
             theme::kv_row(
                 ui,
-                "Islands",
+                "Charts",
                 &format!(
-                    "{} ({} fallback)  ·  {} tris",
+                    "{}/{} · {} fb · {} tris",
                     layout.islands.len(),
+                    UV_ISLAND_LIMIT,
                     layout.fallback_islands,
                     theme::fmt_count(layout.triangles)
                 ),
@@ -10744,6 +11977,20 @@ impl EditorApp {
         if let Some(pts) = &self.seam_drag {
             draw_path(pts, Color32::from_rgb(0x38, 0x8B, 0xFD), false);
         }
+        if let Some(pts) = &self.margin_drag {
+            draw_path(
+                pts,
+                if self.margin_tool == MarginTool::Erase {
+                    Color32::from_rgb(0xF8, 0x51, 0x49)
+                } else {
+                    Color32::from_rgb(0x3F, 0xB9, 0x50)
+                },
+                false,
+            );
+        }
+        if let Some(pts) = &self.cage_drag {
+            draw_path(pts, Color32::from_rgb(0xF5, 0x9E, 0x0B), false);
+        }
         if let Some(pts) = &self.lasso_drag {
             draw_path(pts, Color32::from_rgb(0xF5, 0x9E, 0x0B), true);
         }
@@ -10927,8 +12174,12 @@ impl EditorApp {
                             // Drawing is click based; a drag in Draw mode does nothing.
                         } else if self.seam_tool {
                             self.seam_begin(pos, rect);
-                        } else if self.seam_pick {
+                        } else if self.seam_pick || self.stitch_pick {
                             // Edge picking works on clicks, not drags.
+                        } else if self.margin_tool != MarginTool::None {
+                            self.margin_begin(pos, rect);
+                        } else if self.cage_mesh_push {
+                            self.cage_begin(pos, rect);
                         } else if self.lasso_tool {
                             self.lasso_begin(pos, rect);
                         } else if self.guide_mode {
@@ -10944,6 +12195,8 @@ impl EditorApp {
                         || self.drag.is_some()
                         || self.guide_drag.is_some()
                         || self.seam_drag.is_some()
+                        || self.margin_drag.is_some()
+                        || self.cage_drag.is_some()
                         || self.lasso_drag.is_some()
                         || self.colour_drag.is_some())
                 {
@@ -10952,6 +12205,10 @@ impl EditorApp {
                             self.curve_edit_update(pos, rect);
                         } else if self.seam_drag.is_some() {
                             self.seam_update(pos, rect);
+                        } else if self.margin_drag.is_some() {
+                            self.margin_update(pos, rect);
+                        } else if self.cage_drag.is_some() {
+                            self.cage_update(pos, rect);
                         } else if self.lasso_drag.is_some() {
                             self.lasso_update(pos, rect);
                         } else if self.guide_mode {
@@ -10969,6 +12226,10 @@ impl EditorApp {
                         self.curve_edit_end();
                     } else if self.seam_drag.is_some() {
                         self.seam_end();
+                    } else if self.margin_drag.is_some() {
+                        self.margin_end();
+                    } else if self.cage_drag.is_some() {
+                        self.cage_end();
                     } else if self.lasso_drag.is_some() {
                         self.lasso_end();
                     } else if self.guide_drag.is_some() {
@@ -10983,7 +12244,9 @@ impl EditorApp {
                 // the nearest control point of the selected curve.
                 if response.clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        if self.seam_pick {
+                        if self.stitch_pick {
+                            self.stitch_pick_click(pos, rect);
+                        } else if self.seam_pick {
                             self.pick_seam_click(pos, rect);
                         } else {
                             match self.curve_tool {
@@ -11026,13 +12289,22 @@ impl EditorApp {
                     if self.curve_tool == CurveTool::None
                         && !self.seam_tool
                         && !self.seam_pick
+                        && !self.stitch_pick
                         && !self.lasso_tool
-                        && (!dragging || self.drag.is_some())
+                        && (!dragging
+                            || self.drag.is_some()
+                            || self.margin_drag.is_some()
+                            || self.cage_drag.is_some())
                     {
                         let eye = self.camera.eye();
                         let dist = (world - eye).length().max(0.05);
                         let px_per_unit = rect.height() * 0.5 / ((self.camera.fov_y * 0.5).tan() * dist);
-                        let r = (self.radius * px_per_unit).clamp(3.0, rect.width().max(rect.height()));
+                        let ring_world = if self.margin_tool != MarginTool::None {
+                            self.margin_radius
+                        } else {
+                            self.radius
+                        };
+                        let r = (ring_world * px_per_unit).clamp(3.0, rect.width().max(rect.height()));
                         let col = if dragging { theme::brand() } else { theme::alpha(theme::text(), 150) };
                         painter.circle_stroke(pos, r, Stroke::new(1.25_f32, col));
                         painter.circle_filled(pos, 1.6, col);
@@ -11040,7 +12312,15 @@ impl EditorApp {
                 }
 
                 // Corner hint, above the camera preset row along the bottom edge.
-                let hint = if self.seam_tool {
+                let hint = if self.margin_tool == MarginTool::Paint {
+                    "Margin paint  Drag across the surface to paint per-vertex bake margins     Esc  Close tool"
+                } else if self.margin_tool == MarginTool::Erase {
+                    "Margin erase  Drag across the surface to erase painted margins     Esc  Close tool"
+                } else if self.cage_mesh_push {
+                    "Cage push  Drag across the surface to push the cage mesh     Esc  Close tool"
+                } else if self.stitch_pick {
+                    "Stitch edge  Click an edge on the first island, then an edge on the second     Esc  Close tool"
+                } else if self.seam_tool {
                     "Seam tool  Drag across the surface to paint seam edges     Esc  Close tool"
                 } else if self.seam_pick {
                     "Pick edge  Click an edge to add it as a seam     Esc  Close tool"

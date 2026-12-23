@@ -43,8 +43,9 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
-/// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 11;
+/// Format version written by this build. Version 12 stores global UDIM UVs (islands may
+/// span tiles), the painted per-vertex bake margins and the editable cage mesh.
+pub const FORMAT_VERSION: u16 = 12;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -168,6 +169,12 @@ struct SubToolHeader {
     /// Non-destructive deformers of the subtool (format version 9).
     #[serde(default)]
     deformers: Vec<crate::deform::Deformer>,
+    /// Edited cage mesh vertices stored in the payload (format version 12); 0 = auto shell.
+    #[serde(default)]
+    cage_verts: usize,
+    /// Painted bake margin values stored in the payload (format version 12); 0 = none.
+    #[serde(default)]
+    margin_verts: usize,
 }
 
 fn default_radial() -> u32 {
@@ -267,6 +274,10 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             Some(st) => st.deformers.clone(),
             None => doc.deformers().to_vec(),
         };
+        let (cage, margins) = match &owned {
+            Some(st) => (st.cage.clone(), st.bake_margins.clone()),
+            None => (doc.cage_mesh().to_vec(), doc.bake_margins().to_vec()),
+        };
         let mut level_headers = Vec::with_capacity(levels.len());
         for vol in levels {
             let active = vol.active_coords();
@@ -328,10 +339,11 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
         let mut uv_headers = Vec::with_capacity(uv_sets.len());
         for u in &uv_sets {
             for c in &u.uvs {
-                let qu = (c[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-                let qv = (c[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
-                payload.extend_from_slice(&qu.to_le_bytes());
-                payload.extend_from_slice(&qv.to_le_bytes());
+                // Format version 12: global UDIM UVs as exact little-endian f32 pairs over
+                // 0..UDIM_GRID (tile offset included).
+                let max = crate::uv::UDIM_GRID as f32;
+                payload.extend_from_slice(&c[0].clamp(0.0, max).to_le_bytes());
+                payload.extend_from_slice(&c[1].clamp(0.0, max).to_le_bytes());
             }
             // Format version 11: island index of every triangle.
             for t in 0..u.triangles {
@@ -339,6 +351,15 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 payload.extend_from_slice(&isl.to_le_bytes());
             }
             uv_headers.push(uv_header(u));
+        }
+        // Format version 12: edited cage mesh positions and painted bake margins.
+        for p in &cage {
+            for c in p {
+                payload.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for m in &margins {
+            payload.extend_from_slice(&m.to_le_bytes());
         }
         let active_uv_set = if uv_sets.is_empty() {
             0
@@ -359,6 +380,8 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             seams,
             curves,
             deformers,
+            cage_verts: cage.len(),
+            margin_verts: margins.len(),
         });
     }
     let header = HeaderV3 {
@@ -448,16 +471,42 @@ fn read_uv(
     version: u16,
 ) -> Result<UvLayout, String> {
     let corners = uh.triangles * 3;
-    let need = corners * 4 + if version >= 11 { uh.triangles * 4 } else { 0 };
+    let corner_bytes = if version >= 12 { 8 } else { 4 };
+    let need = corners * corner_bytes + if version >= 11 { uh.triangles * 4 } else { 0 };
     if bytes.len() < *cursor + need {
         return Err("truncated .gouge data section".to_owned());
     }
     let mut uvs = Vec::with_capacity(corners);
-    for _ in 0..corners {
-        let qu = u16::from_le_bytes([bytes[*cursor], bytes[*cursor + 1]]);
-        let qv = u16::from_le_bytes([bytes[*cursor + 2], bytes[*cursor + 3]]);
-        *cursor += 4;
-        uvs.push([qu as f32 / 65535.0, qv as f32 / 65535.0]);
+    if version >= 12 {
+        // Format v12 stores exact f32 global UVs over `0..UDIM_GRID`.
+        let max = crate::uv::UDIM_GRID as f32;
+        for _ in 0..corners {
+            let u = f32::from_le_bytes([
+                bytes[*cursor],
+                bytes[*cursor + 1],
+                bytes[*cursor + 2],
+                bytes[*cursor + 3],
+            ]);
+            let v = f32::from_le_bytes([
+                bytes[*cursor + 4],
+                bytes[*cursor + 5],
+                bytes[*cursor + 6],
+                bytes[*cursor + 7],
+            ]);
+            *cursor += 8;
+            if !u.is_finite() || !v.is_finite() {
+                return Err("UV layout has a non-finite UV coordinate".to_owned());
+            }
+            uvs.push([u.clamp(0.0, max), v.clamp(0.0, max)]);
+        }
+    } else {
+        // Older formats store tile-local UVs quantised to u16 over `0..1`.
+        for _ in 0..corners {
+            let qu = u16::from_le_bytes([bytes[*cursor], bytes[*cursor + 1]]);
+            let qv = u16::from_le_bytes([bytes[*cursor + 2], bytes[*cursor + 3]]);
+            *cursor += 4;
+            uvs.push([qu as f32 / 65535.0, qv as f32 / 65535.0]);
+        }
     }
     let mut tri_island = Vec::new();
     if version >= 11 {
@@ -478,9 +527,35 @@ fn read_uv(
             tri_island.push(isl);
         }
     }
+    // Migration: layouts before v12 store tile-local UVs. Shift every corner into global
+    // UDIM coordinates by its triangle's island tile, and fill the new per-island tile list.
+    if version < 12 {
+        let mut shifted = vec![[0.0f32; 2]; corners];
+        for t in 0..uh.triangles {
+            let tile = tri_island
+                .get(t)
+                .and_then(|&i| uh.islands.get(i as usize))
+                .map(|isl| isl.tile)
+                .unwrap_or(0);
+            let (cu, cv) = crate::uv::udim_cell(tile);
+            for k in 0..3 {
+                let c = t * 3 + k;
+                if c < corners {
+                    shifted[c] = [uvs[c][0] + cu as f32, uvs[c][1] + cv as f32];
+                }
+            }
+        }
+        uvs = shifted;
+    }
+    let mut islands = uh.islands.clone();
+    for isl in islands.iter_mut() {
+        if isl.tiles.is_empty() {
+            isl.tiles = vec![isl.tile];
+        }
+    }
     Ok(UvLayout {
         uvs,
-        islands: uh.islands.clone(),
+        islands,
         tri_island,
         active_tile: if version >= 11 { uh.active_tile } else { 0 },
         rotate_to_fit: if version >= 11 {
@@ -504,7 +579,7 @@ fn read_uv(
     })
 }
 
-/// Parse a document from bytes. Reads format versions 1 to 11.
+/// Parse a document from bytes. Reads format versions 1 to 12.
 pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
     if bytes.len() < 12 || &bytes[..6] != MAGIC {
         return Err("not a Gouge document (bad magic)".to_owned());
@@ -635,6 +710,43 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
                 uv_sets.push(read_uv(bytes, &mut cursor, uh, version)?);
             }
         }
+        // Format version 12: edited cage mesh and painted bake margins of the subtool.
+        let mut cage: Vec<[f32; 3]> = Vec::new();
+        let mut bake_margins: Vec<f32> = Vec::new();
+        if version >= 12 {
+            let need = sh.cage_verts * 12 + sh.margin_verts * 4;
+            if bytes.len() < cursor + need {
+                return Err("truncated .gouge data section".to_owned());
+            }
+            cage.reserve(sh.cage_verts);
+            for _ in 0..sh.cage_verts {
+                let mut p = [0.0f32; 3];
+                for c in p.iter_mut() {
+                    *c = f32::from_le_bytes([
+                        bytes[cursor],
+                        bytes[cursor + 1],
+                        bytes[cursor + 2],
+                        bytes[cursor + 3],
+                    ]);
+                    cursor += 4;
+                }
+                if p.iter().any(|c| !c.is_finite()) {
+                    return Err("cage mesh has a non-finite vertex position".to_owned());
+                }
+                cage.push(p);
+            }
+            bake_margins.reserve(sh.margin_verts);
+            for _ in 0..sh.margin_verts {
+                let m = f32::from_le_bytes([
+                    bytes[cursor],
+                    bytes[cursor + 1],
+                    bytes[cursor + 2],
+                    bytes[cursor + 3],
+                ]);
+                cursor += 4;
+                bake_margins.push(m);
+            }
+        }
         subtools.push(SubTool {
             name: sh.name.clone(),
             levels,
@@ -661,6 +773,8 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
                 Vec::new()
             },
             layer_bases: BTreeMap::new(),
+            cage,
+            bake_margins,
         });
     }
     if cursor != bytes.len() {

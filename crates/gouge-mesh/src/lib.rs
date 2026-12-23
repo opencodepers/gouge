@@ -19,6 +19,7 @@ pub use topology::{
     merge_meshes, split_by_polygroup, SplitResult,
 };
 
+mod cage;
 mod decimate;
 mod overlay;
 mod quads;
@@ -28,12 +29,13 @@ mod uv;
 mod uv_edit;
 mod uvbake;
 
+pub use cage::{auto_cage, cage_inflate, cage_push, cage_smooth, cage_valid};
 pub use overlay::{cage_wire, seam_segments, selection_colors};
 pub use uv::{unwrap_mesh, unwrap_mesh_with_seams};
 pub use uv_edit::{
-    edit_island, ensure_tri_island, island_triangles, pick_seam_edge, pick_seam_edge_in_view,
-    repack_uv, set_island_tile, tri_island_valid, IslandEdit, IslandEditResult, SeamPick,
-    UvPackOptions, UvPackStats,
+    edit_island, ensure_tri_island, island_triangles, merge_islands, pick_seam_edge,
+    pick_seam_edge_in_view, repack_uv, set_island_tile, stitch_edges, tri_island_valid, IslandEdit,
+    IslandEditResult, IslandMergeResult, SeamPick, UvPackOptions, UvPackStats,
 };
 pub use uvbake::{bake_cage_maps, bake_uv_maps, export_mask_map, import_mask_map, CageHigh};
 

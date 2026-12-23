@@ -61,8 +61,8 @@ fn v18_mcp_schemas_and_tool_count() {
     let out = s.handle_line(&line).unwrap();
     let v: Value = serde_json::from_str(&out).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 94, "tool count is 94");
-    assert_eq!(gouge_mcp::VERSION, "1.8.0");
+    assert_eq!(tools.len(), 104, "tool count is 104");
+    assert_eq!(gouge_mcp::VERSION, "1.9.0");
     let def = |name: &str| {
         tools
             .iter()
@@ -110,7 +110,7 @@ fn v18_mcp_schemas_and_tool_count() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(modes, vec!["ray", "offset"]);
+    assert_eq!(modes, vec!["ray", "offset", "mesh"]);
     let unwrap = &def("unwrap_uv")["inputSchema"]["properties"];
     assert!(unwrap.get("rotate_to_fit").is_some());
     let tt = &def("render_turntable")["inputSchema"]["properties"];
@@ -118,7 +118,7 @@ fn v18_mcp_schemas_and_tool_count() {
         assert!(tt.get(key).is_some(), "render_turntable missing {key}");
     }
     let names: Vec<&str> = gouge_mcp::tool_names();
-    assert_eq!(names.len(), 94);
+    assert_eq!(names.len(), 104);
 }
 
 #[test]

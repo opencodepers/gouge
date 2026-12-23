@@ -2,10 +2,11 @@
 
 use clap::{Args, Parser, Subcommand};
 use glam::Vec3;
-use gouge_core::bake::CageMode;
+use gouge_core::bake::{AoDenoiseMode, AoQualityPreset, CageMode, DEFAULT_AO_SAMPLES};
 use gouge_core::brush::BrushKind;
 use gouge_core::doc::{DynamicTopology, RemeshOptions, SculptDoc, StrokeSpec};
-use gouge_core::uv::{parse_udim, udim_label, MAX_UDIM_TILES};
+use gouge_core::imageio::ExrCompression;
+use gouge_core::uv::{parse_udim, udim_label, MAX_UDIM_TILES, UV_ISLAND_LIMIT};
 use gouge_core::{
     bake_maps, build_shape, encode_gif_with, encode_webp_anim, image_blockout, load_blockout_image,
     load_doc, prompt_blockout, provider_blockout, save_doc, voxelize_mesh, write_bake_files,
@@ -15,8 +16,9 @@ use gouge_core::{
     UvOptions, Volume, CAGE_MAP_NAMES, CURVE_DEFAULT_SAMPLES, SHAPE_NAMES, UV_MAP_NAMES,
 };
 use gouge_mesh::{
-    edit_island, ensure_tri_island, pick_seam_edge, pick_seam_edge_in_view, repack_uv,
-    set_island_tile, CageHigh, IslandEdit, Mesh, RetopoOptions, UvPackOptions,
+    auto_cage, cage_inflate, cage_push, cage_smooth, edit_island, ensure_tri_island, merge_islands,
+    pick_seam_edge, pick_seam_edge_in_view, repack_uv, set_island_tile, stitch_edges, CageHigh,
+    IslandEdit, Mesh, RetopoOptions, UvPackOptions,
 };
 use gouge_render::{
     render_orbit_frames, render_turntable_frames, turntable_axis_valid, Camera, LineSeg, Material,
@@ -89,6 +91,14 @@ enum Commands {
     Unwrap(UnwrapArgs),
     /// Show, list, activate or remove saved UV sets of the active subtool
     Uv(UvArgs),
+    /// Merge two UV islands that share a mesh seam edge into one chart
+    UvMerge(UvMergeArgs),
+    /// Stitch two selected edges across two UV islands into one chart
+    UvStitch(UvStitchArgs),
+    /// Paint, erase, clear or report the per-vertex bake margins of the active subtool
+    Margin(MarginArgs),
+    /// Edit, reset or report the editable cage mesh of the active subtool
+    Cage(CageArgs),
     /// List the subtools of a document
     Subtools(JsonPathArgs),
     /// Add a subtool from a built-in shape and make it active
@@ -587,6 +597,9 @@ struct UvArgs {
     /// Pack without rotating islands to their minimum-area rectangle (use with --pack)
     #[arg(long)]
     no_rotate: bool,
+    /// Cross-tile pack (use with --pack): pack all islands across the whole used tile grid so islands may span tile borders
+    #[arg(long)]
+    cross_tile: bool,
     /// Assign a UV island to a UDIM tile: use with --tile ISLAND --udim N (1001 to 1100)
     #[arg(long = "tile", value_name = "ISLAND")]
     tile_island: Option<usize>,
@@ -596,6 +609,111 @@ struct UvArgs {
     /// Select the active UDIM tile of the active UV set (1001 to 1100)
     #[arg(long, value_name = "N")]
     activate_tile: Option<u32>,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct UvMergeArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// First UV island of the pair to merge
+    #[arg(long, value_name = "ISLAND")]
+    island_a: usize,
+    /// Second UV island of the pair to merge
+    #[arg(long, value_name = "ISLAND")]
+    island_b: usize,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct UvStitchArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// First picked edge as TRI:SLOT (slot 0 = v0-v1, 1 = v1-v2, 2 = v2-v0)
+    #[arg(long, value_name = "TRI:SLOT")]
+    edge_a: String,
+    /// Second picked edge as TRI:SLOT, from another island
+    #[arg(long, value_name = "TRI:SLOT")]
+    edge_b: String,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct MarginArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// Brush points as "x,y,z;x,y,z;..." (paint or erase when --erase is set)
+    #[arg(long, allow_hyphen_values = true)]
+    points: Option<String>,
+    /// Brush radius in world units
+    #[arg(long, default_value_t = 0.1)]
+    radius: f32,
+    /// Painted bake margin in world units, -0.5 to 0.5
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    value: f32,
+    /// Erase painted margins inside the brush instead of painting
+    #[arg(long)]
+    erase: bool,
+    /// Remove every painted bake margin
+    #[arg(long)]
+    clear: bool,
+    /// Fallback bake margin used by unpainted vertices, -0.5 to 0.5
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    fallback: f32,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct CageArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// Push the cage along the low normals around --points
+    #[arg(long)]
+    push: bool,
+    /// Laplacian smooth the cage
+    #[arg(long)]
+    smooth: bool,
+    /// Inflate the cage along the low normals by --delta
+    #[arg(long)]
+    inflate: bool,
+    /// Deflate the cage along the low normals by --delta
+    #[arg(long)]
+    deflate: bool,
+    /// Reset the cage to the automatic offset shell
+    #[arg(long)]
+    reset: bool,
+    /// Report the cage mesh state
+    #[arg(long)]
+    info: bool,
+    /// Brush points as "x,y,z;x,y,z;..." for --push
+    #[arg(long, allow_hyphen_values = true)]
+    points: Option<String>,
+    /// Brush radius in world units for --push
+    #[arg(long, default_value_t = 0.1)]
+    radius: f32,
+    /// Offset in world units for --push, --inflate and --deflate
+    #[arg(long, default_value_t = 0.02, allow_hyphen_values = true)]
+    delta: f32,
+    /// Smoothing passes for --smooth
+    #[arg(long, default_value_t = 1)]
+    iterations: u32,
+    /// Laplacian factor for --smooth, 0 to 1
+    #[arg(long, default_value_t = 0.5)]
+    factor: f32,
+    /// Cage envelope in world units used when the cage is initialised from the auto offset shell
+    #[arg(long, default_value_t = 0.05)]
+    envelope: f32,
+    /// Fallback bake margin for unpainted vertices when building the auto cage, -0.5 to 0.5
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    fallback_margin: f32,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -1256,15 +1374,30 @@ struct BakeArgs {
     /// Trace cone-traced ambient occlusion from --ao-samples rays inside a cone instead of the 12-direction horizon estimate
     #[arg(long)]
     ao_cone: bool,
-    /// Rays traced per texel in cone-traced AO (1 to 256)
-    #[arg(long, default_value_t = 64)]
-    ao_samples: u32,
+    /// Named cone-traced AO quality preset: default (32 samples), quality (64) or high (128)
+    #[arg(long, default_value = "default")]
+    ao_preset: String,
+    /// Rays traced per texel in cone-traced AO (1 to 256; default 32; overridden by --ao-preset quality/high)
+    #[arg(long)]
+    ao_samples: Option<u32>,
     /// Half-angle of the AO sample cone in degrees (0 to 90; 90 samples the full hemisphere)
     #[arg(long, default_value_t = 60.0)]
     ao_cone_deg: f32,
     /// Denoise passes over a cone-traced AO map (0 to 4)
     #[arg(long, default_value_t = 1)]
     ao_denoise: u32,
+    /// AO denoise filter: blur (3 x 3 weighted average) or bilateral (5 x 5 edge-preserving filter)
+    #[arg(long, default_value = "bilateral")]
+    ao_denoise_mode: String,
+    /// EXR compression for float EXR outputs: none, zip or zips
+    #[arg(long, default_value = "none")]
+    exr_compression: String,
+    /// Write tiled EXR files with this square tile edge in pixels (16 to 4096; default scanlines)
+    #[arg(long, value_name = "N")]
+    exr_tiles: Option<u32>,
+    /// Per-tile resolution override for multi-tile bakes as UDIM:RES, e.g. "1002=2048" (repeatable)
+    #[arg(long, value_name = "UDIM=RES")]
+    tile_res: Vec<String>,
     /// Normal map space (UV space): tangent or object
     #[arg(long, default_value = "tangent")]
     normal_space: String,
@@ -1374,6 +1507,208 @@ fn parse_points(text: &str) -> Result<Vec<Vec3>, String> {
         return Err("no points given".to_owned());
     }
     Ok(out)
+}
+
+fn parse_exr_compression(s: &str) -> Result<ExrCompression, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "none" => Ok(ExrCompression::None),
+        "zip" => Ok(ExrCompression::Zip),
+        "zips" => Ok(ExrCompression::Zips),
+        other => Err(format!(
+            "unknown EXR compression '{other}' (expected none, zip or zips)"
+        )),
+    }
+}
+
+/// Parse one `UDIM=RES` or `UDIM:RES` entry of `--tile-res` / `tile_res`. The tile can be
+/// a UDIM label (1001 to 1100) or a tile index (0 to 99).
+fn parse_tile_res_entry(s: &str) -> Result<(u32, u32), String> {
+    let (tile_text, res_text) = s
+        .split_once('=')
+        .or_else(|| s.split_once(':'))
+        .ok_or_else(|| format!("bad tile resolution '{s}' (expected UDIM=RES, e.g. 1002=2048)"))?;
+    let n: u32 = tile_text
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad tile '{tile_text}' in '{s}'"))?;
+    let tile = if n >= 1000 {
+        parse_udim(n).ok_or_else(|| {
+            format!(
+                "tile UDIM {n} is outside 1001..={}",
+                udim_label(MAX_UDIM_TILES - 1)
+            )
+        })?
+    } else if n < MAX_UDIM_TILES {
+        n
+    } else {
+        return Err(format!(
+            "tile {n} is outside 0..{} (or use a UDIM label 1001 to 1100)",
+            MAX_UDIM_TILES - 1
+        ));
+    };
+    let res: u32 = res_text
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad resolution '{res_text}' in '{s}'"))?;
+    Ok((tile, res))
+}
+
+fn parse_tile_res_list(list: &[String]) -> Result<Vec<(u32, u32)>, String> {
+    list.iter().map(|s| parse_tile_res_entry(s)).collect()
+}
+
+/// Per-tile resolutions of a batch step or MCP argument: a comma string, an array of
+/// `"UDIM=RES"` strings or `[UDIM, RES]` pairs, or an object `{ "1002": 2048 }`.
+fn step_tile_res(step: &Value) -> Result<Vec<(u32, u32)>, String> {
+    fn one_pair(pair: &[Value]) -> Result<(u32, u32), String> {
+        let tile_n = pair[0]
+            .as_u64()
+            .ok_or_else(|| "tile_res tile must be an integer".to_owned())?
+            as u32;
+        let res = pair[1]
+            .as_u64()
+            .ok_or_else(|| "tile_res resolution must be an integer".to_owned())?
+            as u32;
+        let tile = if tile_n >= 1000 {
+            parse_udim(tile_n).ok_or_else(|| {
+                format!(
+                    "tile_res UDIM {tile_n} is outside 1001..={}",
+                    udim_label(MAX_UDIM_TILES - 1)
+                )
+            })?
+        } else if tile_n < MAX_UDIM_TILES {
+            tile_n
+        } else {
+            return Err(format!(
+                "tile_res tile {tile_n} is outside 0..{}",
+                MAX_UDIM_TILES - 1
+            ));
+        };
+        Ok((tile, res))
+    }
+    match step.get("tile_res") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(parse_tile_res_entry)
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => parse_tile_res_entry(s),
+                Value::Array(a) if a.len() == 2 => one_pair(a),
+                _ => Err("each tile_res entry must be \"UDIM=RES\" or [UDIM, RES]".to_owned()),
+            })
+            .collect(),
+        Some(Value::Object(obj)) => obj
+            .iter()
+            .map(|(k, v)| {
+                let n: u32 = k
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad tile '{k}' in tile_res"))?;
+                one_pair(&[json!(n), v.clone()])
+            })
+            .collect(),
+        Some(_) => {
+            Err("\"tile_res\" must be an object, an array or a \"UDIM=RES,...\" string".to_owned())
+        }
+    }
+}
+
+/// Cone AO samples of a batch step or MCP argument: `ao_preset` overrides `ao_samples` for
+/// quality and high; otherwise `ao_samples` is used or `default` when absent.
+fn step_ao_samples(step: &Value, default: u32) -> Result<u32, String> {
+    let explicit = step
+        .get("ao_samples")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    match step.get("ao_preset").and_then(Value::as_str) {
+        Some(p) => resolve_ao_samples(p, explicit),
+        None => Ok(explicit.unwrap_or(default)),
+    }
+}
+
+/// Parse a `TRI:SLOT` picked-edge spec (slot 0 = v0-v1, 1 = v1-v2, 2 = v2-v0).
+fn parse_step_ao_denoise(step: &Value) -> Result<AoDenoiseMode, String> {
+    match step.get("ao_denoise_mode").and_then(Value::as_str) {
+        Some(name) => AoDenoiseMode::parse(name).ok_or_else(|| {
+            format!("unknown ao_denoise_mode '{name}' (expected blur or bilateral)")
+        }),
+        None => Ok(AoDenoiseMode::default()),
+    }
+}
+
+fn parse_step_exr_compression(step: &Value) -> Result<ExrCompression, String> {
+    match step.get("exr_compression").and_then(Value::as_str) {
+        Some(name) => parse_exr_compression(name),
+        None => Ok(ExrCompression::None),
+    }
+}
+
+fn parse_edge_spec(s: &str) -> Result<(usize, usize), String> {
+    let (tri_text, slot_text) = s
+        .split_once(':')
+        .ok_or_else(|| format!("bad edge '{s}' (expected TRI:SLOT, e.g. 12:1)"))?;
+    let tri: usize = tri_text
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad triangle '{tri_text}' in edge '{s}'"))?;
+    let slot: usize = slot_text
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad edge slot '{slot_text}' in edge '{s}'"))?;
+    Ok((tri, slot))
+}
+
+/// Cone-traced AO samples from the named preset and an optional explicit sample count. The
+/// default preset uses the explicit count (or 32); quality and high force 64 and 128.
+fn resolve_ao_samples(preset: &str, explicit: Option<u32>) -> Result<u32, String> {
+    let p = AoQualityPreset::parse(preset).ok_or_else(|| {
+        format!("unknown AO preset '{preset}' (expected default, quality or high)")
+    })?;
+    Ok(match p {
+        AoQualityPreset::Default => explicit.unwrap_or(p.samples()),
+        _ => p.samples(),
+    })
+}
+
+/// Painted per-vertex margins of the active subtool for a cage bake (None = all fallback).
+fn doc_margin_values(doc: &SculptDoc) -> Option<Vec<f32>> {
+    let margins = doc.bake_margins();
+    if margins.is_empty() {
+        None
+    } else {
+        Some(margins.to_vec())
+    }
+}
+
+/// Edited cage mesh of the active subtool for a cage bake (None = auto offset shell).
+fn doc_cage_values(doc: &SculptDoc) -> Option<Vec<[f32; 3]>> {
+    let cage = doc.cage_mesh();
+    if cage.is_empty() {
+        None
+    } else {
+        Some(cage.to_vec())
+    }
+}
+
+/// Cage the next edit starts from: the stored edited cage, or the auto offset shell built
+/// from the envelope, painted margins and fallback margin.
+fn current_cage_mesh(
+    doc: &SculptDoc,
+    low: &Mesh,
+    envelope: f32,
+    fallback_margin: f32,
+) -> Vec<[f32; 3]> {
+    if !doc.cage_mesh().is_empty() {
+        doc.cage_mesh().to_vec()
+    } else {
+        let margins = doc_margin_values(doc);
+        auto_cage(low, envelope, margins.as_deref(), fallback_margin)
+    }
 }
 
 /// Points of a batch step: a "x,y,z;..." string or an array of [x, y, z] numbers.
@@ -2518,6 +2853,15 @@ fn cmd_bake_uv(
     if let Some(text) = &args.map_res {
         parse_map_res(text, &mut map_res)?;
     }
+    let ao_samples = resolve_ao_samples(&args.ao_preset, args.ao_samples)?;
+    let ao_denoise_mode = AoDenoiseMode::parse(&args.ao_denoise_mode).ok_or_else(|| {
+        format!(
+            "unknown AO denoise mode '{}' (expected blur or bilateral)",
+            args.ao_denoise_mode
+        )
+    })?;
+    let exr_compression = parse_exr_compression(&args.exr_compression)?;
+    let tile_res = parse_tile_res_list(&args.tile_res)?;
     let opts = UvBakeOptions {
         resolution: args.res,
         map_res,
@@ -2542,9 +2886,13 @@ fn cmd_bake_uv(
         thickness_max_voxels: args.thickness_max,
         padding: args.padding,
         ao_cone: args.ao_cone,
-        ao_samples: args.ao_samples,
+        ao_samples,
         ao_cone_deg: args.ao_cone_deg,
         ao_denoise: args.ao_denoise,
+        ao_denoise_mode,
+        exr_compression,
+        exr_tiles: args.exr_tiles,
+        tile_res: tile_res.clone(),
     };
     opts.validate()?;
     let is_udim = uv.is_udim();
@@ -2583,8 +2931,18 @@ fn cmd_bake_uv(
                 "curvature_wide": opts.curvature_wide,
                 "ao_cone": opts.ao_cone,
                 "ao_samples": opts.ao_samples,
+                "ao_preset": AoQualityPreset::parse(&args.ao_preset)
+                    .map(|p| p.name())
+                    .unwrap_or("custom"),
                 "ao_cone_deg": opts.ao_cone_deg,
                 "ao_denoise": opts.ao_denoise,
+                "ao_denoise_mode": opts.ao_denoise_mode.name(),
+                "exr_compression": opts.exr_compression.as_str(),
+                "exr_tiles": opts.exr_tiles,
+                "tile_res": tile_res
+                    .iter()
+                    .map(|(t, r)| json!([udim_label(*t), r]))
+                    .collect::<Vec<_>>(),
                 "is_udim": is_udim,
                 "tiles": tiles,
                 "map_coverage": result.map_coverage,
@@ -2607,6 +2965,23 @@ fn cmd_bake_uv(
             result.format,
             result.normal_space
         );
+        if opts.ao_cone {
+            println!(
+                "  cone AO: {} sample(s), denoise {} pass(es) ({})",
+                opts.ao_samples,
+                opts.ao_denoise,
+                opts.ao_denoise_mode.name()
+            );
+        }
+        if opts.format == BakeFormat::Exr32 {
+            println!(
+                "  EXR: compression {}, tiles {}",
+                opts.exr_compression.as_str(),
+                opts.exr_tiles
+                    .map(|t| format!("{t} px"))
+                    .unwrap_or_else(|| "scanlines".to_owned())
+            );
+        }
         for (f, p) in result.files.iter().zip(paths.iter()) {
             println!(
                 "  {}: {} ({} x {}, {} bytes, {})",
@@ -2648,10 +3023,19 @@ fn cmd_bake_cage(
     }
     let mode = CageMode::parse(&args.cage_mode).ok_or_else(|| {
         format!(
-            "unknown cage mode '{}' (expected ray or offset)",
+            "unknown cage mode '{}' (expected ray, offset or mesh)",
             args.cage_mode
         )
     })?;
+    let ao_samples = resolve_ao_samples(&args.ao_preset, args.ao_samples)?;
+    let ao_denoise_mode = AoDenoiseMode::parse(&args.ao_denoise_mode).ok_or_else(|| {
+        format!(
+            "unknown AO denoise mode '{}' (expected blur or bilateral)",
+            args.ao_denoise_mode
+        )
+    })?;
+    let exr_compression = parse_exr_compression(&args.exr_compression)?;
+    let tile_res = parse_tile_res_list(&args.tile_res)?;
     let maps_text = args
         .maps
         .clone()
@@ -2672,12 +3056,18 @@ fn cmd_bake_cage(
         map_res: [0; 3],
         mode,
         margin: args.margin,
+        vertex_margin: doc_margin_values(doc),
+        cage_mesh: doc_cage_values(doc),
         rays: args.cage_rays,
         cone_deg: args.cage_cone,
         ao_cone: args.ao_cone,
-        ao_samples: args.ao_samples,
+        ao_samples,
         ao_cone_deg: args.ao_cone_deg,
         ao_denoise: args.ao_denoise,
+        ao_denoise_mode,
+        exr_compression,
+        exr_tiles: args.exr_tiles,
+        tile_res: tile_res.clone(),
     };
     for name in maps_text.split(',') {
         let name = name.trim();
@@ -2775,12 +3165,33 @@ fn cmd_bake_cage(
                 "envelope": opts.envelope,
                 "cage_mode": opts.mode.name(),
                 "margin": opts.margin,
+                "margin_source": if opts.vertex_margin.is_some() { "painted" } else { "fallback" },
+                "painted_margins": opts
+                    .vertex_margin
+                    .as_ref()
+                    .map(|m| m.iter().filter(|v| !v.is_nan()).count())
+                    .unwrap_or(0),
+                "cage_mesh_source": if opts.cage_mesh.is_some() {
+                    "edited"
+                } else {
+                    "auto"
+                },
                 "cage_rays": opts.rays,
                 "cage_cone": opts.cone_deg,
                 "ao_cone": opts.ao_cone,
                 "ao_samples": opts.ao_samples,
+                "ao_preset": AoQualityPreset::parse(&args.ao_preset)
+                    .map(|p| p.name())
+                    .unwrap_or("custom"),
                 "ao_cone_deg": opts.ao_cone_deg,
                 "ao_denoise": opts.ao_denoise,
+                "ao_denoise_mode": opts.ao_denoise_mode.name(),
+                "exr_compression": opts.exr_compression.as_str(),
+                "exr_tiles": opts.exr_tiles,
+                "tile_res": tile_res
+                    .iter()
+                    .map(|(t, r)| json!([udim_label(*t), r]))
+                    .collect::<Vec<_>>(),
                 "high": high_label,
                 "high_level": high_level,
                 "uv_set": uv_set,
@@ -2802,12 +3213,22 @@ fn cmd_bake_cage(
         );
     } else {
         println!(
-            "Baked {} cage map(s) from {} (mode {}, envelope {:.3}, margin {:+.3}, UV set {}) in {:.1} ms ({:.1}% coverage, {} format)",
+            "Baked {} cage map(s) from {} (mode {}, envelope {:.3}, margin {:+.3} {}, cage {}, UV set {}) in {:.1} ms ({:.1}% coverage, {} format)",
             result.files.len(),
             high_label,
             opts.mode.name(),
             opts.envelope,
             opts.margin,
+            if opts.vertex_margin.is_some() {
+                "painted"
+            } else {
+                "fallback"
+            },
+            if opts.cage_mesh.is_some() {
+                "edited"
+            } else {
+                "auto"
+            },
             uv_set,
             result.ms,
             result.coverage * 100.0,
@@ -2836,6 +3257,11 @@ fn uv_stats_json(uv: &gouge_core::UvLayout) -> Value {
     if let Some(obj) = v.as_object_mut() {
         obj.remove("uvs");
         obj.insert("island_count".to_owned(), json!(uv.islands.len()));
+        obj.insert("island_limit".to_owned(), json!(UV_ISLAND_LIMIT));
+        obj.insert(
+            "island_limit_exceeded".to_owned(),
+            json!(uv.islands.len() > UV_ISLAND_LIMIT),
+        );
     }
     v
 }
@@ -2843,8 +3269,14 @@ fn uv_stats_json(uv: &gouge_core::UvLayout) -> Value {
 fn print_uv_text(v: &Value) {
     let count = v["island_count"].as_u64().unwrap_or(0);
     println!(
-        "UV layout: {} island(s), {} vertices, {} triangles, atlas {} px, seam angle {:.1} deg, padding {:.1} px, solved in {:.1} ms",
+        "UV layout: {} / {} island(s){}, {} vertices, {} triangles, atlas {} px, seam angle {:.1} deg, padding {:.1} px, solved in {:.1} ms",
         count,
+        UV_ISLAND_LIMIT,
+        if v["island_limit_exceeded"].as_bool().unwrap_or(false) {
+            " (LIMIT EXCEEDED)"
+        } else {
+            ""
+        },
         v["vertices"],
         v["triangles"],
         v["atlas_size"],
@@ -3229,6 +3661,8 @@ fn islands_json(uv: &UvLayout) -> Value {
                 "triangles": i.triangles,
                 "tile": i.tile,
                 "udim": udim_label(i.tile),
+                "tiles": i.island_tiles().iter().map(|&t| udim_label(t)).collect::<Vec<_>>(),
+                "spans_tiles": i.island_tiles().len() > 1,
                 "bbox": i.bbox,
                 "uv_area": i.uv_area,
                 "world_area": i.world_area,
@@ -3240,6 +3674,8 @@ fn islands_json(uv: &UvLayout) -> Value {
         .collect();
     json!({
         "count": uv.islands.len(),
+        "island_limit": UV_ISLAND_LIMIT,
+        "island_limit_exceeded": uv.islands.len() > UV_ISLAND_LIMIT,
         "islands": islands,
         "tiles": uv.tiles_used().iter().map(|&t| udim_label(t)).collect::<Vec<_>>(),
         "active_tile": uv.active_tile,
@@ -3251,8 +3687,14 @@ fn islands_json(uv: &UvLayout) -> Value {
 fn print_islands_text(uv: &UvLayout) {
     let tiles: Vec<u32> = uv.tiles_used().iter().map(|&t| udim_label(t)).collect();
     println!(
-        "UV islands: {} total, active tile {} (UDIM tiles: {})",
+        "UV islands: {} / {} total{}, active tile {} (UDIM tiles: {})",
         uv.islands.len(),
+        UV_ISLAND_LIMIT,
+        if uv.islands.len() > UV_ISLAND_LIMIT {
+            " (LIMIT EXCEEDED)"
+        } else {
+            ""
+        },
         udim_label(uv.active_tile),
         tiles
             .iter()
@@ -3261,12 +3703,17 @@ fn print_islands_text(uv: &UvLayout) {
             .join(", ")
     );
     for i in &uv.islands {
+        let tiles: Vec<String> = i
+            .island_tiles()
+            .iter()
+            .map(|&t| udim_label(t).to_string())
+            .collect();
         println!(
-            "  island {}: {} tri(s), tile {} (UDIM {}), bbox [{:.3}, {:.3}, {:.3}, {:.3}], uv area {:.5}, density {:.1} px/unit",
+            "  island {}: {} tri(s), tile {} (UDIM tiles {}), bbox [{:.3}, {:.3}, {:.3}, {:.3}], uv area {:.5}, density {:.1} px/unit",
             i.index,
             i.triangles,
             i.tile,
-            udim_label(i.tile),
+            tiles.join(","),
             i.bbox[0],
             i.bbox[1],
             i.bbox[2],
@@ -3449,6 +3896,7 @@ fn cmd_uv(args: UvArgs) -> Result<(), String> {
             let opts = UvPackOptions {
                 margin_px: args.margin_px,
                 rotate_to_fit: !args.no_rotate,
+                cross_tile: args.cross_tile,
             };
             opts.validate(uv.atlas_size)?;
             let stats = repack_uv(&mesh, &mut uv, &opts)?;
@@ -3466,6 +3914,8 @@ fn cmd_uv(args: UvArgs) -> Result<(), String> {
                 "atlas_size": stats.atlas_size,
                 "margin_px": opts.margin_px,
                 "rotate_to_fit": stats.rotate_to_fit,
+                "cross_tile": stats.cross_tile,
+                "island_limit": UV_ISLAND_LIMIT,
                 "active_tile": active_tile,
                 "active_udim": udim_label(active_tile),
                 "undo_depth": doc.undo_depth(),
@@ -3474,11 +3924,12 @@ fn cmd_uv(args: UvArgs) -> Result<(), String> {
             });
             return json_out(&v, args.json, || {
                 println!(
-                    "packed {} island(s) into {} tile(s), margin {:.1} px, rotate-to-fit {}: fill ratio {:.1}% (coverage {:.1}%); saved {}",
+                    "packed {} island(s) into {} tile(s), margin {:.1} px, rotate-to-fit {}, cross-tile {}: fill ratio {:.1}% (coverage {:.1}%); saved {}",
                     stats.islands,
                     tiles.len(),
                     opts.margin_px,
                     if stats.rotate_to_fit { "on" } else { "off" },
+                    if stats.cross_tile { "on" } else { "off" },
                     stats.fill_ratio * 100.0,
                     coverage * 100.0,
                     args.path.display()
@@ -3627,6 +4078,259 @@ fn cmd_uv(args: UvArgs) -> Result<(), String> {
             json_out(&v, args.json, || println!("no UV layout"))
         }
     }
+}
+
+fn cmd_uv_merge(args: UvMergeArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let (mut uv, mesh) = active_uv_for_edit(&doc)?;
+    let ok = ensure_tri_island(&mesh, &mut uv);
+    if !ok || !gouge_mesh::tri_island_valid(&uv) {
+        return Err(
+            "UV islands cannot be matched to the mesh: run `gouge unwrap` again".to_owned(),
+        );
+    }
+    let res = merge_islands(&mesh, &mut uv, args.island_a, args.island_b)?;
+    doc.replace_active_uv_layout(uv, "merge UV islands")?;
+    let bytes = save_after(&doc, &args.path)?;
+    let undo_depth = doc.undo_depth();
+    let v = json!({
+        "path": args.path.display().to_string(),
+        "action": "merge",
+        "island_a": args.island_a,
+        "island_b": args.island_b,
+        "island": res.island,
+        "islands_before": res.islands_before,
+        "islands_after": res.islands_after,
+        "island_limit": UV_ISLAND_LIMIT,
+        "triangles_merged": res.triangles_merged,
+        "mesh_edge": res.mesh_edge,
+        "uv_scale": res.uv_scale,
+        "uv_rotation_deg": res.uv_rotation_deg,
+        "undo_depth": undo_depth,
+        "saved": true,
+        "saved_bytes": bytes
+    });
+    json_out(&v, args.json, || {
+        println!(
+            "merged islands {} and {} into island {}: {} -> {} / {} island(s), {} triangle(s), UV scale {:.3}, rotation {:.1} deg; saved {}",
+            args.island_a,
+            args.island_b,
+            res.island,
+            res.islands_before,
+            res.islands_after,
+            UV_ISLAND_LIMIT,
+            res.triangles_merged,
+            res.uv_scale,
+            res.uv_rotation_deg,
+            args.path.display()
+        );
+    })
+}
+
+fn cmd_uv_stitch(args: UvStitchArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let (mut uv, mesh) = active_uv_for_edit(&doc)?;
+    let ok = ensure_tri_island(&mesh, &mut uv);
+    if !ok || !gouge_mesh::tri_island_valid(&uv) {
+        return Err(
+            "UV islands cannot be matched to the mesh: run `gouge unwrap` again".to_owned(),
+        );
+    }
+    let edge_a = parse_edge_spec(&args.edge_a)?;
+    let edge_b = parse_edge_spec(&args.edge_b)?;
+    let res = stitch_edges(&mesh, &mut uv, edge_a, edge_b)?;
+    doc.replace_active_uv_layout(uv, "stitch UV edges")?;
+    let bytes = save_after(&doc, &args.path)?;
+    let undo_depth = doc.undo_depth();
+    let v = json!({
+        "path": args.path.display().to_string(),
+        "action": "stitch",
+        "edge_a": [edge_a.0, edge_a.1],
+        "edge_b": [edge_b.0, edge_b.1],
+        "island": res.island,
+        "islands_before": res.islands_before,
+        "islands_after": res.islands_after,
+        "island_limit": UV_ISLAND_LIMIT,
+        "triangles_merged": res.triangles_merged,
+        "mesh_edge": res.mesh_edge,
+        "uv_scale": res.uv_scale,
+        "uv_rotation_deg": res.uv_rotation_deg,
+        "undo_depth": undo_depth,
+        "saved": true,
+        "saved_bytes": bytes
+    });
+    json_out(&v, args.json, || {
+        println!(
+            "stitched edge {}:{} to {}:{} into island {}: {} -> {} / {} island(s), {} triangle(s), UV scale {:.3}, rotation {:.1} deg; saved {}",
+            edge_a.0,
+            edge_a.1,
+            edge_b.0,
+            edge_b.1,
+            res.island,
+            res.islands_before,
+            res.islands_after,
+            UV_ISLAND_LIMIT,
+            res.triangles_merged,
+            res.uv_scale,
+            res.uv_rotation_deg,
+            args.path.display()
+        );
+    })
+}
+
+fn cmd_margin(args: MarginArgs) -> Result<(), String> {
+    use gouge_mesh::extract_doc_mesh;
+    let mut doc = load_doc(&args.path)?;
+    if !(args.fallback.is_finite()
+        && (gouge_core::bake::MIN_CAGE_MARGIN..=gouge_core::bake::MAX_CAGE_MARGIN)
+            .contains(&args.fallback))
+    {
+        return Err(format!(
+            "fallback bake margin {:.3} is outside {:.1}..={:.1}",
+            args.fallback,
+            gouge_core::bake::MIN_CAGE_MARGIN,
+            gouge_core::bake::MAX_CAGE_MARGIN
+        ));
+    }
+    let mesh = extract_doc_mesh(&doc, false);
+    let (action, touched, erased, saved_bytes) = if args.clear {
+        let st = doc.clear_bake_margins()?;
+        let bytes = save_after(&doc, &args.path)?;
+        (st.action, st.touched, st.erased, Some(bytes))
+    } else if let Some(text) = &args.points {
+        let pts: Vec<[f32; 3]> = parse_points(text)?
+            .into_iter()
+            .map(|p| p.to_array())
+            .collect();
+        let value = if args.erase { None } else { Some(args.value) };
+        let st =
+            doc.paint_bake_margins(&mesh.positions, &pts, args.radius, value, args.fallback)?;
+        let bytes = save_after(&doc, &args.path)?;
+        (st.action, st.touched, st.erased, Some(bytes))
+    } else {
+        ("info".to_owned(), 0, 0, None)
+    };
+    let info = doc.bake_margin_info(args.fallback);
+    let mut v = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+    v["path"] = json!(args.path.display().to_string());
+    v["action"] = json!(action);
+    v["touched"] = json!(touched);
+    v["erased"] = json!(erased);
+    v["fallback"] = json!(args.fallback);
+    v["undo_depth"] = json!(doc.undo_depth());
+    if let Some(bytes) = saved_bytes {
+        v["saved"] = json!(true);
+        v["saved_bytes"] = json!(bytes);
+    }
+    json_out(&v, args.json, || {
+        println!(
+            "bake margins ({}): {} painted, {} unpainted of {} vertex slot(s); fallback {:+.3}; painted range {:+.3}..{:+.3}, mean {:+.3}",
+            action, info.painted, info.unpainted, info.vertices, info.fallback, info.min, info.max, info.mean
+        );
+        if saved_bytes.is_some() {
+            println!("Saved {}", args.path.display());
+        }
+    })
+}
+
+fn cmd_cage(args: CageArgs) -> Result<(), String> {
+    use gouge_mesh::extract_doc_mesh;
+    let mut doc = load_doc(&args.path)?;
+    let mesh = extract_doc_mesh(&doc, false);
+    let chosen = [
+        args.push,
+        args.smooth,
+        args.inflate,
+        args.deflate,
+        args.reset,
+        args.info,
+    ]
+    .iter()
+    .filter(|&&b| b)
+    .count();
+    if chosen > 1 {
+        return Err(
+            "pass only one cage action: --push, --smooth, --inflate, --deflate, --reset or --info"
+                .to_owned(),
+        );
+    }
+    let mut action = "info";
+    let mut moved = 0usize;
+    let mut saved_bytes: Option<u64> = None;
+    if args.reset {
+        doc.clear_cage_mesh()?;
+        saved_bytes = Some(save_after(&doc, &args.path)?);
+        action = "reset";
+    } else if args.push || args.smooth || args.inflate || args.deflate {
+        if mesh.positions.is_empty() {
+            return Err("the active level has no mesh to edit the cage on".to_owned());
+        }
+        let mut cage = current_cage_mesh(&doc, &mesh, args.envelope, args.fallback_margin);
+        if cage.len() != mesh.positions.len() {
+            return Err(format!(
+                "the stored cage mesh has {} vertices for a mesh with {} vertices: run `gouge cage --reset` first",
+                cage.len(),
+                mesh.positions.len()
+            ));
+        }
+        if args.push {
+            let text = args
+                .points
+                .as_ref()
+                .ok_or_else(|| "--push needs --points \"x,y,z;...\"".to_owned())?;
+            let pts: Vec<[f32; 3]> = parse_points(text)?
+                .into_iter()
+                .map(|p| p.to_array())
+                .collect();
+            let (next, n) = cage_push(&cage, &mesh, &pts, args.radius, args.delta);
+            cage = next;
+            moved = n;
+            action = "push";
+        } else if args.smooth {
+            cage = cage_smooth(&cage, &mesh, args.iterations, args.factor);
+            action = "smooth";
+        } else if args.inflate {
+            cage = cage_inflate(&cage, &mesh, args.delta);
+            action = "inflate";
+        } else {
+            cage = cage_inflate(&cage, &mesh, -args.delta);
+            action = "deflate";
+        }
+        let label = format!("{action} cage mesh");
+        doc.set_cage_mesh(cage, &label)?;
+        saved_bytes = Some(save_after(&doc, &args.path)?);
+    }
+    let info = doc.cage_info();
+    let v = json!({
+        "path": args.path.display().to_string(),
+        "action": action,
+        "enabled": info.enabled,
+        "vertices": info.vertices,
+        "mesh_vertices": mesh.positions.len(),
+        "moved": moved,
+        "delta": args.delta,
+        "radius": args.radius,
+        "iterations": args.iterations,
+        "factor": args.factor,
+        "envelope": args.envelope,
+        "undo_depth": doc.undo_depth(),
+        "saved": saved_bytes.is_some(),
+        "saved_bytes": saved_bytes
+    });
+    json_out(&v, args.json, || {
+        println!(
+            "cage mesh ({}): {} ({} stored vertex position(s), mesh has {}); saved {}",
+            action,
+            if info.enabled {
+                "edited"
+            } else {
+                "auto offset shell"
+            },
+            info.vertices,
+            mesh.positions.len(),
+            if saved_bytes.is_some() { "yes" } else { "no" }
+        );
+    })
 }
 
 fn cmd_remesh(args: RemeshArgs) -> Result<(), String> {
@@ -6536,6 +7240,10 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                 .get("rotate_to_fit")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(true),
+                            cross_tile: step
+                                .get("cross_tile")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         };
                         let (mut uv, mesh) = active_uv_for_edit(d).map_err(step_no)?;
                         let ok = ensure_tri_island(&mesh, &mut uv);
@@ -6555,8 +7263,96 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                             save_doc(d, p).map_err(step_no)?;
                         }
                         println!(
-                            "[{index}] uv pack islands={} tiles={:?} fill_ratio={:.3} margin_px={:.1} rotate_to_fit={}",
-                            stats.islands, tiles, stats.fill_ratio, opts.margin_px, stats.rotate_to_fit
+                            "[{index}] uv pack islands={} tiles={:?} fill_ratio={:.3} margin_px={:.1} rotate_to_fit={} cross_tile={}",
+                            stats.islands, tiles, stats.fill_ratio, opts.margin_px, stats.rotate_to_fit, stats.cross_tile
+                        );
+                    }
+                    "merge" => {
+                        let a = step
+                            .get("island_a")
+                            .or_else(|| step.get("a"))
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| step_no("\"island_a\" is required".to_owned()))?
+                            as usize;
+                        let b = step
+                            .get("island_b")
+                            .or_else(|| step.get("b"))
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| step_no("\"island_b\" is required".to_owned()))?
+                            as usize;
+                        let (mut uv, mesh) = active_uv_for_edit(d).map_err(step_no)?;
+                        let ok = ensure_tri_island(&mesh, &mut uv);
+                        if !ok || !gouge_mesh::tri_island_valid(&uv) {
+                            return Err(step_no(
+                                "UV islands cannot be matched to the mesh: unwrap again"
+                                    .to_owned(),
+                            ));
+                        }
+                        let res = merge_islands(&mesh, &mut uv, a, b).map_err(step_no)?;
+                        d.replace_active_uv_layout(uv, "merge UV islands")
+                            .map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        println!(
+                            "[{index}] uv merge islands={}->{} island={} triangles={} mesh_edge={} uv_scale={:.3} uv_rotation_deg={:.1} limit={}",
+                            res.islands_before,
+                            res.islands_after,
+                            res.island,
+                            res.triangles_merged,
+                            res.mesh_edge,
+                            res.uv_scale,
+                            res.uv_rotation_deg,
+                            UV_ISLAND_LIMIT
+                        );
+                    }
+                    "stitch" => {
+                        let edge_text = |key: &str| -> Result<(usize, usize), String> {
+                            match step.get(key) {
+                                Some(Value::String(s)) => parse_edge_spec(s),
+                                Some(Value::Array(a)) if a.len() == 2 => {
+                                    let tri = a[0]
+                                        .as_u64()
+                                        .ok_or_else(|| step_no(format!("bad \"{key}\" triangle")))?
+                                        as usize;
+                                    let slot = a[1]
+                                        .as_u64()
+                                        .ok_or_else(|| step_no(format!("bad \"{key}\" slot")))?
+                                        as usize;
+                                    Ok((tri, slot))
+                                }
+                                _ => Err(step_no(format!(
+                                    "\"{key}\" is required: \"TRI:SLOT\" or [tri, slot]"
+                                ))),
+                            }
+                        };
+                        let ea = edge_text("edge_a").map_err(step_no)?;
+                        let eb = edge_text("edge_b").map_err(step_no)?;
+                        let (mut uv, mesh) = active_uv_for_edit(d).map_err(step_no)?;
+                        let ok = ensure_tri_island(&mesh, &mut uv);
+                        if !ok || !gouge_mesh::tri_island_valid(&uv) {
+                            return Err(step_no(
+                                "UV islands cannot be matched to the mesh: unwrap again"
+                                    .to_owned(),
+                            ));
+                        }
+                        let res = stitch_edges(&mesh, &mut uv, ea, eb).map_err(step_no)?;
+                        d.replace_active_uv_layout(uv, "stitch UV edges")
+                            .map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        println!(
+                            "[{index}] uv stitch edge_a={}:{} edge_b={}:{} islands={}->{} island={} triangles={} mesh_edge={} uv_scale={:.3} uv_rotation_deg={:.1} limit={}",
+                            ea.0, ea.1, eb.0, eb.1,
+                            res.islands_before,
+                            res.islands_after,
+                            res.island,
+                            res.triangles_merged,
+                            res.mesh_edge,
+                            res.uv_scale,
+                            res.uv_rotation_deg,
+                            UV_ISLAND_LIMIT
                         );
                     }
                     "tile" => {
@@ -6618,7 +7414,196 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     }
                     other => {
                         return Err(step_no(format!(
-                            "unknown uv action '{other}' (show, islands, edit, pack, tile or activate_tile)"
+                            "unknown uv action '{other}' (show, islands, edit, pack, merge, stitch, tile or activate_tile)"
+                        )))
+                    }
+                }
+            }
+            "margin" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let action = step.get("action").and_then(Value::as_str).unwrap_or(
+                    if step.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+                        "clear"
+                    } else if step.get("points").is_some() {
+                        if step.get("erase").and_then(Value::as_bool).unwrap_or(false) {
+                            "erase"
+                        } else {
+                            "paint"
+                        }
+                    } else {
+                        "info"
+                    },
+                );
+                let fallback = step
+                    .get("fallback")
+                    .or_else(|| step.get("fallback_margin"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                match action {
+                    "clear" => {
+                        let st = d.clear_bake_margins().map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        let info = d.bake_margin_info(fallback);
+                        println!(
+                            "[{index}] margin clear erased={} painted={} vertices={}",
+                            st.erased, info.painted, info.vertices
+                        );
+                    }
+                    "paint" | "erase" => {
+                        let pts = step_points(step, "points").map_err(step_no)?;
+                        let radius =
+                            step.get("radius").and_then(Value::as_f64).unwrap_or(0.1) as f32;
+                        let flat: Vec<[f32; 3]> = pts.iter().map(|p| p.to_array()).collect();
+                        let mesh = gouge_mesh::extract_doc_mesh(d, false);
+                        let value = if action == "erase" {
+                            None
+                        } else {
+                            Some(step.get("value").and_then(Value::as_f64).unwrap_or(0.0) as f32)
+                        };
+                        let st = d
+                            .paint_bake_margins(&mesh.positions, &flat, radius, value, fallback)
+                            .map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        let info = d.bake_margin_info(fallback);
+                        println!(
+                            "[{index}] margin {} touched={} erased={} painted={} unpainted={} vertices={} min={:.3} max={:.3} mean={:.3}",
+                            st.action,
+                            st.touched,
+                            st.erased,
+                            info.painted,
+                            info.unpainted,
+                            info.vertices,
+                            info.min,
+                            info.max,
+                            info.mean
+                        );
+                    }
+                    "info" => {
+                        let info = d.bake_margin_info(fallback);
+                        println!(
+                            "[{index}] margin info painted={} unpainted={} vertices={} fallback={:.3} min={:.3} max={:.3} mean={:.3}",
+                            info.painted,
+                            info.unpainted,
+                            info.vertices,
+                            info.fallback,
+                            info.min,
+                            info.max,
+                            info.mean
+                        );
+                    }
+                    other => {
+                        return Err(step_no(format!(
+                            "unknown margin action '{other}' (paint, erase, clear or info)"
+                        )))
+                    }
+                }
+            }
+            "cage" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let action = step.get("action").and_then(Value::as_str).unwrap_or("info");
+                let envelope = step.get("envelope").and_then(Value::as_f64).unwrap_or(0.05) as f32;
+                let fallback_margin = step
+                    .get("fallback_margin")
+                    .or_else(|| step.get("fallback"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                match action {
+                    "info" => {
+                        let info = d.cage_info();
+                        println!(
+                            "[{index}] cage info enabled={} vertices={}",
+                            info.enabled, info.vertices
+                        );
+                    }
+                    "reset" => {
+                        let info = d.clear_cage_mesh().map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        println!(
+                            "[{index}] cage reset enabled={} vertices={}",
+                            info.enabled, info.vertices
+                        );
+                    }
+                    "push" | "smooth" | "inflate" | "deflate" => {
+                        let mesh = gouge_mesh::extract_doc_mesh(d, false);
+                        if mesh.positions.is_empty() {
+                            return Err(step_no(
+                                "the active level has no mesh to edit the cage on".to_owned(),
+                            ));
+                        }
+                        let mut cage = current_cage_mesh(d, &mesh, envelope, fallback_margin);
+                        if cage.len() != mesh.positions.len() {
+                            return Err(step_no(format!(
+                                "stored cage mesh has {} vertices for a mesh with {} vertices: reset the cage first",
+                                cage.len(), mesh.positions.len()
+                            )));
+                        }
+                        let mut moved = 0usize;
+                        match action {
+                            "push" => {
+                                let pts = step_points(step, "points").map_err(step_no)?;
+                                let radius = step
+                                    .get("radius")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.1) as f32;
+                                let delta = step
+                                    .get("delta")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.02) as f32;
+                                let flat: Vec<[f32; 3]> = pts.iter().map(|p| p.to_array()).collect();
+                                let (next, n) = cage_push(&cage, &mesh, &flat, radius, delta);
+                                cage = next;
+                                moved = n;
+                            }
+                            "smooth" => {
+                                let iterations = step
+                                    .get("iterations")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1) as u32;
+                                let factor = step
+                                    .get("factor")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.5) as f32;
+                                cage = cage_smooth(&cage, &mesh, iterations, factor);
+                            }
+                            "inflate" => {
+                                let delta = step
+                                    .get("delta")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.02) as f32;
+                                cage = cage_inflate(&cage, &mesh, delta);
+                            }
+                            _ => {
+                                let delta = step
+                                    .get("delta")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.02) as f32;
+                                cage = cage_inflate(&cage, &mesh, -delta);
+                            }
+                        }
+                        let label = format!("{action} cage mesh");
+                        d.set_cage_mesh(cage, &label).map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        let info = d.cage_info();
+                        println!(
+                            "[{index}] cage {} enabled={} vertices={} moved={} undo={}",
+                            action, info.enabled, info.vertices, moved, d.undo_depth()
+                        );
+                    }
+                    other => {
+                        return Err(step_no(format!(
+                            "unknown cage action '{other}' (push, smooth, inflate, deflate, reset or info)"
                         )))
                     }
                 }
@@ -7493,14 +8478,21 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                 .get("ao_cone")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
-                            ao_samples: step.get("ao_samples").and_then(Value::as_u64).unwrap_or(64)
-                                as u32,
+                            ao_samples: step_ao_samples(step, DEFAULT_AO_SAMPLES)
+                                .map_err(step_no)?,
                             ao_cone_deg: step
                                 .get("ao_cone_deg")
                                 .and_then(Value::as_f64)
                                 .unwrap_or(60.0) as f32,
                             ao_denoise: step.get("ao_denoise").and_then(Value::as_u64).unwrap_or(1)
                                 as u32,
+                            ao_denoise_mode: parse_step_ao_denoise(step).map_err(step_no)?,
+                            exr_compression: parse_step_exr_compression(step).map_err(step_no)?,
+                            exr_tiles: step
+                                .get("exr_tiles")
+                                .and_then(Value::as_u64)
+                                .map(|v| v as u32),
+                            tile_res: step_tile_res(step).map_err(step_no)?,
                         };
                         opts.validate().map_err(step_no)?;
                         let uv = d.uv_layout_at(uv_set).ok_or_else(|| {
@@ -7618,14 +8610,23 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                 .get("ao_cone")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
-                            ao_samples: step.get("ao_samples").and_then(Value::as_u64).unwrap_or(64)
-                                as u32,
+                            ao_samples: step_ao_samples(step, DEFAULT_AO_SAMPLES)
+                                .map_err(step_no)?,
                             ao_cone_deg: step
                                 .get("ao_cone_deg")
                                 .and_then(Value::as_f64)
                                 .unwrap_or(60.0) as f32,
                             ao_denoise: step.get("ao_denoise").and_then(Value::as_u64).unwrap_or(1)
                                 as u32,
+                            ao_denoise_mode: parse_step_ao_denoise(step).map_err(step_no)?,
+                            exr_compression: parse_step_exr_compression(step).map_err(step_no)?,
+                            exr_tiles: step
+                                .get("exr_tiles")
+                                .and_then(Value::as_u64)
+                                .map(|v| v as u32),
+                            tile_res: step_tile_res(step).map_err(step_no)?,
+                            vertex_margin: doc_margin_values(d),
+                            cage_mesh: doc_cage_values(d),
                             normal: false,
                             ao: false,
                             curvature: false,
@@ -8587,6 +9588,10 @@ fn main() {
         Commands::Seam(a) => cmd_seam(a),
         Commands::Unwrap(a) => cmd_unwrap(a),
         Commands::Uv(a) => cmd_uv(a),
+        Commands::UvMerge(a) => cmd_uv_merge(a),
+        Commands::UvStitch(a) => cmd_uv_stitch(a),
+        Commands::Margin(a) => cmd_margin(a),
+        Commands::Cage(a) => cmd_cage(a),
         Commands::Subtools(a) => cmd_subtools(a),
         Commands::SubtoolAdd(a) => cmd_subtool_add(a),
         Commands::SubtoolSelect(a) => cmd_subtool_select(a),

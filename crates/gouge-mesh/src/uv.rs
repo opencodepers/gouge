@@ -1511,6 +1511,7 @@ pub fn unwrap_mesh_with_seams(
             texel_density: density,
             fallback: ch.fallback,
             tile: 0,
+            tiles: Vec::new(),
         });
         total_world += w_area;
         total_uv += u_area;

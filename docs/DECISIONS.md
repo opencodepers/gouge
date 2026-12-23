@@ -863,3 +863,66 @@ Numbered records of design choices and why they were made. New decisions are app
 
 **Consequences.** v1.8.0 is a normal minor release on top of main; nobody needs to re-download v1.7.0. History stays append-only.
 
+## D-109: UV corner coordinates are global UDIM coordinates in format v12, stored as f32
+
+**Context.** Multi-tile atlas editing needs an island to span tile borders, which tile-local `[0,1]^2` UVs cannot express. The v11 payload stored two u16 per corner, quantised over a single tile.
+
+**Decision.** Since format v12 `UvLayout.uvs` and `udim_uv()` are global UDIM coordinates in `0..UDIM_GRID` (10); each `UvIsland` stores `tiles` (sorted list of every tile its bounding boxes touch) and `tile` (the lowest). v12 writes two f32 per corner (exact roundtrip); v7 to v11 files are read as tile-local u16 and shifted by their triangle island's tile cell on load, with `tiles = [tile]`. Editing clamps to the 10 x 10 grid, `set_island_tile` translates the whole island by the cell delta, and bakes draw every triangle whose global UV box overlaps a tile into that tile in local coordinates.
+
+**Consequences.** Islands can span any number of tiles; `UvPackOptions.cross_tile` and per-tile resolution become possible. v1.9.0 files are larger in the UV payload than v11 (8 bytes per corner instead of 4) and older builds reject v12.
+
+## D-110: Chart merge joins shared mesh seam edges; stitch uses an orientation-preserving similarity
+
+**Context.** Unwrap can produce more charts than the 448-island limit; the user needs to join charts by hand without breaking UV orientation.
+
+**Decision.** `merge_islands(mesh, uv, a, b)` finds a 3D mesh edge shared by triangles of both islands and calls `stitch_edges` on it. `stitch_edges(mesh, uv, (tri_a, slot_a), (tri_b, slot_b))` matches shared vertices when the edges are the same mesh edge, otherwise the given endpoint order, and maps island B onto island A with `alpha = target / source` (complex division: rotation, uniform scale, no reflection). The result must stay inside the 10 x 10 tile grid; otherwise the call fails with an error. The merge sets all triangles of B to island A, compacts the island list, renumbers indices, recomputes bounds, area, tiles and coverage and returns `IslandMergeResult` with islands before and after (also `triangles_merged`, `mesh_edge`, `uv_scale`, `uv_rotation_deg`). The editor stores the result through `replace_active_uv_layout`, so undo/redo and saving use the existing UV entry. `UV_ISLAND_LIMIT = 448` is shown in the UV panel and in UV JSON.
+
+**Consequences.** Charts cut along a seam merge in one click; arbitrary pairs need the two-edge stitch pick. A chart that would need mirroring or leave the grid is refused and the message names the reason; merged charts are not re-solved for lower distortion.
+
+## D-111: Cross-tile packing is one shelf pack over the used tile-grid rectangle
+
+**Context.** Per-tile packing cannot place a spanning island or use empty space in neighbouring tiles; a global pack over the 10 x 10 grid would move islands far from their used tiles.
+
+**Decision.** `UvPackOptions.cross_tile` (default false, keeping v1.8 behaviour) packs every island into the bounding tile rectangle of the used tiles with one uniform scale, the pixel margin and optional rotate-to-fit, using the same shelf order as before. A placement may cross internal tile borders and never leaves the outer border of the used rectangle or overlaps another island. Per-tile mode packs single-tile islands inside their own tile and leaves already-spanning islands unchanged.
+
+**Consequences.** Islands may span tile borders after a cross-tile pack; fill ratio is reported over the used tiles as before. The pack is not a global atlas optimiser and can leave empty tile space.
+
+## D-112: Painted bake margins live on the document as a full per-vertex vector with NaN = unpainted
+
+**Context.** A per-vertex margin needs paint and erase, a fallback default, saving and undo, and must stay backwards compatible with v11 documents and the existing `margin` option.
+
+**Decision.** `SubTool.bake_margins` stores one f32 per active-level mesh vertex, `NaN` for unpainted, appended to the v12 payload (`margin_verts`, f32 each). `SculptDoc::paint_bake_margins(positions, points, radius, value, fallback)` blends painted vertices toward `value` by `(1 - d / radius)^2`, erase sets vertices inside the brush to `NaN`, and the vector is resized to the mesh when the mesh changed; `clear_bake_margins` empties it. `CageBakeOptions.vertex_margin` carries the vector (empty or `None` = none) and `margin` is the fallback for vertices with `NaN`. The offset-shell outer and inner bounds and every cone ray use the barycentrically interpolated, clamped margin of the texel. `CageMode::Ray` and `CageMode::Mesh` do not use margins. Brush thresholds: paint/erase skip weights `<= 0.01`.
+
+**Consequences.** Old files open with no painted margins and use the fallback; undo entries store the full before/after vector (3264 vertices = 13 KB per stroke on the benchmark low mesh). Paint blends repeatedly on one vertex like a brush; erasing removes the paint rather than setting zero.
+
+## D-113: Editable cage mesh keeps low topology; the automatic offset shell stays a labelled option
+
+**Context.** The v1.8 offset shell is derived from the low mesh and cannot be pushed or smoothed by hand; the requirement is an editable cage mesh used for projection while keeping the auto shell.
+
+**Decision.** `SubTool.cage` stores one cage position per low mesh vertex (same vertex order and topology) appended to the v12 payload (`cage_verts`, 3 f32 each); empty means automatic. `gouge_mesh::{auto_cage, cage_push, cage_smooth, cage_inflate, cage_valid}` implement the automatic shell and edits: push moves vertices within radius of brush points along the low normal by `delta * (1 - d / radius)^2` (quadratic falloff), smooth is a Laplacian pass (default factor 0.5, up to 64 iterations) over the low mesh edge adjacency, inflate/deflate move along low vertex normals. `CageMode::Mesh` (label "Cage mesh") casts the same cone of rays as the offset shell from the interpolated cage vertex and keeps the high hit nearest to the low point; its ray length is `|cage - p| + envelope * 2 + high diagonal`. `CageMode::Ray` ("Cage ray") and `CageMode::Offset` ("Offset shell") stay unchanged; reset clears the stored cage back to automatic. All doc operations are one undo step and are saved. Coverage is reported per map for every mode.
+
+**Consequences.** The cage can be shaped locally without new topology; a cage mesh with the wrong vertex count is rejected with an instruction to reset it. Deep undercuts can still miss because rays still start along the low normal.
+
+## D-114: Cone AO defaults to 32 samples; 64 and 128 are presets; bilateral denoise is the default filter
+
+**Context.** On the benchmark head the quality gain of 64 samples over 32 was small (AO mean 158.01 to 158.01, neighbour roughness 7.97 to 7.96 at 256 px; the earlier v1.8.0 measurement was mean 157.00 to 158.00 at 16 against 64) while the cost grows roughly linearly with samples.
+
+**Decision.** `DEFAULT_AO_SAMPLES = 32`; `AoQualityPreset::{Default, Quality, High}` maps to 32, 64 and 128 samples and is exposed as `--ao-preset` and the editor Samples buttons (a custom `--ao-samples` is still accepted). `AoDenoiseMode::{Blur, Bilateral}` defaults to `Bilateral`: a 5 x 5 range-weighted filter (spatial sigma 1.5 px, range sigma 0.08 in AO units) over covered pixels only; `Blur` keeps the v1.8 3 x 3 4/2/1 weighted average. Both filters run only when cone AO is on, as in v1.8.0, so baseline AO output is unchanged.
+
+**Consequences.** Cone AO is about half the cost of the old 64-sample default with a negligible measured quality change; the docs state that plainly. Bilateral lowers neighbour roughness slightly more than blur at the same sample count (8.00 to 7.97 at 32 samples on the benchmark head) and costs a few milliseconds.
+
+## D-115: EXR compression uses standard ZIP/ZIPS codes with flate2 and one-level tiles
+
+**Context.** Uncompressed 32-bit float EXR files are about 1 MB per 512 px scalar map; Blender and Nuke expect standard OpenEXR compression and accept scanline or tiled files.
+
+**Decision.** `ExrCompression::{None, Zip, Zips}` writes OpenEXR compression codes 0, 3 and 2: scanline ZIP uses 16-line blocks, ZIPS one-line blocks, and with `ExrWriteOptions.tiles = Some(n)` the file is one-level tiled with n x n tiles (16 to 4096) and each tile compressed as one zlib stream for ZIP/ZIPS. zlib comes from the workspace `flate2` dependency already added for WebP-free image work. `encode_exr_f32_with` and `decode_exr_f32` handle all modes; `CageBakeOptions`/`UvBakeOptions` default to `None` with scanlines, so v1.8 output is unchanged. Files were decoded bit-exact with the official OpenEXR 3.5.5 Python module.
+
+**Consequences.** At 512 px on head res 48 (ao and curvature, 2,114,090 B) ZIP is 827,292 B (-60.9%), ZIPS 941,350 B, ZIP with 64 px tiles 839,044 B; ZIP adds about 65 ms to the bake, ZIPS about 600 ms. No mipmaps, alpha or multi-part files; the files were decoded with OpenEXR but not opened inside Blender or Nuke on the VM.
+
+## D-116: WebP stays lossless VP8L and adds LZ77, a colour cache and transforms
+
+**Context.** v1.8 WebP used literal-only VP8L frames and was 10 to 12 times the GIF size; the target is under 3 times GIF at equal frames without adding a C dependency.
+
+**Decision.** `gouge_core::webp::encode_webp_anim` keeps the pure-Rust VP8L container and adds LZ77 backward references with lazy matching, a 256-entry hash colour cache, and the subtract-green and spatial predictor transforms on 16 x 16 tiles (the cheapest transform is chosen per tile by estimating encoded cost). No lossy VP8 path is added. Tests decode frames with Pillow and compare pixels exactly.
+
+**Consequences.** Measured WebP is 2.50x to 2.89x GIF at equal frames (12-frame 256 px spin 2.62x, per-frame GIF palette 2.50x, orbit 2.74x, 24-frame 512 px spin 2.89x), under the 3x target, but still larger than GIF and slower to encode than the v1.8 encoder.

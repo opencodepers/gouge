@@ -1076,3 +1076,52 @@ Other batch changes: `unwrap` accepts `rotate_to_fit` (default true) or `no_rota
 ### `gouge-editor` screenshot flags (v1.8.0)
 
 `--cage-mode ray|offset`, `--bake-margin F`, `--cage-rays N`, `--cage-cone F`, `--ao-cone`, `--ao-samples N`, `--ao-cone-deg F`, `--ao-denoise N`, `--uv-island N`, `--uv-snap F`, `--uv-pack-margin F`, `--uv-no-pack-rotate`, `--uv-tile N`, `--uv-pick-edge`, `--turntable-orbit`, `--turntable-end F`, `--turntable-elevation F`, `--turntable-radius F`, `--gif-per-frame`; `--bake-format` accepts `exr32`. Default MCP server version `1.8.0` and 94 tools.
+
+## v1.9.0 commands and options
+
+71 commands: the v1.8.0 67 plus `uv-merge`, `uv-stitch`, `margin` and `cage`.
+
+### `gouge uv-merge <path> --island-a N --island-b N [--json]`
+
+Merges two UV islands that share a 3D mesh seam edge into one chart. The second island's UVs are fitted onto the first with an orientation-preserving similarity (rotation, uniform scale, translation), the island list is compacted and the layout is saved as one undo step. JSON: `action`, `island`, `islands_before`, `islands_after`, `island_limit` (448), `island_limit_exceeded`, `triangles_merged`, `mesh_edge`, `uv_scale`, `uv_rotation_deg`, `undo_depth`, `saved`. Errors: no shared mesh edge, island out of range, same island, transform outside the 10 x 10 UV grid.
+
+### `gouge uv-stitch <path> --edge-a TRI:SLOT --edge-b TRI:SLOT [--json]`
+
+Stitches two picked edges (triangle index : edge slot 0 = v0-v1, 1 = v1-v2, 2 = v2-v0) across two different islands. When the edges are the same 3D mesh edge the shared vertices are matched; otherwise endpoints are matched in the given order. Same JSON fields as `uv-merge`.
+
+### `gouge margin <path> [--points "x,y,z;x,y,z"] [--radius R] [--value V] [--erase] [--clear] [--fallback F] [--json]`
+
+Paint (`--value`, -0.5..=0.5), erase (`--erase`) or clear (`--clear`) the per-vertex bake margins of the active subtool's active mesh, or report them when no point/clear flag is given. `--fallback` is the margin unpainted vertices use. Brush weights fall off quadratically `(1 - d / radius)^2`; erase sets vertices inside the brush back to unpainted. Saved in format v12; undoable. JSON: `action`, `touched`, `painted`, `unpainted`, `vertices`, `min`, `max`, `mean`, `fallback`, `undo_depth`, `saved`.
+
+### `gouge cage <path> (--push --smooth --inflate --deflate --reset --info) [--points ...] [--radius R] [--delta D] [--iterations N] [--factor F] [--envelope E] [--fallback-margin F] [--json]`
+
+Edits the editable cage mesh of the active subtool: `--push` moves vertices near `--points` along the low normal by `--delta` (falloff `(1 - d / radius)^2`), `--smooth` runs `--iterations` Laplacian passes with `--factor`, `--inflate`/`--deflate` move along the low normals by `--delta`, `--reset` returns to the automatic offset shell, `--info` reports the state. When no cage is stored the first edit initialises from the automatic shell using `--envelope` and `--fallback-margin` (with the painted margins). Saved in format v12; undoable. JSON: `action`, `enabled`, `vertices`, `mesh_vertices`, `moved`, `undo_depth`, `saved`.
+
+### New flags on existing commands
+
+- `uv --pack [--cross-tile]`: pack across the whole used tile-grid rectangle (islands may span tile borders, never the outer border or another island); JSON adds `cross_tile`.
+- `bake` (UV and cage): `--ao-preset default|quality|high` (32/64/128 samples; `--ao-samples` default is now 32 and overrides the preset), `--ao-denoise-mode blur|bilateral` (default bilateral), `--exr-compression none|zip|zips`, `--exr-tiles N` (16..=4096), `--tile-res UDIM=RES` (repeatable, e.g. `1002=2048`), `--cage-mode mesh`; cage bakes pass the active subtool's painted margins and stored cage mesh automatically (`margin_source`, `painted_margins`, `cage_mesh_source` in JSON). Results report per-map, per-tile `map_coverage`, `tile_res`, `exr_compression`, `exr_tiles`, `ao_samples`, `ao_denoise_mode`.
+- `uv --islands`, `uv` info and `unwrap` report `island_limit: 448`, `island_limit_exceeded`, and per island `tiles` and `spans_tiles`.
+
+### Batch steps added or changed in v1.9.0
+
+New steps `margin` and `cage` (fields mirror the CLI flags), and the `uv` step gains `merge` (`island_a`, `island_b`), `stitch` (`edge_a`, `edge_b` as `"TRI:SLOT"` or `[tri, slot]`) and `pack.cross_tile`. `bake` steps accept `ao_preset`, `ao_denoise_mode`, `exr_compression`, `exr_tiles` and `tile_res` (object `{"1002": 2048}`, array of `[udim, res]` or string `"1002=2048"`).
+
+```json
+{"steps": [
+  {"cmd": "new", "shape": "head", "res": 24, "path": "b.gouge"},
+  {"cmd": "subdivide"},
+  {"cmd": "set-level", "level": 1},
+  {"cmd": "set-level", "level": 0},
+  {"cmd": "unwrap"},
+  {"cmd": "uv", "action": "merge", "island_a": 0, "island_b": 1},
+  {"cmd": "uv", "action": "pack", "cross_tile": true, "margin_px": 4},
+  {"cmd": "bake", "space": "cage", "out": "cage", "res": 256, "format": "exr32", "exr_compression": "zip", "exr_tiles": 64, "ao_cone": true, "ao_preset": "default", "ao_denoise_mode": "bilateral"},
+  {"cmd": "margin", "points": "0,0.30,0.28", "radius": 0.2, "value": 0.1, "fallback": 0.0},
+  {"cmd": "cage", "action": "push", "points": "0,0.30,0.28", "radius": 0.2, "delta": 0.02}
+]}
+```
+
+### `gouge-editor` screenshot flags (v1.9.0)
+
+`--uv-island-b N`, `--uv-cross-tile`, `--uv-stitch-pick`, `--margin-brush paint|erase`, `--margin-value F`, `--margin-radius F`, `--margin-points PTS`, `--cage-mesh-push`, `--cage-mesh-op init,smooth,inflate,deflate,push,reset`, `--ao-denoise-mode blur|bilateral`, `--exr-compression none|zip|zips`, `--exr-tiles N`, `--tile-res U:R` (repeatable); `--cage-mode` accepts `mesh`; `--ao-samples` default 32. MCP server version `1.9.0` with 104 tools.

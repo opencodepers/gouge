@@ -54,10 +54,15 @@ fn udim_layout_bakes_each_tile_in_uv_and_cage_modes() {
     let high_doc = SculptDoc::new("v18-high", build_shape("sphere", 48.0).unwrap());
     let mut uv = unwrap_mesh(&low_mesh, &UvOptions::default()).unwrap();
     assert!(uv.islands.len() >= 2, "need at least two islands");
-    for isl in uv.islands.iter_mut() {
-        if isl.index % 2 == 1 {
-            isl.tile = 1;
-        }
+    // Since format v12 UVs are global: move odd islands one tile cell over with the real API.
+    let odd: Vec<usize> = uv
+        .islands
+        .iter()
+        .filter(|i| i.index % 2 == 1)
+        .map(|i| i.index)
+        .collect();
+    for index in odd {
+        gouge_mesh::set_island_tile(&mut uv, index, 1).unwrap();
     }
     assert!(uv.is_udim());
     assert_eq!(uv.tiles_used(), vec![0, 1]);

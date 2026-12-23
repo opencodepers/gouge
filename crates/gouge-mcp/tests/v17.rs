@@ -74,7 +74,7 @@ fn file_names(dir: &std::path::Path) -> Vec<String> {
 fn v17_mcp_schemas_and_new_tools() {
     let mut s = Server::new();
     let tools = tool_list(&mut s);
-    assert_eq!(tools.len(), 94, "tool count is 94");
+    assert_eq!(tools.len(), 104, "tool count is 104");
     let def = |name: &str| {
         tools
             .iter()

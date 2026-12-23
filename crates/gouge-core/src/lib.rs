@@ -26,8 +26,9 @@ pub mod voxelize;
 pub mod webp;
 
 pub use bake::{
-    bake_maps, write_bake_files, BakeFile, BakeFormat, BakeOptions, BakeResult, BakeView,
-    CageBakeOptions, FieldSampler, NormalSpace, UvBakeOptions, UvBakeResult, CAGE_MAP_NAMES,
+    bake_maps, write_bake_files, AoDenoiseMode, AoQualityPreset, BakeFile, BakeFormat, BakeOptions,
+    BakeResult, BakeView, CageBakeOptions, CageMode, FieldSampler, MapCoverage, NormalSpace,
+    UvBakeOptions, UvBakeResult, AO_DENOISE_NAMES, CAGE_MAP_NAMES, DEFAULT_AO_SAMPLES,
     UV_MAP_NAMES,
 };
 pub use blockout::{
@@ -45,13 +46,18 @@ pub use deform::{
     DeformerKind, DEFORM_MAX_STRENGTH,
 };
 pub use doc::{
-    union_volumes, DynamicTopology, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats,
-    MergeStats, RemeshOptions, RemeshStats, SculptDoc, SeamStats, StrokePath, StrokeSession,
-    StrokeSpec, StrokeStats, SubTool, SubToolInfo, SubdivideStats, SubtoolsInfo, UvSetInfo,
-    UvSetsInfo, MM_PER_UNIT,
+    union_volumes, BakeMarginInfo, BakeMarginPaint, CageInfo, DynamicTopology, GroupInfo,
+    GroupStats, LevelInfo, LevelsInfo, MaskStats, MergeStats, RemeshOptions, RemeshStats,
+    SculptDoc, SeamStats, StrokePath, StrokeSession, StrokeSpec, StrokeStats, SubTool, SubToolInfo,
+    SubdivideStats, SubtoolsInfo, UvSetInfo, UvSetsInfo, MM_PER_UNIT,
 };
 pub use fileio::{load_doc, save_doc};
 pub use gif::{encode_gif, encode_gif_with};
+pub use imageio::{
+    decode_exr_f32, decode_exr_rgb, encode_exr_f32, encode_exr_f32_with, encode_exr_rgb,
+    encode_png_gray16, encode_png_gray8, encode_png_rgb16, encode_png_rgb8, ExrCompression,
+    ExrWriteOptions, MAX_EXR_TILE,
+};
 pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};
 pub use provider::{hosted_image, provider_blockout, PROVIDER_KEY_ENV, PROVIDER_URL_ENV};
 pub use select::{SeamInfo, SelectMode, SelectStats, SelectionInfo};

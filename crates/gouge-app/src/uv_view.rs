@@ -1,8 +1,14 @@
 //! UV view canvas: draws the UV layout as an atlas image with island tints, triangle
 //! wireframe and highlighted seams, cached as an egui texture.
+//!
+//! Since format version 12 the layout stores global UDIM UVs (`0..10`): an island may span
+//! two or more tiles. The view shows the active UDIM tile: every triangle whose global UV
+//! bounding box overlaps the active tile cell is shifted to tile-local coordinates and drawn
+//! clipped to the tile rectangle.
 
 use crate::theme::{self, ThemeMode};
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
+use gouge_core::uv::{udim_cell, UDIM_GRID};
 use gouge_core::UvLayout;
 
 /// Default canvas resolution in pixels.
@@ -47,14 +53,18 @@ impl UvCanvas {
         mix(uv.active_tile as u64);
         mix(mode as u64 + 1);
         mix(size as u64);
-        // Hash every corner and island tile so island edits, tile assignments and repacks
-        // always rebuild the atlas texture.
+        // Hash every corner and every island tile so island edits, tile assignments, chart
+        // merges, span changes and repacks always rebuild the atlas texture.
         for c in &uv.uvs {
             mix(c[0].to_bits() as u64);
             mix(c[1].to_bits() as u64);
         }
         for isl in &uv.islands {
             mix(isl.tile as u64);
+            mix(isl.tiles.len() as u64);
+            for &t in &isl.tiles {
+                mix(t as u64);
+            }
             mix(isl.uv_area.to_bits() as u64);
         }
         h
@@ -73,7 +83,7 @@ impl UvCanvas {
     }
 
     /// Render the atlas image for a layout: checker background, island fills, triangle
-    /// wireframe and seam edges on top.
+    /// wireframe and seam edges on top, for the active UDIM tile.
     pub fn image(uv: &UvLayout, mode: ThemeMode, size: u32) -> ColorImage {
         let s = size as usize;
         let mut px = vec![Color32::TRANSPARENT; s * s];
@@ -98,7 +108,7 @@ impl UvCanvas {
         if tris == 0 {
             return image_from(s, px);
         }
-        // Island membership: triangles that share a UV corner belong to the same island.
+        // Island membership: triangles that share a global UV corner belong to the same island.
         let mut parent: Vec<u32> = (0..tris as u32).collect();
         fn find(p: &mut [u32], mut a: u32) -> u32 {
             while p[a as usize] != a {
@@ -108,9 +118,10 @@ impl UvCanvas {
             a
         }
         let quant = |c: [f32; 2]| -> (i64, i64) {
+            let scale = 65535.0 / UDIM_GRID as f32;
             (
-                (c[0].clamp(0.0, 1.0) * 65535.0).round() as i64,
-                (c[1].clamp(0.0, 1.0) * 65535.0).round() as i64,
+                (c[0].clamp(0.0, UDIM_GRID as f32) * scale).round() as i64,
+                (c[1].clamp(0.0, UDIM_GRID as f32) * scale).round() as i64,
             )
         };
         let mut corner_owner: std::collections::HashMap<(i64, i64), u32> =
@@ -141,30 +152,40 @@ impl UvCanvas {
             let id = *island_ids.entry(root).or_insert(next);
             *slot = id;
         }
-        // Only draw the islands that live on the active UDIM tile. Island UVs are tile-local,
-        // so different tiles would otherwise overlap in the single atlas view.
-        let tri_on_active_tile = |t: usize| -> bool {
-            if !uv.is_udim() || uv.tri_island.len() != tris {
-                return true;
-            }
-            let island = uv.tri_island[t] as usize;
-            uv.islands
-                .get(island)
-                .is_none_or(|isl| isl.tile == uv.active_tile)
-        };
+        let (cu, cv) = udim_cell(uv.active_tile);
+        let (cu, cv) = (cu as f32, cv as f32);
+        // Triangles overlapping the active tile, with the tile cell offset.
+        let visible: Vec<bool> = (0..tris)
+            .map(|t| {
+                let mut lo = [f32::INFINITY; 2];
+                let mut hi = [f32::NEG_INFINITY; 2];
+                for k in 0..3 {
+                    let c = uv.uvs[t * 3 + k];
+                    lo[0] = lo[0].min(c[0]);
+                    lo[1] = lo[1].min(c[1]);
+                    hi[0] = hi[0].max(c[0]);
+                    hi[1] = hi[1].max(c[1]);
+                }
+                hi[0] > cu + 1e-6
+                    && lo[0] < cu + 1.0 - 1e-6
+                    && hi[1] > cv + 1e-6
+                    && lo[1] < cv + 1.0 - 1e-6
+            })
+            .collect();
         let island_colors: Vec<Color32> = (0..island_ids.len())
             .map(|i| island_tint(i, mode))
             .collect();
         let to_px = |c: [f32; 2]| -> (f32, f32) {
-            (
-                c[0].clamp(0.0, 1.0) * (s - 1) as f32,
-                (1.0 - c[1].clamp(0.0, 1.0)) * (s - 1) as f32,
-            )
+            let u = (c[0] - cu).clamp(0.0, 1.0);
+            let v = (c[1] - cv).clamp(0.0, 1.0);
+            (u * (s - 1) as f32, (1.0 - v) * (s - 1) as f32)
         };
-        // Fill every triangle with its island tint blended over the checker.
-        let mut uv_px: Vec<(f32, f32)> = uv.uvs.iter().map(|c| to_px(*c)).collect();
+        // Local coordinates of every corner relative to the active tile.
+        let local: Vec<[f32; 2]> = uv.uvs.iter().map(|c| [c[0] - cu, c[1] - cv]).collect();
+        let uv_px: Vec<(f32, f32)> = local.iter().map(|c| to_px(*c)).collect();
+        // Fill every visible triangle with its island tint blended over the checker.
         for t in 0..tris {
-            if !tri_on_active_tile(t) {
+            if !visible[t] {
                 continue;
             }
             let (a, b, c) = (uv_px[t * 3], uv_px[t * 3 + 1], uv_px[t * 3 + 2]);
@@ -205,18 +226,18 @@ impl UvCanvas {
             ThemeMode::Dark => Color32::from_rgb(0x58, 0xa6, 0xff),
             ThemeMode::Light => Color32::from_rgb(0x09, 0x69, 0xda),
         };
-        // Seam edges: UV edges used once (island border) or shared by two islands.
-        let mut edge_info: std::collections::HashMap<EdgeKey, (u32, usize)> =
+        // Seam edges: UV edges used once (island border) or shared by two islands. Computed
+        // over every triangle so an island spanning tiles keeps its interior edges unmarked.
+        let mut edge_info: std::collections::HashMap<EdgeKey, (u32, usize, usize)> =
             std::collections::HashMap::with_capacity(tris * 3);
         for t in 0..tris {
-            if !tri_on_active_tile(t) {
-                continue;
-            }
             for k in 0..3 {
                 let p = quant(uv.uvs[t * 3 + k]);
                 let q = quant(uv.uvs[t * 3 + (k + 1) % 3]);
                 let key = if p <= q { (p, q) } else { (q, p) };
-                let e = edge_info.entry(key).or_insert((0, tri_island[t]));
+                let e = edge_info
+                    .entry(key)
+                    .or_insert((0, tri_island[t], t * 3 + k));
                 e.0 += 1;
                 if e.1 != tri_island[t] {
                     e.1 = usize::MAX;
@@ -224,8 +245,8 @@ impl UvCanvas {
             }
         }
         let mut seams: Vec<((f32, f32), (f32, f32))> = Vec::new();
-        for t in 0..tris {
-            if !tri_on_active_tile(t) {
+        for (t, &vis) in visible.iter().enumerate().take(tris) {
+            if !vis {
                 continue;
             }
             for k in 0..3 {
@@ -234,20 +255,102 @@ impl UvCanvas {
                 let p = quant(uv.uvs[i0]);
                 let q = quant(uv.uvs[i1]);
                 let key = if p <= q { (p, q) } else { (q, p) };
-                if let Some(&(count, isl)) = edge_info.get(&key) {
-                    if count != 2 || isl == usize::MAX {
-                        seams.push((uv_px[i0], uv_px[i1]));
-                    } else if wire_alpha > 0 {
-                        draw_line(&mut px, s, uv_px[i0], uv_px[i1], wire, 1.0);
+                let Some(&(count, isl, _)) = edge_info.get(&key) else {
+                    continue;
+                };
+                let clipped = clip_segment(local[i0], local[i1]);
+                if count != 2 || isl == usize::MAX {
+                    if let Some((a, b)) = clipped {
+                        seams.push((to_px(a), to_px(b)));
+                    }
+                } else if wire_alpha > 0 {
+                    if let Some((a, b)) = clipped {
+                        draw_line(&mut px, s, to_px(a), to_px(b), wire, 1.0);
                     }
                 }
             }
         }
-        let _ = &mut uv_px;
         for (a, b) in seams {
             draw_line(&mut px, s, a, b, seam_color, 2.2);
         }
         image_from(s, px)
+    }
+}
+
+/// Tile-local UVs (`[0, 1]^2`) of the three corners of `tri` when the triangle overlaps the
+/// active UDIM tile, or `None` when it lies in another tile. Since format v12 the stored UVs
+/// are global; this shifts them by the active tile offset and is used by the UV view and its
+/// tests.
+pub fn active_tile_local_uv(uv: &UvLayout, tri: usize) -> Option<[[f32; 2]; 3]> {
+    if tri * 3 + 2 >= uv.uvs.len() {
+        return None;
+    }
+    let (cu, cv) = udim_cell(uv.active_tile);
+    let (cu, cv) = (cu as f32, cv as f32);
+    let g = [uv.uvs[tri * 3], uv.uvs[tri * 3 + 1], uv.uvs[tri * 3 + 2]];
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+    for c in g {
+        lo[0] = lo[0].min(c[0]);
+        lo[1] = lo[1].min(c[1]);
+        hi[0] = hi[0].max(c[0]);
+        hi[1] = hi[1].max(c[1]);
+    }
+    if hi[0] <= cu + 1e-6
+        || lo[0] >= cu + 1.0 - 1e-6
+        || hi[1] <= cv + 1e-6
+        || lo[1] >= cv + 1.0 - 1e-6
+    {
+        return None;
+    }
+    Some([
+        [g[0][0] - cu, g[0][1] - cv],
+        [g[1][0] - cu, g[1][1] - cv],
+        [g[2][0] - cu, g[2][1] - cv],
+    ])
+}
+
+/// Clip a line segment to the unit square `[0, 1]^2` (Liang-Barsky).
+fn clip_segment(a: [f32; 2], b: [f32; 2]) -> Option<([f32; 2], [f32; 2])> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p, q) in [
+        (-d[0], a[0]),
+        (d[0], 1.0 - a[0]),
+        (-d[1], a[1]),
+        (d[1], 1.0 - a[1]),
+    ] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 > t1 {
+        None
+    } else {
+        Some((
+            [a[0] + d[0] * t0, a[1] + d[1] * t0],
+            [a[0] + d[0] * t1, a[1] + d[1] * t1],
+        ))
     }
 }
 

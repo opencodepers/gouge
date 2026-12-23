@@ -38,6 +38,9 @@ pub const UDIM_BASE: u32 = 1001;
 pub const MAX_UDIM_TILES: u32 = 100;
 /// Width and height of the UDIM tile grid.
 pub const UDIM_GRID: u32 = 10;
+/// Island-count limit of a UV set: hand chart merging and stitching keep the count at or
+/// below this limit, and the editor shows the count next to it.
+pub const UV_ISLAND_LIMIT: usize = 448;
 
 /// UDIM number of a tile index (`0` gives `1001`, `99` gives `1100`).
 pub fn udim_label(tile: u32) -> u32 {
@@ -137,16 +140,43 @@ pub struct UvIsland {
     pub texel_density: f32,
     /// True when the island used the planar projection fallback instead of the solve.
     pub fallback: bool,
-    /// UDIM tile index of the island (`0` = UDIM 1001); UVs of the island are local to it.
+    /// Primary UDIM tile index of the island (`0` = UDIM 1001). For a single-tile island this
+    /// is the only tile; for an island that spans tiles it is the lowest tile index.
     #[serde(default)]
     pub tile: u32,
+    /// Every UDIM tile the island touches, sorted (format version 12). Empty on older files,
+    /// where it defaults to `[tile]`.
+    #[serde(default)]
+    pub tiles: Vec<u32>,
+}
+
+impl UvIsland {
+    /// Tiles the island touches; falls back to `[tile]` for layouts read from format v11.
+    pub fn island_tiles(&self) -> Vec<u32> {
+        if self.tiles.is_empty() {
+            vec![self.tile]
+        } else {
+            self.tiles.clone()
+        }
+    }
+
+    /// True when the island touches more than one UDIM tile.
+    pub fn spans_tiles(&self) -> bool {
+        if self.tiles.is_empty() {
+            false
+        } else {
+            self.tiles.len() > 1 || self.tiles[0] != self.tile
+        }
+    }
 }
 
 /// A complete UV layout for one extracted mesh.
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct UvLayout {
-    /// UV coordinate per triangle corner, three per triangle, in mesh index order, local to
-    /// the tile of the triangle's island.
+    /// UV coordinate per triangle corner, three per triangle, in mesh index order, in global
+    /// UDIM coordinates (format version 12: tile offset included, range `0..UDIM_GRID`). An
+    /// island may span several tiles. Layouts read from v11 files are shifted into global
+    /// coordinates by adding their tile offset.
     pub uvs: Vec<[f32; 2]>,
     /// One entry per island.
     pub islands: Vec<UvIsland>,
@@ -211,16 +241,17 @@ impl UvLayout {
         (i < self.islands.len()).then_some(i)
     }
 
-    /// UDIM tile of a triangle (`0` when the map is missing or out of range).
+    /// Primary UDIM tile of a triangle (`0` when the map is missing or out of range).
     pub fn triangle_tile(&self, tri: usize) -> u32 {
         self.triangle_island(tri)
             .map(|i| self.islands[i].tile)
             .unwrap_or(0)
     }
 
-    /// Sorted UDIM tile indices that hold at least one island.
+    /// Sorted UDIM tile indices touched by any island (an island that spans tiles contributes
+    /// every tile it touches).
     pub fn tiles_used(&self) -> Vec<u32> {
-        let mut tiles: Vec<u32> = self.islands.iter().map(|i| i.tile).collect();
+        let mut tiles: Vec<u32> = self.islands.iter().flat_map(|i| i.island_tiles()).collect();
         if tiles.is_empty() && !self.uvs.is_empty() {
             return vec![0];
         }
@@ -229,23 +260,19 @@ impl UvLayout {
         tiles
     }
 
-    /// True when at least one island lives outside tile 0.
+    /// True when at least one island touches a tile other than tile 0.
     pub fn is_udim(&self) -> bool {
-        self.islands.iter().any(|i| i.tile != 0)
+        self.tiles_used().iter().any(|&t| t != 0)
     }
 
     /// Highest tile index used (0 when none).
     pub fn max_tile(&self) -> u32 {
-        self.islands.iter().map(|i| i.tile).max().unwrap_or(0)
+        self.tiles_used().into_iter().max().unwrap_or(0)
     }
 
-    /// UV of one triangle corner in global UDIM coordinates (tile offset added); used by OBJ
-    /// export so tiles map to the standard UDIM grid.
+    /// UV of one triangle corner in global UDIM coordinates. Since format version 12 the
+    /// stored corner UVs are global already.
     pub fn udim_uv(&self, corner: usize) -> [f32; 2] {
-        let local = self.uvs.get(corner).copied().unwrap_or([0.0, 0.0]);
-        let tri = corner / 3;
-        let tile = self.triangle_tile(tri);
-        let (cu, cv) = udim_cell(tile);
-        [local[0] + cu as f32, local[1] + cv as f32]
+        self.uvs.get(corner).copied().unwrap_or([0.0, 0.0])
     }
 }

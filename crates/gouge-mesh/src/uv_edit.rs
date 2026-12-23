@@ -1,17 +1,19 @@
-//! Hand UV editing for v1.8.0: island detection, island move / rotate / scale with snapping,
-//! repacking with a margin and rotate-to-fit control, UDIM tile assignment and per-edge seam
-//! picking.
+//! Hand UV editing: island detection, island move / rotate / scale with snapping, repacking
+//! with a margin, rotate-to-fit and optional cross-tile packing, UDIM tile assignment,
+//! chart merging / edge stitching (v1.9.0) and per-edge seam picking.
 //!
 //! Everything here operates on a `UvLayout` (the stored layout of one UV set) and is
-//! deterministic. UVs are local to the UDIM tile of their island (`[0, 1]^2`); the tile
-//! index lives on each island and the triangle-to-island map lives in `UvLayout::tri_island`.
+//! deterministic. Since format version 12 the corner UVs of `UvLayout::uvs` are global UDIM
+//! coordinates (`[0, UDIM_GRID]`): an island may span two or more tiles. Each island records
+//! its primary `tile` (lowest tile index) and every tile it touches in `tiles`; the
+//! triangle-to-island map lives in `UvLayout::tri_island`.
 
 use crate::uv::best_bbox_rotation;
 use crate::Mesh;
 use glam::{Vec2, Vec3};
-use gouge_core::uv::{MAX_PADDING, MAX_UDIM_TILES};
+use gouge_core::uv::{udim_cell, MAX_PADDING, MAX_UDIM_TILES, UDIM_GRID};
 use gouge_core::UvLayout;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// A single island transform applied around the island's bounding-box centre.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +45,11 @@ pub struct UvPackOptions {
     pub margin_px: f32,
     /// Rotate each island to its minimum-area rectangle and turn tall islands sideways.
     pub rotate_to_fit: bool,
+    /// Pack all islands across the whole used tile grid as one rectangle (v1.9.0). Islands may
+    /// then span tile borders, and the pack never places an island over the outer border of
+    /// the used tile grid nor over another island. When false every single-tile island is
+    /// packed inside its own tile and islands that already span tiles are left unchanged.
+    pub cross_tile: bool,
 }
 
 impl Default for UvPackOptions {
@@ -50,6 +57,7 @@ impl Default for UvPackOptions {
         Self {
             margin_px: 2.0,
             rotate_to_fit: true,
+            cross_tile: false,
         }
     }
 }
@@ -78,6 +86,8 @@ pub struct UvPackStats {
     pub fill_ratio: f32,
     pub atlas_size: u32,
     pub rotate_to_fit: bool,
+    /// True when the pack ran across the whole used tile grid (v1.9.0).
+    pub cross_tile: bool,
 }
 
 /// A picked mesh edge for a seam.
@@ -223,19 +233,38 @@ fn recompute_coverage(uv: &mut UvLayout) {
     }
     let mut sum = 0.0f64;
     for tile in &tiles {
-        let area: f64 = uv
-            .islands
-            .iter()
-            .filter(|i| i.tile == *tile)
-            .map(|i| i.uv_area as f64)
-            .sum();
+        // An island that spans several tiles contributes its area evenly across them.
+        let mut area = 0.0f64;
+        for isl in &uv.islands {
+            let ts = isl.island_tiles();
+            if ts.contains(tile) {
+                area += isl.uv_area as f64 / ts.len().max(1) as f64;
+            }
+        }
         sum += area;
     }
     uv.coverage = (sum / tiles.len() as f64) as f32;
 }
 
-/// Recompute the measurements of one island (bbox, UV area, texel density) from the UVs of
-/// its triangles.
+/// UDIM tiles touched by the global UV bounding box `[u0, v0, u1, v1]` (clamped to the
+/// 10 x 10 UDIM grid).
+fn bbox_tiles(lo: Vec2, hi: Vec2) -> Vec<u32> {
+    let mut set = BTreeSet::new();
+    let maxc = (UDIM_GRID - 1) as i32;
+    let cu0 = (lo.x.floor().max(0.0) as i32).min(maxc);
+    let cu1 = (hi.x.floor().max(0.0) as i32).min(maxc);
+    let cv0 = (lo.y.floor().max(0.0) as i32).min(maxc);
+    let cv1 = (hi.y.floor().max(0.0) as i32).min(maxc);
+    for cv in cv0..=cv1 {
+        for cu in cu0..=cu1 {
+            set.insert((cv * UDIM_GRID as i32 + cu) as u32);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Recompute the measurements of one island (bbox, UV area, texel density, tiles) from the
+/// global UVs of its triangles.
 fn refresh_island(uv: &mut UvLayout, island: usize) {
     if island >= uv.islands.len() || uv.tri_island.len() != uv.triangles {
         return;
@@ -243,6 +272,7 @@ fn refresh_island(uv: &mut UvLayout, island: usize) {
     let mut lo = Vec2::splat(f32::INFINITY);
     let mut hi = Vec2::splat(f32::NEG_INFINITY);
     let mut area = 0.0f64;
+    let mut tiles: BTreeSet<u32> = BTreeSet::new();
     for (t, &i) in uv.tri_island.iter().enumerate() {
         if i as usize != island {
             continue;
@@ -250,8 +280,13 @@ fn refresh_island(uv: &mut UvLayout, island: usize) {
         let a = Vec2::from_array(uv.uvs[t * 3]);
         let b = Vec2::from_array(uv.uvs[t * 3 + 1]);
         let c = Vec2::from_array(uv.uvs[t * 3 + 2]);
-        lo = lo.min(a).min(b).min(c);
-        hi = hi.max(a).max(b).max(c);
+        let tlo = a.min(b).min(c);
+        let thi = a.max(b).max(c);
+        lo = lo.min(tlo);
+        hi = hi.max(thi);
+        for tile in bbox_tiles(tlo, thi) {
+            tiles.insert(tile);
+        }
         area += 0.5
             * ((b.x - a.x) as f64 * (c.y - a.y) as f64 - (c.x - a.x) as f64 * (b.y - a.y) as f64)
                 .abs();
@@ -262,6 +297,9 @@ fn refresh_island(uv: &mut UvLayout, island: usize) {
     let isl = &mut uv.islands[island];
     isl.bbox = [lo.x, lo.y, hi.x, hi.y];
     isl.uv_area = area as f32;
+    let tiles: Vec<u32> = tiles.into_iter().collect();
+    isl.tile = tiles.first().copied().unwrap_or(0);
+    isl.tiles = tiles;
     isl.texel_density = if isl.world_area > 0.0 && area > 0.0 {
         uv.atlas_size as f32 * (area as f32 / isl.world_area).sqrt()
     } else {
@@ -330,6 +368,7 @@ pub fn edit_island(
         }
         uv.uvs[c] = p.to_array();
     }
+    let max_uv = UDIM_GRID as f32;
     let snapped = snap > 0.0;
     if snapped {
         let mut lo = Vec2::splat(f32::INFINITY);
@@ -340,11 +379,14 @@ pub fn edit_island(
         let delta = target - lo;
         for &c in &corners {
             let p = Vec2::from_array(uv.uvs[c]) + delta;
-            uv.uvs[c] = [p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)];
+            uv.uvs[c] = [p.x.clamp(0.0, max_uv), p.y.clamp(0.0, max_uv)];
         }
     } else {
         for &c in &corners {
-            uv.uvs[c] = [uv.uvs[c][0].clamp(0.0, 1.0), uv.uvs[c][1].clamp(0.0, 1.0)];
+            uv.uvs[c] = [
+                uv.uvs[c][0].clamp(0.0, max_uv),
+                uv.uvs[c][1].clamp(0.0, max_uv),
+            ];
         }
     }
     refresh_island(uv, island);
@@ -357,8 +399,9 @@ pub fn edit_island(
     })
 }
 
-/// Move one UV island to a UDIM tile (`0` = 1001 up to `99` = 1100). The island's UVs stay
-/// local to its tile. Recomputes the layout coverage.
+/// Move one UV island to a UDIM tile (`0` = 1001 up to `99` = 1100) by translating its
+/// global UVs by the tile-cell offset. Fails when the moved island would leave the UDIM grid.
+/// Recomputes the island bounds, tiles and layout coverage.
 pub fn set_island_tile(uv: &mut UvLayout, island: usize, tile: u32) -> Result<(), String> {
     if island >= uv.islands.len() {
         return Err(format!(
@@ -372,7 +415,40 @@ pub fn set_island_tile(uv: &mut UvLayout, island: usize, tile: u32) -> Result<()
             MAX_UDIM_TILES - 1
         ));
     }
-    uv.islands[island].tile = tile;
+    if !tri_island_valid(uv) {
+        return Err(
+            "the UV layout has no triangle-to-island map: unwrap or repack first".to_owned(),
+        );
+    }
+    let (ocu, ocv) = udim_cell(uv.islands[island].tile);
+    let (ncu, ncv) = udim_cell(tile);
+    let dx = ncu as f32 - ocu as f32;
+    let dy = ncv as f32 - ocv as f32;
+    if dx == 0.0 && dy == 0.0 {
+        return Ok(());
+    }
+    let tris = island_triangles(uv, island);
+    let corners: Vec<usize> = tris
+        .iter()
+        .flat_map(|&t| [t * 3, t * 3 + 1, t * 3 + 2])
+        .collect();
+    let max_uv = UDIM_GRID as f32;
+    for &c in &corners {
+        let p = Vec2::new(uv.uvs[c][0] + dx, uv.uvs[c][1] + dy);
+        if p.x < -1e-6 || p.y < -1e-6 || p.x > max_uv + 1e-6 || p.y > max_uv + 1e-6 {
+            return Err(format!(
+                "island {island} is too large to move to UDIM {}: it leaves the {UDIM_GRID} x {UDIM_GRID} tile grid",
+                gouge_core::uv::udim_label(tile)
+            ));
+        }
+    }
+    for &c in &corners {
+        uv.uvs[c] = [
+            (uv.uvs[c][0] + dx).clamp(0.0, max_uv),
+            (uv.uvs[c][1] + dy).clamp(0.0, max_uv),
+        ];
+    }
+    refresh_island(uv, island);
     recompute_coverage(uv);
     Ok(())
 }
@@ -399,10 +475,44 @@ pub fn repack_uv(
         return Err("the UV layout has no islands to pack".to_owned());
     }
     ensure_tri_island(mesh, uv);
-    let tiles = uv.tiles_used();
-    for &tile in &tiles {
-        repack_tile(uv, tile, opts)?;
+    if opts.cross_tile {
+        // Pack every island across the bounding rectangle of the used tile grid, so islands
+        // may span tile borders. The pack keeps every island inside the outer grid border and
+        // keeps all islands apart.
+        let tiles = uv.tiles_used();
+        let (mut c0, mut r0, mut c1, mut r1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for &t in &tiles {
+            let (cu, cv) = udim_cell(t);
+            c0 = c0.min(cu);
+            r0 = r0.min(cv);
+            c1 = c1.max(cu);
+            r1 = r1.max(cv);
+        }
+        let rect = [c0 as f32, r0 as f32, (c1 + 1) as f32, (r1 + 1) as f32];
+        let ids: Vec<usize> = (0..uv.islands.len()).collect();
+        pack_into(uv, &ids, rect, opts)?;
+    } else {
+        // Per-tile pack: single-tile islands are packed inside their own tile; islands that
+        // already span tiles are left as they are.
+        let tiles = uv.tiles_used();
+        for &tile in &tiles {
+            let ids: Vec<usize> = uv
+                .islands
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.island_tiles().len() <= 1 && i.tile == tile)
+                .map(|(i, _)| i)
+                .collect();
+            let (cu, cv) = udim_cell(tile);
+            pack_into(
+                uv,
+                &ids,
+                [cu as f32, cv as f32, cu as f32 + 1.0, cv as f32 + 1.0],
+                opts,
+            )?;
+        }
     }
+    let tiles = uv.tiles_used();
     uv.rotate_to_fit = opts.rotate_to_fit;
     uv.padding_px = opts.margin_px;
     recompute_coverage(uv);
@@ -412,10 +522,19 @@ pub fn repack_uv(
         fill_ratio: uv.coverage,
         atlas_size: uv.atlas_size,
         rotate_to_fit: opts.rotate_to_fit,
+        cross_tile: opts.cross_tile,
     })
 }
 
-fn repack_tile(uv: &mut UvLayout, tile: u32, opts: &UvPackOptions) -> Result<(), String> {
+/// Shelf-pack the islands `ids` into the global UV rectangle `rect = [u0, v0, u1, v1]` with
+/// one uniform scale, a packing margin in atlas pixels and optional rotate-to-fit. Covariant
+/// with the unwrapper's shelf packer: tallest first, then widest, then island index.
+fn pack_into(
+    uv: &mut UvLayout,
+    ids: &[usize],
+    rect: [f32; 4],
+    opts: &UvPackOptions,
+) -> Result<(), String> {
     struct Item {
         island: usize,
         w: f32,
@@ -424,10 +543,7 @@ fn repack_tile(uv: &mut UvLayout, tile: u32, opts: &UvPackOptions) -> Result<(),
         local: Vec<[f32; 2]>,
     }
     let mut items: Vec<Item> = Vec::new();
-    for (ii, isl) in uv.islands.iter().enumerate() {
-        if isl.tile != tile {
-            continue;
-        }
+    for &ii in ids {
         let tris = island_triangles(uv, ii);
         if tris.is_empty() {
             continue;
@@ -505,6 +621,10 @@ fn repack_tile(uv: &mut UvLayout, tile: u32, opts: &UvPackOptions) -> Result<(),
             )
             .then(a.cmp(&b))
     });
+    let x0 = rect[0];
+    let y0 = rect[1];
+    let rw = (rect[2] - rect[0]).max(1e-6);
+    let rh = (rect[3] - rect[1]).max(1e-6);
     let pack = |scale: f32, pad: f32| -> Option<Vec<(f32, f32)>> {
         let mut places = vec![(0.0f32, 0.0f32); items.len()];
         let mut x = pad;
@@ -514,15 +634,15 @@ fn repack_tile(uv: &mut UvLayout, tile: u32, opts: &UvPackOptions) -> Result<(),
             let it = &items[i];
             let w = it.w * scale;
             let h = it.h * scale;
-            if x + w + pad > 1.0 + 1e-7 {
+            if x + w + pad > rw + 1e-7 {
                 x = pad;
                 y += shelf_h + pad;
                 shelf_h = 0.0;
             }
-            if x + w + pad > 1.0 + 1e-7 || y + h + pad > 1.0 + 1e-7 {
+            if x + w + pad > rw + 1e-7 || y + h + pad > rh + 1e-7 {
                 return None;
             }
-            places[i] = (x, y);
+            places[i] = (x0 + x, y0 + y);
             x += w + pad;
             shelf_h = shelf_h.max(h);
         }
@@ -531,14 +651,15 @@ fn repack_tile(uv: &mut UvLayout, tile: u32, opts: &UvPackOptions) -> Result<(),
     let total_raw: f64 = items.iter().map(|i| i.w as f64 * i.h as f64).sum::<f64>();
     let max_dim = items.iter().map(|i| i.w.max(i.h)).fold(0.0f32, f32::max);
     let pad = (opts.margin_px / uv.atlas_size.max(1) as f32).clamp(0.0, 0.5);
-    let usable = (1.0 - 2.0 * pad).max(0.0);
+    let usable_w = (rw - 2.0 * pad).max(0.0);
+    let usable_h = (rh - 2.0 * pad).max(0.0);
     let mut hi = if total_raw > 1e-30 {
-        (usable as f64 * usable as f64 / total_raw).sqrt() as f32
+        (usable_w as f64 * usable_h as f64 / total_raw).sqrt() as f32
     } else {
         1.0
     };
     if max_dim > 1e-12 {
-        hi = hi.min(usable / max_dim).max(0.0);
+        hi = hi.min(usable_w / max_dim).min(usable_h / max_dim).max(0.0);
     }
     let search = |p: f32, hi: f32| -> (f32, bool) {
         if pack(hi, p).is_some() {
@@ -581,17 +702,17 @@ fn repack_tile(uv: &mut UvLayout, tile: u32, opts: &UvPackOptions) -> Result<(),
         }
     }
     let places = if found {
-        pack(best_scale, best_pad).unwrap_or_else(|| vec![(0.0, 0.0); items.len()])
+        pack(best_scale, best_pad).unwrap_or_else(|| vec![(x0, y0); items.len()])
     } else {
-        vec![(0.0, 0.0); items.len()]
+        vec![(x0, y0); items.len()]
     };
     for (i, it) in items.iter().enumerate() {
         let (px, py) = places[i];
         for (k, &c) in it.corners.iter().enumerate() {
             let p = it.local[k];
             uv.uvs[c] = [
-                (px + p[0] * best_scale).clamp(0.0, 1.0),
-                (py + p[1] * best_scale).clamp(0.0, 1.0),
+                (px + p[0] * best_scale).clamp(x0, x0 + rw),
+                (py + p[1] * best_scale).clamp(y0, y0 + rh),
             ];
         }
     }
@@ -599,6 +720,238 @@ fn repack_tile(uv: &mut UvLayout, tile: u32, opts: &UvPackOptions) -> Result<(),
         refresh_island(uv, it.island);
     }
     Ok(())
+}
+
+/// Result of a chart merge or an edge stitch (v1.9.0).
+#[derive(Clone, Debug)]
+pub struct IslandMergeResult {
+    /// Action name: `merge` or `stitch`.
+    pub action: String,
+    /// Island index that holds the merged chart after the operation.
+    pub island: usize,
+    /// Island count before the operation.
+    pub islands_before: usize,
+    /// Island count after the operation (one fewer).
+    pub islands_after: usize,
+    /// Triangles of the two charts that are now one chart.
+    pub triangles_merged: usize,
+    /// True when the stitch pair is the same 3D mesh edge (the cases `merge_islands` uses).
+    pub mesh_edge: bool,
+    /// Uniform UV scale applied to the second island to line the edges up.
+    pub uv_scale: f32,
+    /// UV rotation applied to the second island, in degrees.
+    pub uv_rotation_deg: f32,
+}
+
+fn edge_slot_corners(slot: usize) -> Result<(usize, usize), String> {
+    match slot {
+        0 => Ok((0, 1)),
+        1 => Ok((1, 2)),
+        2 => Ok((2, 0)),
+        _ => Err(format!(
+            "triangle edge slot {slot} is outside 0..=2 (0 = v0-v1, 1 = v1-v2, 2 = v2-v0)"
+        )),
+    }
+}
+
+fn edge_slot_verts(mesh: &Mesh, tri: usize, slot: usize) -> Result<(u32, u32), String> {
+    let (i0, i1) = edge_slot_corners(slot)?;
+    let base = tri * 3;
+    if base + 3 > mesh.indices.len() {
+        return Err(format!("triangle {tri} is out of range"));
+    }
+    Ok((mesh.indices[base + i0], mesh.indices[base + i1]))
+}
+
+/// Stitch two selected edges across two UV islands (v1.9.0): the chart of the second edge is
+/// moved by a similarity transform (rotation, uniform scale, translation) so its selected
+/// edge lands on the first selected edge, and both charts become one island. When the edges
+/// are the same 3D mesh edge the shared vertices are matched; otherwise the edge endpoints
+/// are matched in the given order. The UVs of the second chart are re-fitted, the island
+/// list is compacted and the layout coverage is recomputed. Returns the island counts before
+/// and after.
+pub fn stitch_edges(
+    mesh: &Mesh,
+    uv: &mut UvLayout,
+    edge_a: (usize, usize),
+    edge_b: (usize, usize),
+) -> Result<IslandMergeResult, String> {
+    let (tri_a, slot_a) = edge_a;
+    let (tri_b, slot_b) = edge_b;
+    if !tri_island_valid(uv) || uv.triangles != mesh.triangle_count() {
+        return Err(
+            "the UV layout has no valid triangle-to-island map: unwrap or repack first".to_owned(),
+        );
+    }
+    for (tri, slot, which) in [(tri_a, slot_a, "first"), (tri_b, slot_b, "second")] {
+        if tri >= uv.triangles {
+            return Err(format!(
+                "{which} stitch edge triangle {tri} is out of range (the mesh has {} triangles)",
+                uv.triangles
+            ));
+        }
+        edge_slot_corners(slot)?;
+    }
+    let ia = uv.tri_island[tri_a] as usize;
+    let ib = uv.tri_island[tri_b] as usize;
+    if ia == ib {
+        return Err(format!(
+            "both stitch edges are in UV island {ia}: pick edges from two different islands"
+        ));
+    }
+    let (ca0, ca1) = edge_slot_corners(slot_a)?;
+    let (cb0, cb1) = edge_slot_corners(slot_b)?;
+    let (va0, va1) = edge_slot_verts(mesh, tri_a, slot_a)?;
+    let (vb0, vb1) = edge_slot_verts(mesh, tri_b, slot_b)?;
+    let ua0 = Vec2::from_array(uv.uvs[tri_a * 3 + ca0]);
+    let ua1 = Vec2::from_array(uv.uvs[tri_a * 3 + ca1]);
+    let ub0 = Vec2::from_array(uv.uvs[tri_b * 3 + cb0]);
+    let ub1 = Vec2::from_array(uv.uvs[tri_b * 3 + cb1]);
+    let za = ua1 - ua0;
+    let zb = ub1 - ub0;
+    if zb.length_squared() < 1e-18 {
+        return Err("the second stitch edge has zero UV length".to_owned());
+    }
+    if za.length_squared() < 1e-18 {
+        return Err("the first stitch edge has zero UV length".to_owned());
+    }
+    let same_edge = (va0 == vb0 && va1 == vb1) || (va0 == vb1 && va1 == vb0);
+    // Target UV for B's first and second endpoint.
+    let (ta0, ta1) = if va0 == vb1 && va1 == vb0 {
+        (ua1, ua0)
+    } else {
+        (ua0, ua1)
+    };
+    let target = ta1 - ta0;
+    // Orientation-preserving similarity: alpha = target / zb (complex division).
+    let alpha = Vec2::new(
+        target.x * zb.x + target.y * zb.y,
+        target.y * zb.x - target.x * zb.y,
+    ) / zb.length_squared();
+    if !alpha.x.is_finite() || !alpha.y.is_finite() || alpha.length_squared() < 1e-18 {
+        return Err("cannot align the stitch edges (degenerate similarity transform)".to_owned());
+    }
+    let transform = |p: Vec2| -> Vec2 {
+        let d = p - ub0;
+        ta0 + Vec2::new(alpha.x * d.x - alpha.y * d.y, alpha.x * d.y + alpha.y * d.x)
+    };
+    let tris_b = island_triangles(uv, ib);
+    if tris_b.is_empty() {
+        return Err(format!("the second UV island {ib} has no triangles"));
+    }
+    let islands_before = uv.islands.len();
+    let world_area = uv.islands[ia].world_area + uv.islands[ib].world_area;
+    let ntri_b = tris_b.len();
+    // Move every corner of island B.
+    for &t in &tris_b {
+        for k in 0..3 {
+            let c = t * 3 + k;
+            let p = Vec2::from_array(uv.uvs[c]);
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return Err("the second UV island has a non-finite UV".to_owned());
+            }
+            let q = transform(p);
+            let max_uv = UDIM_GRID as f32;
+            if q.x < -1e-4 || q.y < -1e-4 || q.x > max_uv + 1e-4 || q.y > max_uv + 1e-4 {
+                return Err(format!(
+                    "stitching would move island {ib} outside the {UDIM_GRID} x {UDIM_GRID} tile grid"
+                ));
+            }
+            uv.uvs[c] = [q.x.clamp(0.0, max_uv), q.y.clamp(0.0, max_uv)];
+        }
+    }
+    // Merge island B into island A and compact the island list.
+    let ib_u = ib as u32;
+    let ia_u = ia as u32;
+    for t in uv.tri_island.iter_mut() {
+        if *t == ib_u {
+            *t = ia_u;
+        } else if *t > ib_u {
+            *t -= 1;
+        }
+    }
+    uv.islands.remove(ib);
+    let merged = if ib < ia { ia - 1 } else { ia };
+    for (i, isl) in uv.islands.iter_mut().enumerate() {
+        isl.index = i;
+    }
+    uv.islands[merged].world_area = world_area;
+    uv.islands[merged].triangles += ntri_b;
+    // Recompute the merged island bounds, area, tiles and texel density.
+    refresh_island(uv, merged);
+    recompute_coverage(uv);
+    let triangles_merged = island_triangles(uv, merged).len();
+    let action = "stitch".to_owned();
+    Ok(IslandMergeResult {
+        action,
+        island: merged,
+        islands_before,
+        islands_after: uv.islands.len(),
+        triangles_merged,
+        mesh_edge: same_edge,
+        uv_scale: alpha.length(),
+        uv_rotation_deg: alpha.y.atan2(alpha.x).to_degrees(),
+    })
+}
+
+/// Merge two UV islands into one chart (v1.9.0). The islands must share a 3D mesh edge (a
+/// seam cut): that shared edge is lined up with a similarity transform (rotation, uniform
+/// scale, translation), the second chart's UVs are re-fitted and both become one island.
+/// Returns the island counts before and after. Use [`stitch_edges`] to align two islands on
+/// edges that are not a shared mesh edge.
+pub fn merge_islands(
+    mesh: &Mesh,
+    uv: &mut UvLayout,
+    a: usize,
+    b: usize,
+) -> Result<IslandMergeResult, String> {
+    if a >= uv.islands.len() || b >= uv.islands.len() {
+        return Err(format!(
+            "UV island index out of range (the layout has {} island(s))",
+            uv.islands.len()
+        ));
+    }
+    if a == b {
+        return Err(format!("UV island {a} cannot be merged with itself"));
+    }
+    if !tri_island_valid(uv) || uv.triangles != mesh.triangle_count() {
+        return Err(
+            "the UV layout has no valid triangle-to-island map: unwrap or repack first".to_owned(),
+        );
+    }
+    let key = |x: u32, y: u32| if x <= y { (x, y) } else { (y, x) };
+    let mut edges_a: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
+    for t in island_triangles(uv, a) {
+        for slot in 0..3 {
+            if let Ok((v0, v1)) = edge_slot_verts(mesh, t, slot) {
+                edges_a.entry(key(v0, v1)).or_insert((t, slot));
+            }
+        }
+    }
+    let mut found: Option<((usize, usize), (usize, usize))> = None;
+    for t in island_triangles(uv, b) {
+        for slot in 0..3 {
+            if let Ok((v0, v1)) = edge_slot_verts(mesh, t, slot) {
+                if let Some(&ea) = edges_a.get(&key(v0, v1)) {
+                    found = Some((ea, (t, slot)));
+                    break;
+                }
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((edge_a, edge_b)) = found else {
+        return Err(format!(
+            "UV islands {a} and {b} share no 3D mesh edge: cut them along a seam first (unwrap with seams or paint seams), or stitch two picked edges"
+        ));
+    };
+    // stitch_edges expects the passed islands in the given order; make sure island a holds
+    // the first edge so the result reports island a's slot.
+    let mut res = stitch_edges(mesh, uv, edge_a, edge_b)?;
+    res.action = "merge".to_owned();
+    Ok(res)
 }
 
 /// Möller–Trumbore ray-triangle intersection: returns `(t, u, v)` where the hit point is

@@ -116,7 +116,7 @@ fn polypaint_paints_by_polygroup_and_round_trips_v4() {
 
     // Save and load in the current format keeps polypaint on the active level, across subtools
     // and levels.
-    assert_eq!(fileio::FORMAT_VERSION, 11);
+    assert_eq!(fileio::FORMAT_VERSION, 12);
     doc.subdivide().unwrap();
     doc.set_level(0).unwrap();
     save_doc(&doc, &path).unwrap();

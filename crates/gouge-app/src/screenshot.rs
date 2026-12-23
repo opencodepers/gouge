@@ -130,6 +130,32 @@ pub struct ScreenshotOptions {
     pub turntable_radius: Option<f32>,
     /// Per-frame GIF palettes for the turntable.
     pub gif_per_frame: bool,
+    /// Second island (B) for merging and cross-tile packing (v1.9.0).
+    pub uv_island_b: Option<usize>,
+    /// Enable cross-tile packing in the UV pack.
+    pub uv_cross_tile: bool,
+    /// Turn the stitch edge pick tool on (v1.9.0).
+    pub uv_stitch_pick: bool,
+    /// Painted bake-margin brush: "paint" or "erase" (v1.9.0).
+    pub margin_brush: Option<String>,
+    /// Painted bake-margin value in world units (-0.5 to 0.5).
+    pub margin_value: Option<f32>,
+    /// Margin brush radius in world units.
+    pub margin_radius: Option<f32>,
+    /// Margin brush stroke "x,y,z;..." applied before the screenshot.
+    pub margin_points: Option<String>,
+    /// Turn the cage push brush on before the screenshot.
+    pub cage_mesh_push: bool,
+    /// Comma list of cage mesh operations: init, smooth, inflate, deflate, push, reset.
+    pub cage_mesh_op: Option<String>,
+    /// AO denoise filter: "blur" or "bilateral".
+    pub ao_denoise_mode: Option<String>,
+    /// EXR compression: "none", "zip" or "zips".
+    pub exr_compression: Option<String>,
+    /// EXR tile edge in pixels (None = scanlines).
+    pub exr_tiles: Option<u32>,
+    /// Per-tile resolution overrides "UDIM:RES" (for example "1002:512").
+    pub tile_res: Vec<String>,
 }
 
 /// Parse "x,y,z;x,y,z" into world points.
@@ -343,6 +369,69 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         if opts.uv_pick_edge {
             app.set_seam_pick(true);
         }
+        if opts.uv_island_b.is_some() || opts.uv_cross_tile || opts.uv_stitch_pick {
+            app.set_uv_v19_options(
+                opts.uv_island_b.unwrap_or(1),
+                opts.uv_cross_tile,
+                opts.uv_stitch_pick,
+            )?;
+        }
+        if let Some(tool) = &opts.margin_brush {
+            app.set_margin_brush(
+                tool,
+                opts.margin_value.unwrap_or(0.1),
+                opts.margin_radius.unwrap_or(0.15),
+            )?;
+            if let Some(text) = &opts.margin_points {
+                let pts = parse_curve_points(text)?;
+                app.apply_margin_stroke(&pts)?;
+            }
+        }
+        if opts.cage_mesh_push {
+            app.set_cage_push(true);
+        }
+        if let Some(ops) = &opts.cage_mesh_op {
+            for part in ops.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if p == "push" {
+                    app.ensure_cage_mesh();
+                    app.apply_cage_stroke(&[glam::Vec3::ZERO], 0.02)?;
+                } else if !app.do_cage_op(p) {
+                    return Err(format!(
+                        "cage mesh operation '{p}' before screenshot failed: {}",
+                        app.status_text()
+                    ));
+                }
+            }
+        }
+        if let Some(mode) = &opts.ao_denoise_mode {
+            app.set_ao_denoise_mode(mode)?;
+        }
+        if opts.exr_compression.is_some() || opts.exr_tiles.is_some() {
+            app.set_exr_options(
+                opts.exr_compression.as_deref().unwrap_or("none"),
+                opts.exr_tiles,
+            )?;
+        }
+        for spec in &opts.tile_res {
+            let (udim, res) = spec
+                .split_once(':')
+                .ok_or_else(|| format!("--tile-res expects UDIM:RES, got '{spec}'"))?;
+            let udim: u32 = udim
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid UDIM '{udim}' in --tile-res"))?;
+            let res: u32 = res
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid resolution '{res}' in --tile-res"))?;
+            let tile = gouge_core::uv::parse_udim(udim)
+                .ok_or_else(|| format!("UDIM {udim} is outside 1001..=1100"))?;
+            app.set_tile_res(tile, res)?;
+        }
         let v18_cage = |app: &mut EditorApp| -> Result<(), String> {
             app.set_cage_v18_options(
                 opts.cage_mode.as_deref().unwrap_or("ray"),
@@ -350,7 +439,8 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                 opts.cage_rays.unwrap_or(5),
                 opts.cage_cone.unwrap_or(20.0),
                 opts.ao_cone,
-                opts.ao_samples.unwrap_or(64),
+                opts.ao_samples
+                    .unwrap_or(gouge_core::bake::DEFAULT_AO_SAMPLES),
                 opts.ao_cone_deg.unwrap_or(60.0),
                 opts.ao_denoise.unwrap_or(1),
             )
@@ -368,7 +458,8 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         {
             app.set_uv_cone_ao(
                 opts.ao_cone,
-                opts.ao_samples.unwrap_or(64),
+                opts.ao_samples
+                    .unwrap_or(gouge_core::bake::DEFAULT_AO_SAMPLES),
                 opts.ao_cone_deg.unwrap_or(60.0),
                 opts.ao_denoise.unwrap_or(1),
             )?;

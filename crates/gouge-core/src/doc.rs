@@ -342,6 +342,55 @@ pub struct SubTool {
     /// Evaluated level = `clamp(base + sum(effective * delta))`, so strength, mute, add,
     /// remove and bake re-evaluate from the exact base and never accumulate clamp errors.
     pub layer_bases: BTreeMap<usize, Volume>,
+    /// Edited cage mesh positions of the active-level mesh (format v12), one per low mesh
+    /// vertex in mesh vertex order. Empty means the automatic offset shell is used.
+    pub cage: Vec<[f32; 3]>,
+    /// Painted per-vertex bake margins of the active-level mesh (format v12), one value per
+    /// low mesh vertex; `NaN` means unpainted and uses the fallback margin.
+    pub bake_margins: Vec<f32>,
+}
+
+/// Summary of the edited cage mesh of a subtool.
+#[derive(Clone, Debug, Serialize)]
+pub struct CageInfo {
+    /// True when an edited cage mesh is stored (false = automatic offset shell).
+    pub enabled: bool,
+    /// Stored cage vertices (0 when the automatic shell is used).
+    pub vertices: usize,
+}
+
+/// Summary of the painted per-vertex bake margins of a subtool.
+#[derive(Clone, Debug, Serialize)]
+pub struct BakeMarginInfo {
+    /// Number of margin slots (mesh vertex count of the last paint).
+    pub vertices: usize,
+    /// Vertices with a painted margin.
+    pub painted: usize,
+    /// Vertices without paint (they use the fallback margin).
+    pub unpainted: usize,
+    /// Fallback margin passed to this summary.
+    pub fallback: f32,
+    /// Smallest painted margin (0 when none are painted).
+    pub min: f32,
+    /// Largest painted margin (0 when none are painted).
+    pub max: f32,
+    /// Mean painted margin (0 when none are painted).
+    pub mean: f32,
+}
+
+/// Result of one margin paint or erase stroke (or a clear).
+#[derive(Clone, Debug, Serialize)]
+pub struct BakeMarginPaint {
+    /// `paint`, `erase` or `clear`.
+    pub action: String,
+    /// Mesh vertices inside the brush.
+    pub touched: usize,
+    /// Vertices with a painted margin after the stroke.
+    pub painted: usize,
+    /// Vertices whose paint was removed by this stroke.
+    pub erased: usize,
+    /// Total margin slots (mesh vertex count).
+    pub vertices: usize,
 }
 
 /// Summary of one subtool.
@@ -552,6 +601,20 @@ enum Entry {
         before: Vec<SplineCurve>,
         after: Vec<SplineCurve>,
     },
+    /// Edited cage mesh of a subtool changed (v1.9.0).
+    Cage {
+        label: String,
+        subtool: usize,
+        before: Vec<[f32; 3]>,
+        after: Vec<[f32; 3]>,
+    },
+    /// Painted per-vertex bake margins of a subtool changed (v1.9.0).
+    BakeMargins {
+        label: String,
+        subtool: usize,
+        before: Vec<f32>,
+        after: Vec<f32>,
+    },
     /// Subtool list changed: add, duplicate, remove, split, merge or geometry replace.
     Subtools {
         label: String,
@@ -576,6 +639,8 @@ impl Entry {
             Entry::Seams { label, .. } => label,
             Entry::Curves { label, .. } => label,
             Entry::Deformers { label, .. } => label,
+            Entry::Cage { label, .. } => label,
+            Entry::BakeMargins { label, .. } => label,
         }
     }
 
@@ -649,6 +714,12 @@ impl Entry {
             }
             Entry::Curves { before, after, .. } => {
                 (before.len() + after.len()) * (std::mem::size_of::<SplineCurve>() + 64)
+            }
+            Entry::Cage { before, after, .. } => {
+                (before.len() + after.len()) * std::mem::size_of::<[f32; 3]>()
+            }
+            Entry::BakeMargins { before, after, .. } => {
+                (before.len() + after.len()) * std::mem::size_of::<f32>()
             }
         }
     }
@@ -783,6 +854,8 @@ impl SculptDoc {
                 curves: Vec::new(),
                 deformers: Vec::new(),
                 layer_bases: BTreeMap::new(),
+                cage: Vec::new(),
+                bake_margins: Vec::new(),
             }],
             levels: vec![volume.clone()],
             active_level: 0,
@@ -828,6 +901,8 @@ impl SculptDoc {
                 curves: Vec::new(),
                 deformers: Vec::new(),
                 layer_bases: BTreeMap::new(),
+                cage: Vec::new(),
+                bake_margins: Vec::new(),
             }],
             levels,
             active_level,
@@ -1956,6 +2031,16 @@ impl SculptDoc {
             } => {
                 self.subtools[*subtool].curves = before.clone();
             }
+            Entry::Cage {
+                subtool, before, ..
+            } => {
+                self.subtools[*subtool].cage = before.clone();
+            }
+            Entry::BakeMargins {
+                subtool, before, ..
+            } => {
+                self.subtools[*subtool].bake_margins = before.clone();
+            }
             Entry::Subtools {
                 before,
                 before_active,
@@ -2092,6 +2177,12 @@ impl SculptDoc {
             }
             Entry::Deformers { subtool, after, .. } => {
                 self.subtools[*subtool].deformers = after.clone();
+            }
+            Entry::Cage { subtool, after, .. } => {
+                self.subtools[*subtool].cage = after.clone();
+            }
+            Entry::BakeMargins { subtool, after, .. } => {
+                self.subtools[*subtool].bake_margins = after.clone();
             }
             Entry::Subtools {
                 after,
@@ -2631,6 +2722,8 @@ impl SculptDoc {
             curves: Vec::new(),
             deformers: Vec::new(),
             layer_bases: BTreeMap::new(),
+            cage: Vec::new(),
+            bake_margins: Vec::new(),
         });
         let idx = self.subtools.len() - 1;
         self.load_active(idx);
@@ -2676,6 +2769,8 @@ impl SculptDoc {
             curves: Vec::new(),
             deformers: Vec::new(),
             layer_bases: BTreeMap::new(),
+            cage: Vec::new(),
+            bake_margins: Vec::new(),
         });
         let idx = self.subtools.len() - 1;
         self.load_active(idx);
@@ -2707,6 +2802,8 @@ impl SculptDoc {
             curves: src.curves.clone(),
             deformers: src.deformers.clone(),
             layer_bases: src.layer_bases.clone(),
+            cage: src.cage.clone(),
+            bake_margins: src.bake_margins.clone(),
         };
         let memory: usize = copy.levels.iter().map(|v| v.stats().memory_bytes).sum();
         let name = copy.name.clone();
@@ -2913,6 +3010,8 @@ impl SculptDoc {
             curves: Vec::new(),
             deformers: self.subtools[active].deformers.clone(),
             layer_bases: BTreeMap::new(),
+            cage: self.subtools[active].cage.clone(),
+            bake_margins: self.subtools[active].bake_margins.clone(),
         });
         self.load_active(active);
         self.change_subtools(
@@ -3734,6 +3833,241 @@ impl SculptDoc {
             index,
         );
         Ok(before_tile)
+    }
+
+    // ---------------- Painted bake margins and editable cage mesh (v1.9.0) ----------------
+
+    /// Painted per-vertex bake margins of the active subtool (`NaN` = unpainted).
+    pub fn bake_margins(&self) -> &[f32] {
+        &self.subtools[self.active_subtool].bake_margins
+    }
+
+    /// Edited cage mesh positions of the active subtool (empty = automatic offset shell).
+    pub fn cage_mesh(&self) -> &[[f32; 3]] {
+        &self.subtools[self.active_subtool].cage
+    }
+
+    /// Summary of the edited cage mesh of the active subtool.
+    pub fn cage_info(&self) -> CageInfo {
+        let cage = &self.subtools[self.active_subtool].cage;
+        CageInfo {
+            enabled: !cage.is_empty(),
+            vertices: cage.len(),
+        }
+    }
+
+    /// Summary of the painted bake margins of the active subtool. `fallback` is the margin
+    /// that unpainted vertices use.
+    pub fn bake_margin_info(&self, fallback: f32) -> BakeMarginInfo {
+        let margins = &self.subtools[self.active_subtool].bake_margins;
+        let mut painted = 0usize;
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        let mut sum = 0.0f64;
+        for &m in margins {
+            if m.is_nan() {
+                continue;
+            }
+            painted += 1;
+            min = min.min(m);
+            max = max.max(m);
+            sum += m as f64;
+        }
+        BakeMarginInfo {
+            vertices: margins.len(),
+            painted,
+            unpainted: margins.len() - painted,
+            fallback,
+            min: if painted > 0 { min } else { 0.0 },
+            max: if painted > 0 { max } else { 0.0 },
+            mean: if painted > 0 {
+                (sum / painted as f64) as f32
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Paint (`value = Some(margin)`) or erase (`value = None`) the per-vertex bake margin
+    /// of the active subtool inside the brush: every vertex of `positions` within `radius`
+    /// world units of any brush point is blended toward `value` by a quadratic falloff
+    /// `(1 - d / radius)^2`; erase sets the vertices inside the brush back to unpainted
+    /// (`NaN`, which uses the fallback). `fallback` is the margin unpainted vertices use; it
+    /// must stay in `MIN_CAGE_MARGIN..=MAX_CAGE_MARGIN`. The margin vector is resized to the
+    /// mesh when the mesh changed since the last paint. Undoable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_bake_margins(
+        &mut self,
+        positions: &[[f32; 3]],
+        points: &[[f32; 3]],
+        radius: f32,
+        value: Option<f32>,
+        fallback: f32,
+    ) -> Result<BakeMarginPaint, String> {
+        use crate::bake::{MAX_CAGE_MARGIN, MIN_CAGE_MARGIN};
+        if positions.is_empty() {
+            return Err("the active subtool has no mesh to paint margins on".to_owned());
+        }
+        if points.is_empty() {
+            return Err("the margin brush needs at least one point".to_owned());
+        }
+        if !(radius.is_finite() && radius > 0.0) {
+            return Err("margin brush radius must be a finite number > 0".to_owned());
+        }
+        if points.iter().any(|p| p.iter().any(|c| !c.is_finite())) {
+            return Err("margin brush points must be finite".to_owned());
+        }
+        if !(fallback.is_finite() && (MIN_CAGE_MARGIN..=MAX_CAGE_MARGIN).contains(&fallback)) {
+            return Err(format!(
+                "fallback bake margin {fallback:.3} is outside {MIN_CAGE_MARGIN}..={MAX_CAGE_MARGIN}"
+            ));
+        }
+        if let Some(v) = value {
+            if !(v.is_finite() && (MIN_CAGE_MARGIN..=MAX_CAGE_MARGIN).contains(&v)) {
+                return Err(format!(
+                    "painted bake margin {v:.3} is outside {MIN_CAGE_MARGIN}..={MAX_CAGE_MARGIN}"
+                ));
+            }
+        }
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].bake_margins.clone();
+        let mut after = if before.len() == positions.len() {
+            before.clone()
+        } else {
+            vec![f32::NAN; positions.len()]
+        };
+        let r2 = radius * radius;
+        let action = if value.is_some() { "paint" } else { "erase" };
+        let mut touched = 0usize;
+        let mut erased = 0usize;
+        for (v, p) in positions.iter().enumerate() {
+            let mut best = 0.0f32;
+            for q in points {
+                let d2 = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
+                if d2 < r2 {
+                    let w = 1.0 - (d2 / r2).sqrt();
+                    best = best.max(w * w);
+                }
+            }
+            if best <= 0.01 {
+                continue;
+            }
+            touched += 1;
+            match value {
+                Some(target) => {
+                    let old = if after[v].is_nan() {
+                        fallback
+                    } else {
+                        after[v]
+                    };
+                    after[v] = (old * (1.0 - best) + target * best)
+                        .clamp(MIN_CAGE_MARGIN, MAX_CAGE_MARGIN);
+                }
+                None => {
+                    if !after[v].is_nan() {
+                        erased += 1;
+                        after[v] = f32::NAN;
+                    }
+                }
+            }
+        }
+        let painted = after.iter().filter(|m| !m.is_nan()).count();
+        let changed = before.len() != after.len()
+            || before
+                .iter()
+                .zip(after.iter())
+                .any(|(a, b)| !(a.is_nan() && b.is_nan()) && a != b);
+        if changed {
+            self.subtools[subtool].bake_margins = after.clone();
+            self.push_entry(Entry::BakeMargins {
+                label: format!("{action} bake margins"),
+                subtool,
+                before,
+                after,
+            });
+            self.total_steps += 1;
+        }
+        Ok(BakeMarginPaint {
+            action: action.to_owned(),
+            touched,
+            painted,
+            erased,
+            vertices: positions.len(),
+        })
+    }
+
+    /// Remove every painted bake margin of the active subtool (vertices fall back to the
+    /// default margin). Undoable.
+    pub fn clear_bake_margins(&mut self) -> Result<BakeMarginPaint, String> {
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].bake_margins.clone();
+        let vertices = before.len();
+        let erased = before.iter().filter(|m| !m.is_nan()).count();
+        if !before.is_empty() {
+            self.subtools[subtool].bake_margins.clear();
+            self.push_entry(Entry::BakeMargins {
+                label: "clear bake margins".to_owned(),
+                subtool,
+                before,
+                after: Vec::new(),
+            });
+            self.total_steps += 1;
+        }
+        Ok(BakeMarginPaint {
+            action: "clear".to_owned(),
+            touched: 0,
+            painted: 0,
+            erased,
+            vertices,
+        })
+    }
+
+    /// Store an edited cage mesh (one position per low mesh vertex, mesh vertex order) for
+    /// the active subtool as one undo step. Undoable.
+    pub fn set_cage_mesh(
+        &mut self,
+        positions: Vec<[f32; 3]>,
+        label: &str,
+    ) -> Result<CageInfo, String> {
+        if positions.is_empty() {
+            return Err("a cage mesh needs at least one vertex".to_owned());
+        }
+        if positions.iter().any(|p| p.iter().any(|c| !c.is_finite())) {
+            return Err("the cage mesh has a non-finite vertex position".to_owned());
+        }
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].cage.clone();
+        if before == positions {
+            return Ok(self.cage_info());
+        }
+        self.subtools[subtool].cage = positions.clone();
+        self.push_entry(Entry::Cage {
+            label: label.to_owned(),
+            subtool,
+            before,
+            after: positions,
+        });
+        self.total_steps += 1;
+        Ok(self.cage_info())
+    }
+
+    /// Reset the cage mesh of the active subtool to the automatic offset shell (clears the
+    /// stored cage mesh). Undoable.
+    pub fn clear_cage_mesh(&mut self) -> Result<CageInfo, String> {
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].cage.clone();
+        if before.is_empty() {
+            return Ok(self.cage_info());
+        }
+        self.subtools[subtool].cage.clear();
+        self.push_entry(Entry::Cage {
+            label: "reset cage mesh".to_owned(),
+            subtool,
+            before,
+            after: Vec::new(),
+        });
+        self.total_steps += 1;
+        Ok(self.cage_info())
     }
 
     /// Manually painted seam segments of the active subtool (world space).

@@ -15,6 +15,7 @@
 //! pixel is a pure function of the volume and the options, so the maps are bit-identical for
 //! one thread and for many.
 
+use crate::imageio::{ExrCompression, ExrWriteOptions, MAX_EXR_TILE};
 use crate::threads;
 use crate::volume::{block_of, li, local_of, BCoord, Block, Volume, BAND};
 use glam::Vec3;
@@ -357,9 +358,19 @@ pub struct UvBakeOptions {
     pub ao_samples: u32,
     /// Half-angle of the AO sample cone in degrees (0 to 90; 90 is the full hemisphere).
     pub ao_cone_deg: f32,
-    /// Denoise passes over the AO map (0 to 4). Each pass is a 3 x 3 weighted average over
-    /// covered neighbours (centre 4, edges 2, corners 1); 0 leaves the raw trace.
+    /// Denoise passes over the AO map (0 to 4). 0 leaves the raw trace. Blur mode averages
+    /// over a 3 x 3 neighbourhood; bilateral mode uses a 5 x 5 range-weighted filter (v1.9.0).
     pub ao_denoise: u32,
+    /// AO denoise filter (v1.9.0): `Blur` is the v1.8.0 3 x 3 weighted average, `Bilateral`
+    /// is a 5 x 5 filter that keeps edges (default).
+    pub ao_denoise_mode: AoDenoiseMode,
+    /// EXR compression for float EXR outputs (v1.9.0); default none (v1.8.0 behaviour).
+    pub exr_compression: ExrCompression,
+    /// Optional square EXR tile edge for float EXR outputs (v1.9.0); default scanlines.
+    pub exr_tiles: Option<u32>,
+    /// Per-tile resolution overrides `(tile, resolution)` for multi-tile bakes (v1.9.0).
+    /// Tiles not listed use `res_for(map)`. Resolutions apply to every map of that tile.
+    pub tile_res: Vec<(u32, u32)>,
 }
 
 impl Default for UvBakeOptions {
@@ -388,9 +399,13 @@ impl Default for UvBakeOptions {
             thickness_max_voxels: 48.0,
             padding: 4,
             ao_cone: false,
-            ao_samples: 64,
+            ao_samples: DEFAULT_AO_SAMPLES,
             ao_cone_deg: 60.0,
             ao_denoise: 1,
+            ao_denoise_mode: AoDenoiseMode::Bilateral,
+            exr_compression: ExrCompression::None,
+            exr_tiles: None,
+            tile_res: Vec::new(),
         }
     }
 }
@@ -458,6 +473,7 @@ impl UvBakeOptions {
                     .to_owned(),
             );
         }
+        validate_exr_and_tiles(self.exr_compression, self.exr_tiles, &self.tile_res)?;
         if !(self.ao_wide_radius_voxels.is_finite() && self.ao_wide_radius_voxels > 0.0) {
             return Err("ao_wide_radius_voxels must be positive".to_owned());
         }
@@ -498,6 +514,54 @@ impl UvBakeOptions {
         }
         Ok(())
     }
+
+    /// Output resolution of one UDIM tile: its `tile_res` override when present, otherwise
+    /// the per-map / default resolution.
+    pub fn res_for_tile(&self, map: &str, tile: u32) -> u32 {
+        self.tile_res
+            .iter()
+            .find(|(t, _)| *t == tile)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| self.res_for(map))
+    }
+
+    /// EXR writer options for this bake.
+    pub fn exr_options(&self) -> ExrWriteOptions {
+        ExrWriteOptions {
+            compression: self.exr_compression,
+            tiles: self.exr_tiles,
+        }
+    }
+}
+
+fn validate_exr_and_tiles(
+    _compression: ExrCompression,
+    tiles: Option<u32>,
+    tile_res: &[(u32, u32)],
+) -> Result<(), String> {
+    if let Some(t) = tiles {
+        if !(1..=MAX_EXR_TILE).contains(&t) {
+            return Err(format!("EXR tile size {t} is outside 1..={MAX_EXR_TILE}"));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for &(tile, res) in tile_res {
+        if tile >= crate::uv::MAX_UDIM_TILES {
+            return Err(format!(
+                "per-tile resolution tile {tile} is outside 0..{}",
+                crate::uv::MAX_UDIM_TILES - 1
+            ));
+        }
+        if !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&res) {
+            return Err(format!(
+                "tile {tile} resolution {res} is outside {MIN_RESOLUTION}..={MAX_RESOLUTION}"
+            ));
+        }
+        if !seen.insert(tile) {
+            return Err(format!("tile {tile} has more than one resolution entry"));
+        }
+    }
+    Ok(())
 }
 
 /// Map names of a high-to-low cage bake, in output order.
@@ -510,8 +574,103 @@ pub const MIN_CAGE_MARGIN: f32 = -0.5;
 pub const MAX_CAGE_MARGIN: f32 = 0.5;
 /// Largest secondary ray tilt of the offset-shell cage projection, in degrees.
 pub const MAX_CAGE_CONE_DEG: f32 = 60.0;
+/// Default cone-traced AO samples per texel (v1.9.0). The measured quality gain from 64
+/// samples over 32 was small (AO mean 157.00 -> 158.00), so 32 is the default.
+pub const DEFAULT_AO_SAMPLES: u32 = 32;
+/// Named cone-traced AO quality presets: default (32), quality (64), high (128).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AoQualityPreset {
+    Default,
+    Quality,
+    High,
+}
 
-/// How a cage bake finds the high surface (v1.8.0).
+impl AoQualityPreset {
+    pub const ALL: [AoQualityPreset; 3] = [
+        AoQualityPreset::Default,
+        AoQualityPreset::Quality,
+        AoQualityPreset::High,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AoQualityPreset::Default => "default",
+            AoQualityPreset::Quality => "quality",
+            AoQualityPreset::High => "high",
+        }
+    }
+
+    /// Selector label with the sample count.
+    pub fn label(self) -> &'static str {
+        match self {
+            AoQualityPreset::Default => "Default (32)",
+            AoQualityPreset::Quality => "Quality (64)",
+            AoQualityPreset::High => "High (128)",
+        }
+    }
+
+    pub fn samples(self) -> u32 {
+        match self {
+            AoQualityPreset::Default => 32,
+            AoQualityPreset::Quality => 64,
+            AoQualityPreset::High => 128,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<AoQualityPreset> {
+        match s.to_ascii_lowercase().as_str() {
+            "default" | "32" => Some(AoQualityPreset::Default),
+            "quality" | "64" => Some(AoQualityPreset::Quality),
+            "high" | "128" => Some(AoQualityPreset::High),
+            _ => None,
+        }
+    }
+}
+
+/// AO denoise filter (v1.9.0).
+pub const AO_DENOISE_NAMES: [&str; 2] = ["blur", "bilateral"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AoDenoiseMode {
+    /// v1.8.0 3 x 3 weighted average (centre 4, edges 2, corners 1) over covered neighbours.
+    Blur,
+    /// 5 x 5 range-weighted bilateral filter over covered neighbours: spatial sigma 1.5 px,
+    /// range sigma 0.08 (AO units), so detail edges keep their contrast.
+    #[default]
+    Bilateral,
+}
+
+impl AoDenoiseMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            AoDenoiseMode::Blur => "blur",
+            AoDenoiseMode::Bilateral => "bilateral",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AoDenoiseMode::Blur => "Blur",
+            AoDenoiseMode::Bilateral => "Bilateral",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<AoDenoiseMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "blur" | "gaussian" => Some(AoDenoiseMode::Blur),
+            "bilateral" => Some(AoDenoiseMode::Bilateral),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AoDenoiseMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// How a cage bake finds the high surface (v1.8.0; `Mesh` added in v1.9.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CageMode {
     /// The v1.7.0 cage: one ray per texel from `point + normal * envelope` along `-normal`.
@@ -523,15 +682,21 @@ pub enum CageMode {
     /// `cone_deg` are cast from the outer shell inward, and the high hit nearest to the low
     /// point inside the shell wins.
     Offset,
+    /// Editable cage mesh (v1.9.0): rays start at the interpolated position of the edited
+    /// cage mesh (`CageBakeOptions::cage_mesh`), which the user can push, smooth, inflate,
+    /// deflate or reset to auto. Rays are cast inward like the offset shell; the high hit
+    /// nearest to the low point wins.
+    Mesh,
 }
 
 impl CageMode {
-    pub const NAMES: [&str; 2] = ["ray", "offset"];
+    pub const NAMES: [&str; 3] = ["ray", "offset", "mesh"];
 
     pub fn name(self) -> &'static str {
         match self {
             CageMode::Ray => "ray",
             CageMode::Offset => "offset",
+            CageMode::Mesh => "mesh",
         }
     }
 
@@ -540,6 +705,7 @@ impl CageMode {
         match self {
             CageMode::Ray => "Cage ray",
             CageMode::Offset => "Offset shell",
+            CageMode::Mesh => "Cage mesh",
         }
     }
 
@@ -547,6 +713,7 @@ impl CageMode {
         match s.to_ascii_lowercase().as_str() {
             "ray" | "cage" | "single" => Some(CageMode::Ray),
             "offset" | "shell" | "offset-shell" => Some(CageMode::Offset),
+            "mesh" | "cage-mesh" | "editable" => Some(CageMode::Mesh),
             _ => None,
         }
     }
@@ -586,13 +753,21 @@ pub struct CageBakeOptions {
     pub padding: u32,
     /// Selective bake: AO and curvature only change texels inside the lasso selection.
     pub select_only: bool,
-    /// Cage projection mode (v1.8.0): `Ray` keeps the v1.7.0 single ray; `Offset` uses the
-    /// offset shell.
+    /// Cage projection mode: `Ray` keeps the v1.7.0 single ray; `Offset` uses the offset
+    /// shell; `Mesh` uses the editable cage mesh (v1.9.0).
     pub mode: CageMode,
-    /// Per-vertex bake margin in world units (-0.5 to 0.5): each low vertex of the offset
-    /// shell is pushed by `envelope + margin` along its normal. Positive moves the shell
-    /// outward, negative pulls it inside the low surface. Ignored by `CageMode::Ray`.
+    /// Fallback per-vertex bake margin in world units (-0.5 to 0.5), used by vertices with no
+    /// painted margin: each low vertex of the offset shell is pushed by
+    /// `envelope + margin` along its normal. Positive moves the shell outward, negative pulls
+    /// it inside the low surface. Offset shell only.
     pub margin: f32,
+    /// Painted per-vertex bake margins (v1.9.0), one value per low mesh vertex; `NaN` means
+    /// "not painted" and uses `margin`. Clamped to `MIN_CAGE_MARGIN..=MAX_CAGE_MARGIN`.
+    /// Interpolated per texel for both the offset-shell bounds and the cone rays.
+    pub vertex_margin: Option<Vec<f32>>,
+    /// Edited cage mesh positions (v1.9.0), one per low mesh vertex; used by
+    /// `CageMode::Mesh`. `None` uses the auto offset shell.
+    pub cage_mesh: Option<Vec<[f32; 3]>>,
     /// Number of rays cast from each outer-shell point (1 to 9: one centre ray plus
     /// `rays - 1` tilted rays). Ignored by `CageMode::Ray`.
     pub rays: u32,
@@ -607,6 +782,14 @@ pub struct CageBakeOptions {
     pub ao_cone_deg: f32,
     /// Denoise passes over the AO map (0 to 4).
     pub ao_denoise: u32,
+    /// AO denoise filter (v1.9.0); default `Bilateral`.
+    pub ao_denoise_mode: AoDenoiseMode,
+    /// EXR compression for float EXR outputs (v1.9.0).
+    pub exr_compression: ExrCompression,
+    /// Optional square EXR tile edge for float EXR outputs (v1.9.0).
+    pub exr_tiles: Option<u32>,
+    /// Per-tile resolution overrides `(tile, resolution)` (v1.9.0).
+    pub tile_res: Vec<(u32, u32)>,
 }
 
 impl Default for CageBakeOptions {
@@ -630,9 +813,15 @@ impl Default for CageBakeOptions {
             rays: 5,
             cone_deg: 20.0,
             ao_cone: false,
-            ao_samples: 64,
+            ao_samples: DEFAULT_AO_SAMPLES,
             ao_cone_deg: 60.0,
             ao_denoise: 1,
+            ao_denoise_mode: AoDenoiseMode::Bilateral,
+            exr_compression: ExrCompression::None,
+            exr_tiles: None,
+            tile_res: Vec::new(),
+            vertex_margin: None,
+            cage_mesh: None,
         }
     }
 }
@@ -690,6 +879,7 @@ impl CageBakeOptions {
                 "no maps selected: enable at least one of normal, ao, curvature".to_owned(),
             );
         }
+        validate_exr_and_tiles(self.exr_compression, self.exr_tiles, &self.tile_res)?;
         if !(1..=64).contains(&self.ao_directions) {
             return Err("ao_directions must be in 1..=64".to_owned());
         }
@@ -730,7 +920,46 @@ impl CageBakeOptions {
         if self.ao_denoise > 4 {
             return Err("ao_denoise must be in 0..=4 passes".to_owned());
         }
+        if let Some(margins) = &self.vertex_margin {
+            for (i, &m) in margins.iter().enumerate() {
+                if !m.is_nan()
+                    && !(m.is_finite() && (MIN_CAGE_MARGIN..=MAX_CAGE_MARGIN).contains(&m))
+                {
+                    return Err(format!(
+                        "painted bake margin of vertex {i} ({m:.3}) is outside {MIN_CAGE_MARGIN}..={MAX_CAGE_MARGIN}"
+                    ));
+                }
+            }
+        }
+        if let Some(cage) = &self.cage_mesh {
+            if cage.iter().any(|p| p.iter().any(|c| !c.is_finite())) {
+                return Err("cage mesh has a non-finite vertex position".to_owned());
+            }
+        }
+        if self.mode == CageMode::Mesh && self.cage_mesh.is_none() {
+            return Err(
+                "cage mode mesh needs a cage mesh: edit or reset the cage mesh, or use offset shell"
+                    .to_owned(),
+            );
+        }
         Ok(())
+    }
+
+    /// Output resolution of one UDIM tile (see [`UvBakeOptions::res_for_tile`]).
+    pub fn res_for_tile(&self, map: &str, tile: u32) -> u32 {
+        self.tile_res
+            .iter()
+            .find(|(t, _)| *t == tile)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| self.res_for(map))
+    }
+
+    /// EXR writer options for this bake.
+    pub fn exr_options(&self) -> ExrWriteOptions {
+        ExrWriteOptions {
+            compression: self.exr_compression,
+            tiles: self.exr_tiles,
+        }
     }
 }
 

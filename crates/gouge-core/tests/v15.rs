@@ -96,7 +96,7 @@ fn v15_hard_surface_brush_names_and_kinds() {
         assert_eq!(BrushKind::parse(name), Some(kind), "parse {name}");
         assert!(BrushKind::ALL.contains(&kind));
     }
-    assert_eq!(fileio::FORMAT_VERSION, 11);
+    assert_eq!(fileio::FORMAT_VERSION, 12);
 }
 
 #[test]

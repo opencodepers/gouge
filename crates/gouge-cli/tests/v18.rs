@@ -987,5 +987,5 @@ fn v18_batch_uv_pack_pick_offset_orbit_cli() {
         "tile 1002 UVs are offset into the UDIM grid: {max_coord}"
     );
     let info = run_json(&["info", bdoc.to_str().unwrap(), "--json"]);
-    assert_eq!(info["format_version"], 11, "{info}");
+    assert_eq!(info["format_version"], 12, "{info}");
 }

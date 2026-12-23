@@ -24,6 +24,7 @@ fn island(index: usize, triangles: usize, bbox: [f32; 4], uv_area: f32) -> UvIsl
         angle_distortion: 0.0,
         texel_density: 100.0,
         fallback: false,
+        tiles: vec![0],
         tile: 0,
     }
 }
@@ -207,6 +208,7 @@ fn repack_packs_every_tile_into_the_unit_square() {
     let opts = UvPackOptions {
         margin_px: 4.0,
         rotate_to_fit: true,
+        cross_tile: false,
     };
     let stats = repack_uv(&mesh, &mut uv, &opts).unwrap();
     assert_eq!(stats.tiles, vec![0, 1]);
@@ -244,6 +246,7 @@ fn repack_packs_every_tile_into_the_unit_square() {
     let opts2 = UvPackOptions {
         margin_px: 0.0,
         rotate_to_fit: false,
+        cross_tile: false,
     };
     let stats2 = repack_uv(&mesh, &mut uv, &opts2).unwrap();
     assert!(!stats2.rotate_to_fit);
@@ -256,6 +259,7 @@ fn repack_packs_every_tile_into_the_unit_square() {
     let bad = UvPackOptions {
         margin_px: 99.0,
         rotate_to_fit: true,
+        cross_tile: false,
     };
     assert!(repack_uv(&mesh, &mut uv, &bad).is_err());
     let empty = Mesh::default();

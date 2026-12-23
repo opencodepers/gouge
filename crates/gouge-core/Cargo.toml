@@ -11,6 +11,7 @@ description = "Headless sparse-voxel sculpt engine for Gouge: volume, brushes, h
 workspace = true
 
 [dependencies]
+flate2.workspace = true
 glam.workspace = true
 png.workspace = true
 serde.workspace = true

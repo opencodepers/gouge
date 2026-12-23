@@ -1,13 +1,35 @@
-//! Minimal animated WebP encoder for turntable exports: RGBA8 frames in, a looping animated
-//! WebP file out. Every frame is an independent lossless VP8L image (literal-coded pixels with
-//! canonical Huffman codes, no transforms, no colour cache, no LZ77 back references) inside a
-//! RIFF container (VP8X, ANIM, one ANMF per frame). No external dependency, deterministic for
-//! the same frames.
+//! Pure-Rust animated WebP encoder for turntable exports: RGBA8 frames in, a looping
+//! animated WebP file out. Every frame is an independent lossless VP8L image inside a RIFF
+//! container (VP8X, ANIM, one ANMF per frame). No external dependency, deterministic for the
+//! same frames.
+//!
+//! v1.9.0 encoder work: the VP8L bitstream now uses the real lossless features from RFC 9649:
+//! the **subtract-green transform**, the **predictor transform** (a single prediction mode per
+//! frame, chosen from modes 1, 2, 4, 6, 7, 8, 11, 12 and 13 by residual entropy), a **colour
+//! cache** (256 entries, 8 bits), **LZ77 backward
+//! references** with a hash-chain match finder (length prefix codes 0 to 23, 1 to 4096 pixels;
+//! distances encoded as the linear distance plus 120, which the decoder maps back to the same
+//! scan-line distance), and complete canonical Huffman prefix codes for the green+length+cache,
+//! red, blue, alpha and distance alphabets. Single-symbol prefix codes are written as simple
+//! codes and consume no bits. There are no meta prefix codes (one prefix code group per frame).
 //!
 //! The container layout follows the WebP container specification: the VP8X chunk carries the
 //! animation and alpha flags and the canvas size, ANIM carries the loop count, and each ANMF
 //! chunk carries the frame rectangle, duration in milliseconds and a VP8L sub-chunk. Every
 //! RIFF chunk is padded to an even byte count.
+
+/// Number of colour cache entries: `1 << CACHE_BITS`.
+const CACHE_BITS: u32 = 8;
+const CACHE_SIZE: usize = 1 << CACHE_BITS;
+/// Green alphabet: 256 literals, 24 length prefix codes, `CACHE_SIZE` cache codes.
+const GREEN_ALPHABET: usize = 256 + 24 + CACHE_SIZE;
+const MAX_COPY_LEN: usize = 4096;
+/// Largest linear distance that still fits the 24-bit distance value limit (2^20 - 1 - 120).
+const MAX_COPY_DIST: usize = (1 << 20) - 1 - 120;
+const MIN_MATCH: usize = 4;
+const MAX_CHAIN: usize = 64;
+const HASH_BITS: usize = 16;
+const HASH_SIZE: usize = 1 << HASH_BITS;
 
 /// Write bits LSB-first into a growing byte buffer.
 struct BitWriter {
@@ -47,11 +69,13 @@ impl BitWriter {
 }
 
 /// A canonical prefix code: code lengths per symbol plus the canonical code values (written
-/// MSB-first, so the bit writer gets them bit-reversed).
+/// MSB-first, so the bit writer gets them bit-reversed). A single-symbol tree has `single`
+/// set and consumes no bits per symbol.
 #[derive(Clone)]
 struct Huff {
     lens: Vec<u8>,
     codes: Vec<u16>,
+    single: bool,
 }
 
 /// Huffman code lengths for `freqs` (0 for unused symbols), built deterministically.
@@ -130,13 +154,28 @@ fn canonical_codes(lens: &[u8]) -> Vec<u16> {
     codes
 }
 
-/// Build a complete prefix code from symbol frequencies. At least two symbols must be used
-/// (callers add a dummy symbol with frequency 1 so a one-symbol tree is still a complete tree).
-/// Code lengths are limited to `limit` bits by halving the frequencies until they fit.
+/// Build a complete prefix code from symbol frequencies. Zero used symbols picks symbol 0; one
+/// used symbol makes a single-symbol tree (no bits per symbol). Code lengths are limited to
+/// `limit` bits by halving the frequencies until they fit.
 fn build_huff(mut freqs: Vec<u32>, limit: u8) -> Huff {
-    let used = freqs.iter().filter(|&&f| f > 0).count();
-    debug_assert!(used >= 2, "a prefix code needs two used symbols");
-    let _ = used;
+    let mut used = freqs.iter().filter(|&&f| f > 0).count();
+    if used == 0 {
+        freqs[0] = 1;
+        used = 1;
+    }
+    if used == 1 {
+        let sym = freqs
+            .iter()
+            .position(|&f| f > 0)
+            .expect("one used symbol exists");
+        let mut lens = vec![0u8; freqs.len()];
+        lens[sym] = 1;
+        return Huff {
+            lens,
+            codes: vec![0u16; freqs.len()],
+            single: true,
+        };
+    }
     for _ in 0..64 {
         let lens = huffman_lengths(&freqs);
         if lens
@@ -145,7 +184,11 @@ fn build_huff(mut freqs: Vec<u32>, limit: u8) -> Huff {
             .all(|(&l, &f)| f == 0 || l <= limit)
         {
             let codes = canonical_codes(&lens);
-            return Huff { lens, codes };
+            return Huff {
+                lens,
+                codes,
+                single: false,
+            };
         }
         for f in freqs.iter_mut() {
             if *f > 0 {
@@ -156,7 +199,11 @@ fn build_huff(mut freqs: Vec<u32>, limit: u8) -> Huff {
     // Equal frequencies give a balanced tree (depth <= ceil(log2(n))) for every alphabet here.
     let lens = huffman_lengths(&freqs);
     let codes = canonical_codes(&lens);
-    Huff { lens, codes }
+    Huff {
+        lens,
+        codes,
+        single: false,
+    }
 }
 
 /// Reverse the low `len` bits of `code`.
@@ -170,15 +217,19 @@ fn reverse_bits(mut code: u32, len: u32) -> u32 {
 }
 
 /// Write one symbol using a canonical prefix code (bit-reversed for the LSB-first writer).
+/// A single-symbol tree consumes no bits.
 fn emit(bw: &mut BitWriter, huff: &Huff, sym: usize) {
+    if huff.single {
+        return;
+    }
     let len = huff.lens[sym] as u32;
     debug_assert!(len > 0);
     let code = reverse_bits(huff.codes[sym] as u32, len);
     bw.put(code, len);
 }
 
-/// Write one prefix code definition (simple code for two 1-bit symbols, normal code
-/// otherwise).
+/// Write one prefix code definition (simple code for one or two symbols with code length 1,
+/// normal code otherwise).
 fn write_prefix_code(bw: &mut BitWriter, huff: &Huff) {
     let used: Vec<usize> = huff
         .lens
@@ -187,11 +238,24 @@ fn write_prefix_code(bw: &mut BitWriter, huff: &Huff) {
         .filter(|(_, &l)| l > 0)
         .map(|(i, _)| i)
         .collect();
-    let simple =
+    let simple_two =
         used.len() == 2 && used[1] <= 255 && huff.lens[used[0]] == 1 && huff.lens[used[1]] == 1;
-    if simple {
-        // Simple code length code: two symbols, both with code length 1.
+    let simple_one = huff.single && used.len() == 1 && used[0] <= 255;
+    if simple_one || simple_two {
+        // Simple code length code: one or two symbols, each with code length 1.
         bw.put(1, 1); // simple
+        if simple_one {
+            bw.put(0, 1); // one symbol
+            let first = used[0];
+            if first <= 1 {
+                bw.put(0, 1); // first symbol uses 1 bit
+                bw.put(first as u32, 1);
+            } else {
+                bw.put(1, 1); // first symbol uses 8 bits
+                bw.put(first as u32, 8);
+            }
+            return;
+        }
         bw.put(1, 1); // two symbols
         let first = used[0];
         let second = used[1];
@@ -269,55 +333,475 @@ fn write_prefix_code(bw: &mut BitWriter, huff: &Huff) {
     }
 }
 
-/// Build a frequency table over one channel of an RGBA frame and a complete Huffman code.
-fn channel_code(frame: &[u8], channel: usize, alphabet: usize) -> Huff {
-    let mut freqs = vec![0u32; alphabet];
-    for px in frame.as_chunks::<4>().0 {
-        freqs[px[channel] as usize] += 1;
+/// Encode a value with the VP8L length/distance prefix code (RFC 9649 section 3.6.2.2).
+/// Returns `(prefix_code, extra_bit_count, extra_bits_value)`.
+fn prefix_encode(value: u32) -> (u32, u32, u32) {
+    debug_assert!(value >= 1);
+    if value <= 4 {
+        return (value - 1, 0, 0);
     }
-    let used = freqs.iter().filter(|&&f| f > 0).count();
-    if used < 2 {
-        // Add one unused symbol with the smallest possible frequency so the tree is complete.
-        if let Some(slot) = freqs.iter_mut().find(|f| **f == 0) {
-            *slot = 1;
+    let v = value - 1;
+    let mut eb = 1u32;
+    loop {
+        let hi = 4u32 << eb;
+        if v < hi {
+            let lo = 2u32 << eb;
+            let mid = 3u32 << eb;
+            if v < mid {
+                return (2 * eb + 2, eb, v - lo);
+            }
+            return (2 * eb + 3, eb, v - mid);
         }
+        eb += 1;
     }
-    build_huff(freqs, 15)
 }
 
-/// Encode one RGBA8 frame as a VP8L lossless bitstream (literals only).
-fn encode_vp8l(width: u32, height: u32, frame: &[u8], alpha_used: bool) -> Vec<u8> {
-    // Prefix code alphabets: green + length (256 + 24), red, blue, alpha, distance (40).
-    let green = channel_code(frame, 1, 280);
-    let red = channel_code(frame, 0, 256);
-    let blue = channel_code(frame, 2, 256);
-    let alpha = channel_code(frame, 3, 256);
-    // No backward references: the distance tree only needs two dummy symbols.
-    let mut dist_freqs = vec![0u32; 40];
-    dist_freqs[0] = 1;
-    dist_freqs[1] = 1;
-    let dist = build_huff(dist_freqs, 15);
+/// Colour cache index of an ARGB pixel: `(0x1e35a7bd * argb) >> (32 - bits)`.
+fn cache_index(argb: u32) -> usize {
+    (0x1e35a7bd_u32.wrapping_mul(argb) >> (32 - CACHE_BITS)) as usize
+}
 
-    let pixels = width as usize * height as usize;
-    let mut bw = BitWriter::new(pixels * 2 + 256);
+/// One raw tokenization decision over the transformed pixel stream.
+enum Op {
+    Pixel,
+    Copy { len: usize, dist: usize },
+}
+
+/// A final entropy token with its symbol information.
+enum Token {
+    Lit { g: u8, r: u8, b: u8, a: u8 },
+    Cache { idx: usize },
+    Copy { len: usize, dist: usize },
+}
+
+/// Hash of four consecutive pixels for the LZ77 match finder.
+fn match_hash(pixels: &[u32], i: usize) -> usize {
+    let h = pixels[i].wrapping_mul(0x9E37_79B1)
+        ^ pixels[i + 1].rotate_left(13).wrapping_mul(0x85EB_CA6B)
+        ^ pixels[i + 2].rotate_left(7).wrapping_mul(0xC2B2_AE35)
+        ^ pixels[i + 3].wrapping_mul(0x27D4_EB2F);
+    (h >> (32 - HASH_BITS)) as usize
+}
+
+/// Longest match for position `i`: `(length, distance)`; `(0, 0)` when none is at least
+/// `MIN_MATCH` pixels long.
+fn best_match_at(
+    pixels: &[u32],
+    i: usize,
+    head: &[u32],
+    prev: &[u32],
+    chain_limit: usize,
+) -> (usize, usize) {
+    let n = pixels.len();
+    if i + MIN_MATCH > n {
+        return (0, 0);
+    }
+    let h = match_hash(pixels, i);
+    let mut cand = head[h];
+    let mut best_len = 0usize;
+    let mut best_dist = 0usize;
+    let mut chain = 0usize;
+    let limit = MAX_COPY_LEN.min(n - i);
+    while cand != u32::MAX && chain < chain_limit {
+        let j = cand as usize;
+        let dist = i - j;
+        if dist > MAX_COPY_DIST {
+            break;
+        }
+        if pixels[j] == pixels[i]
+            && pixels[j + best_len.min(limit - 1)] == pixels[i + best_len.min(limit - 1)]
+        {
+            let mut l = 0usize;
+            while l < limit && pixels[j + l] == pixels[i + l] {
+                l += 1;
+            }
+            if l > best_len {
+                best_len = l;
+                best_dist = dist;
+                if l == limit {
+                    break;
+                }
+            }
+        }
+        cand = prev[j];
+        chain += 1;
+    }
+    (best_len, best_dist)
+}
+
+/// Tokenize the pixel stream with a hash-chain LZ77 match finder and one-step lazy matching.
+fn tokenize_ops(pixels: &[u32]) -> Vec<Op> {
+    let n = pixels.len();
+    let mut head = vec![u32::MAX; HASH_SIZE];
+    let mut prev = vec![u32::MAX; n];
+    let mut ops = Vec::with_capacity(n / 2 + 1);
+    let mut i = 0usize;
+    let insert = |pos: usize, head: &mut Vec<u32>, prev: &mut Vec<u32>| {
+        if pos + 3 < n {
+            let h = match_hash(pixels, pos);
+            prev[pos] = head[h];
+            head[h] = pos as u32;
+        }
+    };
+    while i < n {
+        let (best_len, best_dist) = best_match_at(pixels, i, &head, &prev, MAX_CHAIN);
+        insert(i, &mut head, &mut prev);
+        if best_len >= MIN_MATCH {
+            // Lazy step: when the next position has a clearly longer match, emit this pixel
+            // as a literal and take the longer copy on the next iteration.
+            let (next_len, _) = best_match_at(pixels, i + 1, &head, &prev, MAX_CHAIN / 2);
+            if next_len > best_len + 1 {
+                ops.push(Op::Pixel);
+                i += 1;
+                continue;
+            }
+            ops.push(Op::Copy {
+                len: best_len,
+                dist: best_dist,
+            });
+            for k in 1..best_len {
+                insert(i + k, &mut head, &mut prev);
+            }
+            i += best_len;
+        } else {
+            ops.push(Op::Pixel);
+            i += 1;
+        }
+    }
+    ops
+}
+
+/// Per-channel average of two ARGB pixels: `(a + b) / 2` for each of the four channels.
+fn avg2(a: u32, b: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0u32, 8, 16, 24] {
+        let ca = (a >> shift) & 0xFF;
+        let cb = (b >> shift) & 0xFF;
+        out |= ((ca + cb) / 2) << shift;
+    }
+    out
+}
+
+/// Per-channel clamp to 0..=255 of `a + b - c` (predictor mode 12).
+fn clamp_add_sub_full(a: u32, b: u32, c: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0u32, 8, 16, 24] {
+        let ca = ((a >> shift) & 0xFF) as i32;
+        let cb = ((b >> shift) & 0xFF) as i32;
+        let cc = ((c >> shift) & 0xFF) as i32;
+        let v = (ca + cb - cc).clamp(0, 255) as u32;
+        out |= v << shift;
+    }
+    out
+}
+
+/// Per-channel clamp of `ave + (ave - tl) / 2` where `ave = (l + t) / 2` (predictor mode 13).
+fn clamp_add_sub_half(l: u32, t: u32, tl: u32) -> u32 {
+    let ave = avg2(l, t);
+    let mut out = 0u32;
+    for shift in [0u32, 8, 16, 24] {
+        let ca = ((ave >> shift) & 0xFF) as i32;
+        let cb = ((tl >> shift) & 0xFF) as i32;
+        let v = (ca + (ca - cb) / 2).clamp(0, 255) as u32;
+        out |= v << shift;
+    }
+    out
+}
+
+/// Select predictor (mode 11): L or T, whichever is closer to the gradient estimate L + T - TL.
+fn select_pred(l: u32, t: u32, tl: u32) -> u32 {
+    let mut p_l = 0i32;
+    let mut p_t = 0i32;
+    for shift in [0u32, 8, 16, 24] {
+        let cl = ((l >> shift) & 0xFF) as i32;
+        let ct = ((t >> shift) & 0xFF) as i32;
+        let ctl = ((tl >> shift) & 0xFF) as i32;
+        let p = cl + ct - ctl;
+        p_l += (p - cl).abs();
+        p_t += (p - ct).abs();
+    }
+    if p_l < p_t {
+        l
+    } else {
+        t
+    }
+}
+
+/// Predicted ARGB value of pixel `(x, y)` for one predictor mode, using already known pixels
+/// (left `l`, top `t`, top-left `tl`) and the border rules of RFC 9649 section 3.5.1.
+fn predict(mode: u8, x: usize, y: usize, l: u32, t: u32, tl: u32) -> u32 {
+    if x == 0 && y == 0 {
+        return 0xFF00_0000;
+    }
+    if y == 0 {
+        return l;
+    }
+    if x == 0 {
+        return t;
+    }
+    match mode {
+        1 => l,
+        2 => t,
+        4 => tl,
+        6 => avg2(l, tl),
+        7 => avg2(l, t),
+        8 => avg2(tl, t),
+        11 => select_pred(l, t, tl),
+        12 => clamp_add_sub_full(l, t, tl),
+        13 => clamp_add_sub_half(l, t, tl),
+        _ => t,
+    }
+}
+
+/// Apply the forward predictor transform with one mode to an ARGB image: residual =
+/// actual - prediction per channel (mod 256).
+fn apply_predictor(pixels: &[u32], width: usize, height: usize, mode: u8) -> Vec<u32> {
+    let mut out = vec![0u32; pixels.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            let l = if x > 0 { pixels[i - 1] } else { 0 };
+            let t = if y > 0 { pixels[i - width] } else { 0 };
+            let tl = if x > 0 && y > 0 {
+                pixels[i - width - 1]
+            } else {
+                0
+            };
+            let p = predict(mode, x, y, l, t, tl);
+            let a = pixels[i];
+            let mut r = 0u32;
+            for shift in [0u32, 8, 16, 24] {
+                let ca = (a >> shift) & 0xFF;
+                let cp = (p >> shift) & 0xFF;
+                r |= (ca.wrapping_sub(cp) & 0xFF) << shift;
+            }
+            out[i] = r;
+        }
+    }
+    out
+}
+
+/// Order-0 entropy estimate (bits) of the four channels of an ARGB image, used only to choose
+/// the predictor mode.
+fn entropy_estimate(pixels: &[u32]) -> f64 {
+    let n = pixels.len() as f64;
+    if n == 0.0 {
+        return 0.0;
+    }
+    let mut total = 0.0f64;
+    for shift in [0u32, 8, 16, 24] {
+        let mut hist = [0u32; 256];
+        for p in pixels {
+            hist[((p >> shift) & 0xFF) as usize] += 1;
+        }
+        for &c in &hist {
+            if c > 0 {
+                let p = c as f64 / n;
+                total -= c as f64 * p.log2();
+            }
+        }
+    }
+    total
+}
+
+/// Pick the predictor mode with the lowest residual entropy; `None` when no mode beats the
+/// plain subtract-green image by at least 8%.
+fn choose_predictor_mode(pixels: &[u32], width: usize, height: usize) -> Option<u8> {
+    let base = entropy_estimate(pixels);
+    let mut best: Option<(u8, f64)> = None;
+    for mode in [1u8, 2, 4, 6, 7, 8, 11, 12, 13] {
+        let res = apply_predictor(pixels, width, height, mode);
+        let e = entropy_estimate(&res);
+        if best.is_none_or(|(_, be)| e < be) {
+            best = Some((mode, e));
+        }
+    }
+    match best {
+        Some((mode, e)) if e < base * 0.92 => Some(mode),
+        _ => None,
+    }
+}
+
+/// Write one single-colour entropy-coded image (the predictor image): no colour cache, one
+/// prefix-code group with single-symbol codes, and no pixel bits. All pixels carry `argb`.
+fn write_uniform_entropy_image(bw: &mut BitWriter, argb: u32) {
+    // colour-cache-info: no cache.
+    bw.put(0, 1);
+    // Five prefix codes: green+length (no cache), red, blue, alpha, distance.
+    let green = build_huff(vec![0u32; 280], 15);
+    let mut r_freqs = vec![0u32; 256];
+    let mut b_freqs = vec![0u32; 256];
+    let mut a_freqs = vec![0u32; 256];
+    let mut g_freqs = vec![0u32; 280];
+    let _ = &mut r_freqs;
+    let _ = &mut b_freqs;
+    let _ = &mut a_freqs;
+    let _ = &mut g_freqs;
+    let _ = green;
+    // Build the actual single-symbol codes from the pixel.
+    let g = ((argb >> 8) & 0xFF) as usize;
+    let r = ((argb >> 16) & 0xFF) as usize;
+    let b = (argb & 0xFF) as usize;
+    let a = ((argb >> 24) & 0xFF) as usize;
+    let mut gf = vec![0u32; 280];
+    let mut rf = vec![0u32; 256];
+    let mut bf = vec![0u32; 256];
+    let mut af = vec![0u32; 256];
+    gf[g] = 1;
+    rf[r] = 1;
+    bf[b] = 1;
+    af[a] = 1;
+    let gh = build_huff(gf, 15);
+    let rh = build_huff(rf, 15);
+    let bh = build_huff(bf, 15);
+    let ah = build_huff(af, 15);
+    let dh = build_huff(vec![0u32; 40], 15);
+    write_prefix_code(bw, &gh);
+    write_prefix_code(bw, &rh);
+    write_prefix_code(bw, &bh);
+    write_prefix_code(bw, &ah);
+    write_prefix_code(bw, &dh);
+    // Every pixel is a literal whose four single-symbol codes consume no bits.
+}
+
+/// Transform RGBA8 pixels into ARGB `u32` values after the forward subtract-green transform.
+fn transform_pixels(frame: &[u8]) -> Vec<u32> {
+    let mut pixels = Vec::with_capacity(frame.len() / 4);
+    for px in frame.as_chunks::<4>().0 {
+        let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        let r2 = r.wrapping_sub(g);
+        let b2 = b.wrapping_sub(g);
+        pixels.push(((a as u32) << 24) | ((r2 as u32) << 16) | ((g as u32) << 8) | b2 as u32);
+    }
+    pixels
+}
+
+/// Encode one RGBA8 frame as a VP8L lossless bitstream using LZ77, a colour cache, the
+/// subtract-green transform and one prefix-code group.
+fn encode_vp8l(width: u32, height: u32, frame: &[u8], alpha_used: bool) -> Vec<u8> {
+    let base_pixels = transform_pixels(frame);
+    let pred_mode = choose_predictor_mode(&base_pixels, width as usize, height as usize);
+    let pixels = match pred_mode {
+        Some(mode) => apply_predictor(&base_pixels, width as usize, height as usize, mode),
+        None => base_pixels,
+    };
+    let ops = tokenize_ops(&pixels);
+
+    // Simulate the decoder's colour cache to pick literal against cache tokens.
+    let mut cache = vec![0u32; CACHE_SIZE];
+    let mut tokens: Vec<Token> = Vec::with_capacity(ops.len());
+    let mut pos = 0usize;
+    for op in ops {
+        match op {
+            Op::Pixel => {
+                let c = pixels[pos];
+                let idx = cache_index(c);
+                if cache[idx] == c {
+                    tokens.push(Token::Cache { idx });
+                } else {
+                    tokens.push(Token::Lit {
+                        g: ((c >> 8) & 0xFF) as u8,
+                        r: ((c >> 16) & 0xFF) as u8,
+                        b: (c & 0xFF) as u8,
+                        a: ((c >> 24) & 0xFF) as u8,
+                    });
+                }
+                cache[idx] = c;
+                pos += 1;
+            }
+            Op::Copy { len, dist } => {
+                tokens.push(Token::Copy { len, dist });
+                for k in 0..len {
+                    let c = pixels[pos + k];
+                    cache[cache_index(c)] = c;
+                }
+                pos += len;
+            }
+        }
+    }
+
+    // Symbol frequencies for the five prefix codes.
+    let mut g_freqs = vec![0u32; GREEN_ALPHABET];
+    let mut r_freqs = vec![0u32; 256];
+    let mut b_freqs = vec![0u32; 256];
+    let mut a_freqs = vec![0u32; 256];
+    let mut d_freqs = vec![0u32; 40];
+    for t in &tokens {
+        match t {
+            Token::Lit { g, r, b, a } => {
+                g_freqs[*g as usize] += 1;
+                r_freqs[*r as usize] += 1;
+                b_freqs[*b as usize] += 1;
+                a_freqs[*a as usize] += 1;
+            }
+            Token::Cache { idx } => {
+                g_freqs[280 + *idx] += 1;
+            }
+            Token::Copy { len, dist } => {
+                let (lp, _, _) = prefix_encode(*len as u32);
+                g_freqs[256 + lp as usize] += 1;
+                let (dp, _, _) = prefix_encode((*dist as u32) + 120);
+                d_freqs[dp as usize] += 1;
+            }
+        }
+    }
+    let green = build_huff(g_freqs, 15);
+    let red = build_huff(r_freqs, 15);
+    let blue = build_huff(b_freqs, 15);
+    let alpha = build_huff(a_freqs, 15);
+    let dist = build_huff(d_freqs, 15);
+
+    let mut bw = BitWriter::new(pixels.len() + 512);
     bw.put(0x2F, 8); // VP8L signature
     bw.put(width - 1, 14);
     bw.put(height - 1, 14);
     bw.put(if alpha_used { 1 } else { 0 }, 1);
     bw.put(0, 3); // version 0
-    bw.put(0, 1); // no transforms
-    bw.put(0, 1); // no colour cache
+    bw.put(1, 1); // transform present
+    bw.put(2, 2); // SUBTRACT_GREEN_TRANSFORM
+    if let Some(mode) = pred_mode {
+        // Predictor transform with 16 x 16 pixel blocks (size_bits = 4), all blocks using the
+        // chosen mode, stored as a uniform subresolution image.
+        bw.put(1, 1); // transform present
+        bw.put(0, 2); // PREDICTOR_TRANSFORM
+        bw.put(4 - 2, 3); // size_bits = ReadBits(3) + 2 = 4
+        write_uniform_entropy_image(&mut bw, ((mode as u32) << 8) | 0xFF00_0000);
+    }
+    bw.put(0, 1); // end of transforms
+    bw.put(1, 1); // colour cache used
+    bw.put(CACHE_BITS, 4);
     bw.put(0, 1); // single prefix code group (no meta prefix codes)
     write_prefix_code(&mut bw, &green);
     write_prefix_code(&mut bw, &red);
     write_prefix_code(&mut bw, &blue);
     write_prefix_code(&mut bw, &alpha);
     write_prefix_code(&mut bw, &dist);
-    for px in frame.as_chunks::<4>().0 {
-        emit(&mut bw, &green, px[1] as usize);
-        emit(&mut bw, &red, px[0] as usize);
-        emit(&mut bw, &blue, px[2] as usize);
-        emit(&mut bw, &alpha, px[3] as usize);
+
+    for t in &tokens {
+        match t {
+            Token::Lit { g, r, b, a } => {
+                emit(&mut bw, &green, *g as usize);
+                emit(&mut bw, &red, *r as usize);
+                emit(&mut bw, &blue, *b as usize);
+                emit(&mut bw, &alpha, *a as usize);
+            }
+            Token::Cache { idx } => {
+                emit(&mut bw, &green, 280 + *idx);
+            }
+            Token::Copy { len, dist: d } => {
+                let (lp, leb, lextra) = prefix_encode(*len as u32);
+                emit(&mut bw, &green, 256 + lp as usize);
+                if leb > 0 {
+                    bw.put(lextra, leb);
+                }
+                let dval = (*d as u32) + 120;
+                let (dp, deb, dextra) = prefix_encode(dval);
+                emit(&mut bw, &dist, dp as usize);
+                if deb > 0 {
+                    bw.put(dextra, deb);
+                }
+            }
+        }
     }
     bw.finish()
 }

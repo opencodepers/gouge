@@ -497,7 +497,7 @@ fn mcp_subcommand_speaks_json_rpc_over_stdio() {
             .unwrap_or_else(|| panic!("missing id {id}"))
     };
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "gouge");
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 94);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 104);
     let created = by_id(3)["result"]["content"][0]["text"].as_str().unwrap();
     let created: Value = serde_json::from_str(created).unwrap();
     assert_eq!(created["resolution"], 20.0);
@@ -1958,7 +1958,7 @@ fn v11_symmetry_lazy_and_format_v6() {
         "4",
     ]);
     let i = info(&a);
-    assert_eq!(i["format_version"], 11);
+    assert_eq!(i["format_version"], 12);
     assert_eq!(i["symmetry_x"], false);
     assert_eq!(i["symmetry_y"], true);
     assert_eq!(i["symmetry_z"], false);
@@ -2013,7 +2013,7 @@ fn v11_symmetry_lazy_and_format_v6() {
     assert_eq!(sym["radial"], 1);
     let i = info(&a);
     assert_eq!(i["radial"], 1);
-    assert_eq!(i["format_version"], 11);
+    assert_eq!(i["format_version"], 12);
     assert!(!run(&["symmetry", a_s]).status.success(), "needs an option");
     assert!(
         !run(&["symmetry", a_s, "--radial", "0"]).status.success(),

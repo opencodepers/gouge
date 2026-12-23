@@ -189,7 +189,7 @@ fn v16_clip_curve_stroke_cli_dyn_topo_and_batch() {
     assert!(out.contains("thickness_check"), "{out}");
     assert!(out.contains("rays=7 cone_deg=45"), "{out}");
     let fin = info(bdoc.to_str().unwrap());
-    assert_eq!(fin["format_version"], 11);
+    assert_eq!(fin["format_version"], 12);
     assert_eq!(fin["subtools"]["count"], 2);
     assert_eq!(fin["deformers"].as_array().unwrap().len(), 0);
     // The active subtool is the extracted shell, which has one level; the bake kept three
