@@ -9,23 +9,27 @@ use eframe::egui::{
     TextureOptions, Ui, Vec2,
 };
 use glam::Vec3;
+use gouge_core::bake::CageMode;
 use gouge_core::brush::{BrushKind, CURVE_MAX_POINTS};
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::select::SelectMode;
+use gouge_core::uv::{parse_udim, udim_label};
 use gouge_core::{
-    bake_maps, build_shape, encode_gif, load_doc, sample_curve, save_doc, voxelize_mesh,
-    write_bake_files, BakeFormat, BakeOptions, BakeView, BrushParams, CageBakeOptions, ClipMode,
-    CurveEdit, CurvePoint, DeformAxis, DeformerKind, DynamicTopology, Falloff, FalloffCurve,
-    NormalSpace, ShellSource, SplineCurve, ThicknessReport, UvBakeOptions, UvLayout, UvOptions,
-    SHAPE_NAMES, UV_MAP_NAMES,
+    bake_maps, build_shape, encode_gif_with, encode_webp_anim, load_doc, sample_curve, save_doc,
+    voxelize_mesh, write_bake_files, BakeFormat, BakeOptions, BakeView, BrushParams,
+    CageBakeOptions, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind, DynamicTopology,
+    Falloff, FalloffCurve, NormalSpace, ShellSource, SplineCurve, ThicknessReport, UvBakeOptions,
+    UvLayout, UvOptions, SHAPE_NAMES, UV_MAP_NAMES,
 };
 use gouge_mesh::{
-    bake_cage_maps, bake_uv_maps, cage_wire, export_mask_map, extract_doc_mesh, import_mask_map,
-    seam_segments, selection_colors, unwrap_mesh_with_seams, write_obj_uv, CageHigh, Mesh,
+    bake_cage_maps, bake_uv_maps, cage_wire, edit_island, ensure_tri_island, export_mask_map,
+    extract_doc_mesh, import_mask_map, pick_seam_edge, pick_seam_edge_in_view, repack_uv,
+    seam_segments, selection_colors, set_island_tile, unwrap_mesh_with_seams, write_obj_uv,
+    CageHigh, IslandEdit, Mesh, UvPackOptions,
 };
 use gouge_render::{
-    render_turntable_frames, turntable_axis_valid, Camera, LineSeg, Material, RenderSettings,
-    Renderer, SceneMesh,
+    render_orbit_frames, render_turntable_frames, turntable_axis_valid, Camera, LineSeg, Material,
+    RenderSettings, Renderer, SceneMesh,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -339,6 +343,7 @@ struct TurntableDone {
 struct TurntableSummary {
     files: Vec<(String, u64)>,
     gif_bytes: u64,
+    webp_bytes: u64,
     status: String,
     dir: String,
 }
@@ -350,6 +355,8 @@ struct BakeSummary {
     status: String,
     dir: String,
     color_only: bool,
+    /// Per-map coverage from UV and cage bakes: (map, UDIM tile index, coverage 0..1).
+    coverage: Vec<(String, u32, f32)>,
 }
 
 /// Result of one background map bake.
@@ -596,6 +603,34 @@ pub struct EditorApp {
     turntable_status: String,
     turntable_status_kind: StatusKind,
     turntable_files: Vec<(String, u64)>,
+    // ---- v1.8: hand UV editing, packing, UDIM tiles
+    uv_rotate_to_fit: bool,
+    uv_selected_island: usize,
+    uv_snap: f32,
+    uv_edit_du: f32,
+    uv_edit_dv: f32,
+    uv_edit_deg: f32,
+    uv_edit_scale: f32,
+    uv_pack_margin: f32,
+    uv_pack_rotate: bool,
+    uv_fill_ratio: Option<f32>,
+    seam_pick: bool,
+    // ---- v1.8: offset-shell cage bake, cone AO
+    cage_mode: CageMode,
+    bake_margin: f32,
+    cage_rays: u32,
+    cage_cone: f32,
+    ao_cone: bool,
+    ao_samples: u32,
+    ao_cone_deg: f32,
+    ao_denoise: u32,
+    bake_coverage: Vec<(String, u32, f32)>,
+    // ---- v1.8: turntable orbit path, WebP and per-frame GIF palettes
+    turntable_path: String,
+    turntable_end: f32,
+    turntable_elevation: f32,
+    turntable_radius: f32,
+    turntable_palette: String,
 }
 
 impl Default for EditorApp {
@@ -781,6 +816,31 @@ impl EditorApp {
             turntable_status: String::new(),
             turntable_status_kind: StatusKind::Info,
             turntable_files: Vec::new(),
+            uv_rotate_to_fit: true,
+            uv_selected_island: 0,
+            uv_snap: 0.0,
+            uv_edit_du: 0.0,
+            uv_edit_dv: 0.0,
+            uv_edit_deg: 15.0,
+            uv_edit_scale: 1.1,
+            uv_pack_margin: 2.0,
+            uv_pack_rotate: true,
+            uv_fill_ratio: None,
+            seam_pick: false,
+            cage_mode: CageMode::Ray,
+            bake_margin: 0.0,
+            cage_rays: 5,
+            cage_cone: 20.0,
+            ao_cone: false,
+            ao_samples: 64,
+            ao_cone_deg: 60.0,
+            ao_denoise: 1,
+            bake_coverage: Vec::new(),
+            turntable_path: "spin".to_owned(),
+            turntable_end: 360.0,
+            turntable_elevation: 15.0,
+            turntable_radius: 0.0,
+            turntable_palette: "global".to_owned(),
         }
     }
 
@@ -831,6 +891,7 @@ impl EditorApp {
             Ok(sum) => {
                 self.bake_files = sum.files.clone();
                 self.bake_last_ms = Some(sum.ms);
+                self.bake_coverage = sum.coverage.clone();
                 self.bake_status = sum.status;
                 self.bake_status_kind = StatusKind::Good;
                 if sum.color_only {
@@ -969,6 +1030,7 @@ impl EditorApp {
             atlas_size: self.uv_atlas,
             padding_px: self.uv_padding,
             iterations: gouge_core::uv::DEFAULT_ITERATIONS,
+            rotate_to_fit: self.uv_rotate_to_fit,
         };
         if let Err(e) = opts.validate() {
             self.unwrap_status = e.clone();
@@ -1017,6 +1079,8 @@ impl EditorApp {
                     }
                 }
                 self.unwrap_ms = Some(ms);
+                self.uv_fill_ratio = None;
+                self.uv_selected_island = 0;
                 self.uv_canvas.invalidate();
                 self.bake_status.clear();
                 self.unwrap_status = format!(
@@ -1200,12 +1264,376 @@ impl EditorApp {
         }
     }
 
+    // ------------------------------------------------------ v1.8 hand UV editing, packing, UDIM
+
+    /// Set the hand UV editing options (tests and screenshots): selected island, UV snap
+    /// step, pack margin in pixels, pack rotate-to-fit and unwrap rotate-to-fit.
+    pub fn set_uv_edit_options(
+        &mut self,
+        island: usize,
+        snap: f32,
+        pack_margin: f32,
+        pack_rotate: bool,
+        rotate_to_fit: bool,
+    ) -> Result<(), String> {
+        if !(snap.is_finite() && snap >= 0.0) {
+            return Err("UV snap step must be a finite number >= 0".to_owned());
+        }
+        if !(pack_margin.is_finite() && (0.0..=32.0).contains(&pack_margin)) {
+            return Err(format!("pack margin {pack_margin} is outside 0..=32 px"));
+        }
+        self.uv_selected_island = island;
+        self.uv_snap = snap;
+        self.uv_pack_margin = pack_margin;
+        self.uv_pack_rotate = pack_rotate;
+        self.uv_rotate_to_fit = rotate_to_fit;
+        Ok(())
+    }
+
+    fn uv_edit_begin(&mut self) -> Option<(Mesh, UvLayout)> {
+        let Some(doc) = &self.doc else {
+            self.set_status(StatusKind::Warn, "Create a sculpt first.");
+            return None;
+        };
+        let mesh = extract_doc_mesh(doc, false);
+        let Some(mut uv) = doc.uv_layout().cloned() else {
+            self.set_uv_edit_status(
+                StatusKind::Warn,
+                "Unwrap first: there is no UV layout to edit.",
+            );
+            return None;
+        };
+        if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) {
+            self.set_uv_edit_status(
+                StatusKind::Warn,
+                "UV layout is out of date for this mesh: unwrap again.",
+            );
+            return None;
+        }
+        ensure_tri_island(&mesh, &mut uv);
+        Some((mesh, uv))
+    }
+
+    fn set_uv_edit_status(&mut self, kind: StatusKind, text: impl Into<String>) {
+        let text = text.into();
+        self.unwrap_status = text.clone();
+        self.unwrap_status_kind = kind;
+        self.status_kind = kind;
+        self.status = text;
+    }
+
+    fn finish_uv_edit(&mut self, layout: UvLayout, label: &str, status: String) -> bool {
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        match doc.replace_active_uv_layout(layout, label) {
+            Ok(()) => {
+                self.uv_canvas.invalidate();
+                self.bake_status.clear();
+                self.bake_coverage.clear();
+                self.set_uv_edit_status(StatusKind::Good, status);
+                true
+            }
+            Err(e) => {
+                self.set_uv_edit_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Move, rotate or scale the selected UV island around its bbox centre (undoable), snapped
+    /// to the `uv_snap` grid when it is non-zero.
+    pub fn do_edit_island(&mut self, edit: IslandEdit) -> bool {
+        let Some((_mesh, mut uv)) = self.uv_edit_begin() else {
+            return false;
+        };
+        let island = self
+            .uv_selected_island
+            .min(uv.islands.len().saturating_sub(1));
+        self.uv_selected_island = island;
+        let snap = self.uv_snap;
+        let action = match &edit {
+            IslandEdit::Move { .. } => "Moved",
+            IslandEdit::Rotate { .. } => "Rotated",
+            IslandEdit::Scale { .. } => "Scaled",
+        };
+        match edit_island(&mut uv, island, edit, snap) {
+            Ok(res) => {
+                let coverage = uv.coverage * 100.0;
+                let status = format!(
+                    "{action} island {island}: bbox {:.2},{:.2} .. {:.2},{:.2}{}; coverage {:.1}%",
+                    res.bbox_after[0],
+                    res.bbox_after[1],
+                    res.bbox_after[2],
+                    res.bbox_after[3],
+                    if snap > 0.0 {
+                        format!(", snapped to {snap:.3}")
+                    } else {
+                        String::new()
+                    },
+                    coverage
+                );
+                self.uv_fill_ratio = None;
+                self.finish_uv_edit(uv, "edit UV island", status)
+            }
+            Err(e) => {
+                self.set_uv_edit_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Repack every island of the active UV set with the pack margin and rotate-to-fit
+    /// option, and report the fill ratio (undoable).
+    pub fn do_pack_uv(&mut self) -> bool {
+        let Some((mesh, mut uv)) = self.uv_edit_begin() else {
+            return false;
+        };
+        let opts = UvPackOptions {
+            margin_px: self.uv_pack_margin,
+            rotate_to_fit: self.uv_pack_rotate,
+        };
+        match repack_uv(&mesh, &mut uv, &opts) {
+            Ok(st) => {
+                self.uv_fill_ratio = Some(st.fill_ratio);
+                let coverage = uv.coverage * 100.0;
+                let status = format!(
+                    "Packed {} island(s) into {} tile(s) at {:.1} px margin ({}): fill {:.1}%, coverage {:.1}%",
+                    st.islands,
+                    st.tiles.len(),
+                    self.uv_pack_margin,
+                    if st.rotate_to_fit {
+                        "rotate to fit"
+                    } else {
+                        "no rotation"
+                    },
+                    st.fill_ratio * 100.0,
+                    coverage
+                );
+                self.finish_uv_edit(uv, "pack UV islands", status)
+            }
+            Err(e) => {
+                self.set_uv_edit_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Assign the selected island to a UDIM tile (1001 to 1100; undoable).
+    pub fn do_set_island_tile(&mut self, udim: u32) -> bool {
+        let Some(tile) = parse_udim(udim) else {
+            self.set_uv_edit_status(
+                StatusKind::Warn,
+                format!("UDIM {udim} is outside 1001..=1100"),
+            );
+            return false;
+        };
+        let Some((_mesh, mut uv)) = self.uv_edit_begin() else {
+            return false;
+        };
+        let island = self
+            .uv_selected_island
+            .min(uv.islands.len().saturating_sub(1));
+        self.uv_selected_island = island;
+        match set_island_tile(&mut uv, island, tile) {
+            Ok(()) => {
+                let status = format!(
+                    "Assigned island {island} to UDIM {} ({} tile(s) in use)",
+                    udim_label(tile),
+                    uv.tiles_used().len()
+                );
+                self.finish_uv_edit(uv, "assign UV tile", status)
+            }
+            Err(e) => {
+                self.set_uv_edit_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Make a UDIM tile (1001 to 1100) the active tile of the active UV set (undoable).
+    pub fn do_activate_uv_tile(&mut self, udim: u32) -> bool {
+        let Some(tile) = parse_udim(udim) else {
+            self.set_uv_edit_status(
+                StatusKind::Warn,
+                format!("UDIM {udim} is outside 1001..=1100"),
+            );
+            return false;
+        };
+        let Some(doc) = &mut self.doc else {
+            return false;
+        };
+        match doc.activate_uv_tile(tile) {
+            Ok(prev) => {
+                self.uv_canvas.invalidate();
+                self.set_uv_edit_status(
+                    StatusKind::Info,
+                    format!(
+                        "Active UDIM tile {} (was {}).",
+                        udim_label(tile),
+                        udim_label(prev)
+                    ),
+                );
+                true
+            }
+            Err(e) => {
+                self.set_uv_edit_status(StatusKind::Error, e);
+                false
+            }
+        }
+    }
+
+    /// Set the move, rotate and scale fields used by the island action buttons (tests and
+    /// screenshots).
+    pub fn set_uv_edit_delta(&mut self, du: f32, dv: f32, deg: f32, scale: f32) {
+        self.uv_edit_du = du;
+        self.uv_edit_dv = dv;
+        self.uv_edit_deg = deg;
+        self.uv_edit_scale = scale;
+    }
+
+    /// Fill ratio reported by the last pack (0..1), when packing has run since the last edit.
+    pub fn uv_fill_ratio(&self) -> Option<f32> {
+        self.uv_fill_ratio
+    }
+
+    /// Selected UV island index (hand UV editing).
+    pub fn uv_selected_island(&self) -> usize {
+        self.uv_selected_island
+    }
+
+    /// Cage projection mode of the Export tab ("ray" or "offset").
+    pub fn cage_mode_name(&self) -> &'static str {
+        self.cage_mode.name()
+    }
+
+    /// Per-map coverage of the last UV or cage bake: (map, UDIM tile index, coverage 0..1).
+    pub fn bake_coverage(&self) -> &[(String, u32, f32)] {
+        &self.bake_coverage
+    }
+
+    /// Set the v1.8 cage options: projection mode, per-vertex bake margin, offset-shell rays
+    /// and cone, and the cone AO options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_cage_v18_options(
+        &mut self,
+        mode: &str,
+        margin: f32,
+        rays: u32,
+        cone_deg: f32,
+        ao_cone: bool,
+        ao_samples: u32,
+        ao_cone_deg: f32,
+        ao_denoise: u32,
+    ) -> Result<(), String> {
+        let m = CageMode::parse(mode)
+            .ok_or_else(|| format!("unknown cage mode '{mode}' (expected ray or offset)"))?;
+        if !(margin.is_finite() && (-0.5..=0.5).contains(&margin)) {
+            return Err(format!("bake margin {margin} is outside -0.5..=0.5"));
+        }
+        if !(1..=9).contains(&rays) {
+            return Err(format!("cage rays {rays} are outside 1..=9"));
+        }
+        if !(cone_deg.is_finite() && (0.0..=60.0).contains(&cone_deg)) {
+            return Err(format!("cage cone {cone_deg} is outside 0..=60 degrees"));
+        }
+        if !(1..=256).contains(&ao_samples) {
+            return Err(format!("AO cone samples {ao_samples} are outside 1..=256"));
+        }
+        if !(ao_cone_deg.is_finite() && (0.0..=90.0).contains(&ao_cone_deg)) {
+            return Err(format!(
+                "AO cone angle {ao_cone_deg} is outside 0..=90 degrees"
+            ));
+        }
+        if ao_denoise > 4 {
+            return Err(format!("AO denoise passes {ao_denoise} are outside 0..=4"));
+        }
+        self.cage_mode = m;
+        self.bake_margin = margin;
+        self.cage_rays = rays;
+        self.cage_cone = cone_deg;
+        self.ao_cone = ao_cone;
+        self.ao_samples = ao_samples;
+        self.ao_cone_deg = ao_cone_deg;
+        self.ao_denoise = ao_denoise;
+        self.viewport_dirty = true;
+        Ok(())
+    }
+
+    /// Set the cone AO options of UV baking.
+    pub fn set_uv_cone_ao(
+        &mut self,
+        on: bool,
+        samples: u32,
+        cone_deg: f32,
+        denoise: u32,
+    ) -> Result<(), String> {
+        if !(1..=256).contains(&samples) {
+            return Err(format!("AO cone samples {samples} are outside 1..=256"));
+        }
+        if !(cone_deg.is_finite() && (0.0..=90.0).contains(&cone_deg)) {
+            return Err(format!(
+                "AO cone angle {cone_deg} is outside 0..=90 degrees"
+            ));
+        }
+        if denoise > 4 {
+            return Err(format!("AO denoise passes {denoise} are outside 0..=4"));
+        }
+        self.ao_cone = on;
+        self.ao_samples = samples;
+        self.ao_cone_deg = cone_deg;
+        self.ao_denoise = denoise;
+        Ok(())
+    }
+
+    /// Set the v1.8 turntable options: path ("spin" or "orbit"), end angle, elevation,
+    /// camera radius (0 = fitted distance) and GIF palette ("global" or "frame").
+    pub fn set_turntable_v18_options(
+        &mut self,
+        path: &str,
+        end: f32,
+        elevation: f32,
+        radius: f32,
+        palette: &str,
+    ) -> Result<(), String> {
+        let p = path.to_ascii_lowercase();
+        if p != "spin" && p != "orbit" {
+            return Err(format!(
+                "unknown turntable path '{path}' (expected spin or orbit)"
+            ));
+        }
+        let pal = palette.to_ascii_lowercase();
+        if pal != "global" && pal != "frame" {
+            return Err(format!(
+                "unknown turntable GIF palette '{palette}' (expected global or frame)"
+            ));
+        }
+        if !end.is_finite() {
+            return Err("turntable end angle must be a number".to_owned());
+        }
+        if !(elevation.is_finite() && (-89.0..=89.0).contains(&elevation)) {
+            return Err(format!(
+                "turntable elevation {elevation} is outside -89..=89 degrees"
+            ));
+        }
+        if !(radius.is_finite() && radius >= 0.0) {
+            return Err("turntable radius must be 0 (auto) or positive".to_owned());
+        }
+        self.turntable_path = p;
+        self.turntable_end = end;
+        self.turntable_elevation = elevation;
+        self.turntable_radius = radius;
+        self.turntable_palette = pal;
+        Ok(())
+    }
+
     /// Turn the seam painting tool on or off. With it on, a left drag in the viewport paints
     /// seam edges along the surface under the path (one undo step on release).
     pub fn set_seam_tool(&mut self, on: bool) {
         self.seam_tool = on;
         self.seam_drag = None;
         if on {
+            self.seam_pick = false;
             self.lasso_tool = false;
             self.lasso_drag = None;
             self.curve_tool = CurveTool::None;
@@ -1274,6 +1702,88 @@ impl EditorApp {
             self.set_status(StatusKind::Warn, "No mesh edges under the seam stroke.");
         }
         Ok(stats.added)
+    }
+
+    /// Turn the per-edge seam pick tool on or off. With it on, a left click in the viewport
+    /// picks the nearest mesh edge under the cursor and adds it as a seam edge.
+    pub fn set_seam_pick(&mut self, on: bool) {
+        self.seam_pick = on;
+        self.seam_drag = None;
+        if on {
+            self.seam_tool = false;
+            self.lasso_tool = false;
+            self.lasso_drag = None;
+            self.curve_tool = CurveTool::None;
+            self.guide_mode = false;
+            self.colour_mode = false;
+            self.set_status(
+                StatusKind::Info,
+                "Pick edge on: click an edge in the viewport to add it as a seam.",
+            );
+        }
+    }
+
+    /// True while the per-edge seam pick tool is on.
+    pub fn seam_pick_active(&self) -> bool {
+        self.seam_pick
+    }
+
+    fn add_picked_seam(&mut self, pick: &gouge_mesh::SeamPick) {
+        let Some(doc) = &mut self.doc else {
+            return;
+        };
+        match doc.add_seams(&[pick.points]) {
+            Ok(st) => {
+                self.viewport_dirty = true;
+                self.set_status(
+                    StatusKind::Good,
+                    format!(
+                        "Picked seam edge (triangle {}, {:.3} units): {} segment(s) total, {:.2} units.",
+                        pick.triangle, pick.length, st.segments, st.total_length
+                    ),
+                );
+            }
+            Err(e) => self.set_status(StatusKind::Error, e),
+        }
+    }
+
+    fn pick_seam_click(&mut self, pos: Pos2, rect: Rect) {
+        let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (origin, dir) = self.camera.ray(u, v, aspect);
+        let mesh = match &self.mesh {
+            Some(m) => m.clone(),
+            None => match &self.doc {
+                Some(d) => extract_doc_mesh(d, false),
+                None => {
+                    self.set_status(StatusKind::Warn, "Create a sculpt first.");
+                    return;
+                }
+            },
+        };
+        match pick_seam_edge(&mesh, [origin.x, origin.y, origin.z], [dir.x, dir.y, dir.z]) {
+            Some(pick) => self.add_picked_seam(&pick),
+            None => self.set_status(StatusKind::Warn, "No mesh edge under the click."),
+        }
+    }
+
+    /// Pick the nearest mesh edge in an orthographic view (front, back, left, right, top or
+    /// bottom) at view coordinates `u`, `v` in 0..1 and add it as a seam edge (undoable).
+    pub fn pick_seam_view(
+        &mut self,
+        view: &str,
+        u: f32,
+        v: f32,
+    ) -> Result<gouge_mesh::SeamPick, String> {
+        let Some(doc) = &self.doc else {
+            return Err("Create a sculpt first.".to_owned());
+        };
+        let mesh = extract_doc_mesh(doc, false);
+        let pick = pick_seam_edge_in_view(&mesh, view, u, v)
+            .ok_or_else(|| format!("no mesh edge under the pick ({view} at {u:.2}, {v:.2})"))?;
+        self.add_picked_seam(&pick);
+        Ok(pick)
     }
 
     fn seam_begin(&mut self, pos: Pos2, rect: Rect) {
@@ -1620,6 +2130,37 @@ impl EditorApp {
         let frames = self.turntable_frames;
         let axis = self.turntable_axis.clone();
         let res = self.turntable_res;
+        let path = self.turntable_path.to_ascii_lowercase();
+        if path != "spin" && path != "orbit" {
+            let msg = format!("Unknown turntable path '{path}' (expected spin or orbit).");
+            self.turntable_status = msg.clone();
+            self.turntable_status_kind = StatusKind::Warn;
+            self.set_status(StatusKind::Warn, msg);
+            return;
+        }
+        let per_frame = self.turntable_palette.eq_ignore_ascii_case("frame");
+        let end = self.turntable_end;
+        let elevation = self.turntable_elevation;
+        let radius = self.turntable_radius;
+        if path == "orbit" {
+            let bad = if !end.is_finite() {
+                Some("Turntable end angle must be a number.".to_owned())
+            } else if !(elevation.is_finite() && (-89.0..=89.0).contains(&elevation)) {
+                Some(format!(
+                    "Turntable elevation {elevation} is outside -89..=89 degrees."
+                ))
+            } else if !(radius.is_finite() && radius >= 0.0) {
+                Some("Turntable radius must be 0 (auto) or a positive number.".to_owned())
+            } else {
+                None
+            };
+            if let Some(msg) = bad {
+                self.turntable_status = msg.clone();
+                self.turntable_status_kind = StatusKind::Warn;
+                self.set_status(StatusKind::Warn, msg);
+                return;
+            }
+        }
         let material = self.material;
         let light = theme::mode() == theme::ThemeMode::Light;
         let snapshot = doc.clone();
@@ -1627,7 +2168,8 @@ impl EditorApp {
         let dir = self.turntable_dir();
         self.turntable_running = true;
         self.turntable_files.clear();
-        self.turntable_status = format!("Rendering {frames} turntable frames at {res} x {res}...");
+        self.turntable_status =
+            format!("Rendering {frames} turntable frames ({path}) at {res} x {res}...");
         self.turntable_status_kind = StatusKind::Info;
         let spawned = thread::Builder::new()
             .name("gouge-turntable".to_owned())
@@ -1650,18 +2192,37 @@ impl EditorApp {
                     if let Some((lo, hi)) = mesh.bounds() {
                         settings.camera.fit_bounds(lo, hi, 1.0);
                     }
-                    let _ = &mut settings.camera;
                     let mut renderer = Renderer::new()?;
-                    let images = render_turntable_frames(
-                        &mut renderer,
-                        &mesh,
-                        None,
-                        Some(slots.as_slice()),
-                        &settings,
-                        frames,
-                        &axis,
-                        0.0,
-                    )?;
+                    let images = if path == "orbit" {
+                        let r = if radius > 0.0 {
+                            radius
+                        } else {
+                            settings.camera.distance
+                        };
+                        render_orbit_frames(
+                            &mut renderer,
+                            &mesh,
+                            None,
+                            Some(slots.as_slice()),
+                            &settings,
+                            frames,
+                            0.0,
+                            end,
+                            elevation,
+                            r,
+                        )?
+                    } else {
+                        render_turntable_frames(
+                            &mut renderer,
+                            &mesh,
+                            None,
+                            Some(slots.as_slice()),
+                            &settings,
+                            frames,
+                            &axis,
+                            0.0,
+                        )?
+                    };
                     std::fs::create_dir_all(&dir).map_err(|e| {
                         format!("cannot create {}: {e}", dir.display())
                     })?;
@@ -1672,19 +2233,32 @@ impl EditorApp {
                         let bytes = gouge_render::write_png(&path, res, res, rgba)?;
                         files.push((name, bytes));
                     }
-                    let gif = encode_gif(res, res, &images, 4)?;
+                    let gif = encode_gif_with(res, res, &images, 4, per_frame)?;
                     let gif_path = dir.join("turntable.gif");
                     std::fs::write(&gif_path, &gif)
                         .map_err(|e| format!("cannot write {}: {e}", gif_path.display()))?;
                     let gif_bytes = gif.len() as u64;
                     files.push(("turntable.gif".to_owned(), gif_bytes));
+                    let webp = encode_webp_anim(res, res, &images, 40, 0)?;
+                    let webp_path = dir.join("turntable.webp");
+                    std::fs::write(&webp_path, &webp)
+                        .map_err(|e| format!("cannot write {}: {e}", webp_path.display()))?;
+                    let webp_bytes = webp.len() as u64;
+                    files.push(("turntable.webp".to_owned(), webp_bytes));
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
+                    let path_note = if path == "orbit" {
+                        "orbit path".to_owned()
+                    } else {
+                        format!("around {axis}")
+                    };
                     let status = format!(
-                        "Exported {frames} frames at {res} x {res} around {axis} in {ms:.0} ms: {frames} PNG + turntable.gif ({gif_bytes} B)."
+                        "Exported {frames} frames at {res} x {res} ({path_note}, {} GIF) to turntable.gif and turntable.webp in {ms:.0} ms.",
+                        if per_frame { "per-frame" } else { "global" }
                     );
                     Ok(TurntableSummary {
                         files,
                         gif_bytes,
+                        webp_bytes,
                         status,
                         dir: dir.display().to_string(),
                     })
@@ -1709,8 +2283,8 @@ impl EditorApp {
                 self.set_status(
                     StatusKind::Good,
                     format!(
-                        "Turntable exported to {} ({} bytes GIF).",
-                        sum.dir, sum.gif_bytes
+                        "Turntable exported to {} ({} bytes GIF, {} bytes WebP).",
+                        sum.dir, sum.gif_bytes, sum.webp_bytes
                     ),
                 );
             }
@@ -1845,6 +2419,14 @@ impl EditorApp {
                 curvature: self.cage_curvature,
                 format: self.bake_format,
                 select_only: self.bake_select_only,
+                mode: self.cage_mode,
+                margin: self.bake_margin,
+                rays: self.cage_rays,
+                cone_deg: self.cage_cone,
+                ao_cone: self.ao_cone,
+                ao_samples: self.ao_samples,
+                ao_cone_deg: self.ao_cone_deg,
+                ao_denoise: self.ao_denoise,
                 ..CageBakeOptions::default()
             };
             if let Err(e) = opts.validate() {
@@ -1878,8 +2460,11 @@ impl EditorApp {
             let high = doc.levels()[top].clone();
             let doc = doc.clone();
             self.bake_status = format!(
-                "Baking cage maps at {} px (envelope {:.2}) from level {top}...",
-                opts.resolution, opts.envelope
+                "Baking cage maps at {} px ({} envelope {:.2}, margin {:+.2}) from level {top}...",
+                opts.resolution,
+                opts.mode.label().to_ascii_lowercase(),
+                opts.envelope,
+                opts.margin
             );
             let spawned = thread::Builder::new()
                 .name("gouge-cage-bake".to_owned())
@@ -1898,12 +2483,13 @@ impl EditorApp {
                         )?;
                         write_bake_files(&dir, &res.files)?;
                         let status = format!(
-                            "Baked {} cage map(s) in {:.0} ms from level {top} (envelope {:.2}, coverage {:.1}%) -> {}",
+                            "Baked {} cage map(s) from level {top} in {:.0} ms: {} env {:.2}, margin {:+.2}, {:.1}% coverage",
                             res.files.len(),
                             res.ms,
+                            opts.mode.label().to_ascii_lowercase(),
                             opts.envelope,
-                            res.coverage * 100.0,
-                            dir.display()
+                            opts.margin,
+                            res.coverage * 100.0
                         );
                         Ok(BakeSummary {
                             files: res
@@ -1915,6 +2501,11 @@ impl EditorApp {
                             status,
                             dir: dir.display().to_string(),
                             color_only: false,
+                            coverage: res
+                                .map_coverage
+                                .iter()
+                                .map(|c| (c.map.clone(), c.tile, c.coverage))
+                                .collect(),
                         })
                     })();
                     let _ = tx.send(BakeDone { result });
@@ -1951,6 +2542,10 @@ impl EditorApp {
                 thickness_steps: 64,
                 thickness_max_voxels: 48.0,
                 padding: self.bake_padding,
+                ao_cone: self.ao_cone,
+                ao_samples: self.ao_samples,
+                ao_cone_deg: self.ao_cone_deg,
+                ao_denoise: self.ao_denoise,
             };
             if let Err(e) = opts.validate() {
                 self.bake_running = false;
@@ -2006,6 +2601,11 @@ impl EditorApp {
                             status,
                             dir: dir.display().to_string(),
                             color_only: false,
+                            coverage: res
+                                .map_coverage
+                                .iter()
+                                .map(|c| (c.map.clone(), c.tile, c.coverage))
+                                .collect(),
                         })
                     })();
                     let _ = tx.send(BakeDone { result });
@@ -2065,6 +2665,7 @@ impl EditorApp {
                         status,
                         dir: dir.display().to_string(),
                         color_only: false,
+                        coverage: Vec::new(),
                     })
                 });
                 let _ = tx.send(BakeDone { result });
@@ -2153,6 +2754,7 @@ impl EditorApp {
                         ms: res.ms,
                         dir: out_dir.display().to_string(),
                         color_only: true,
+                        coverage: Vec::new(),
                     })
                 })();
                 let _ = tx.send(BakeDone { result });
@@ -2361,7 +2963,13 @@ impl EditorApp {
                 .as_ref()
                 .and_then(|d| d.uv_layout())
                 .filter(|u| u.matches_mesh(out_mesh.positions.len(), out_mesh.triangle_count()))
-                .map(|u| u.uvs.clone())
+                .map(|u| {
+                    let mut layout = u.clone();
+                    ensure_tri_island(&out_mesh, &mut layout);
+                    (0..layout.uvs.len())
+                        .map(|c| layout.udim_uv(c))
+                        .collect::<Vec<_>>()
+                })
         } else {
             None
         };
@@ -4900,6 +5508,10 @@ impl EditorApp {
             if self.seam_tool {
                 self.set_seam_tool(false);
                 self.set_status(StatusKind::Info, "Seam tool closed.");
+            }
+            if self.seam_pick {
+                self.set_seam_pick(false);
+                self.set_status(StatusKind::Info, "Edge pick tool closed.");
             }
             if self.lasso_tool {
                 self.set_lasso_tool(false);
@@ -8067,8 +8679,86 @@ impl EditorApp {
         }
     }
 
-    /// Cage high-to-low bake controls: envelope, high source, maps, resolution, preview.
+    /// Cone AO controls shared by the UV and cage bake panels: cone toggle, sample count,
+    /// cone half-angle and denoise passes.
+    fn ui_cone_ao(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let r = ui
+                .checkbox(&mut self.ao_cone, RichText::new("Cone AO").size(12.0).color(theme::text()))
+                .on_hover_text(
+                    "Multi-ray cone-traced ambient occlusion from each texel around its normal, with a denoise pass (AO map only)",
+                );
+            self.control_rects.insert("ao_cone_toggle", r.rect);
+            ui.label(RichText::new("Samples").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    self.ao_cone,
+                    egui::DragValue::new(&mut self.ao_samples)
+                        .range(1..=256)
+                        .speed(4)
+                        .max_decimals(0),
+                )
+                .on_hover_text("AO cone rays per texel (1 to 256; 64 is the default)");
+            self.control_rects.insert("ao_samples", r.rect);
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Cone").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    self.ao_cone,
+                    egui::DragValue::new(&mut self.ao_cone_deg)
+                        .range(0.0..=90.0)
+                        .speed(1.0)
+                        .suffix(" deg")
+                        .max_decimals(0),
+                )
+                .on_hover_text(
+                    "Half-angle of the AO cone around the surface normal (0 to 90 degrees; 60 is the default)",
+                );
+            self.control_rects.insert("ao_cone_deg", r.rect);
+            ui.label(RichText::new("Denoise").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    self.ao_cone,
+                    egui::DragValue::new(&mut self.ao_denoise)
+                        .range(0..=4)
+                        .speed(0.25)
+                        .suffix(" passes")
+                        .max_decimals(0),
+                )
+                .on_hover_text(
+                    "3x3 edge-aware denoise passes over the cone AO map (0 to 4; 1 is the default)",
+                );
+            self.control_rects.insert("ao_denoise", r.rect);
+        });
+    }
+
+    /// Cage high-to-low bake controls: projection mode, envelope, margin, high source, maps,
+    /// resolution and preview.
     fn ui_bake_cage(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Projection").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = compact_segment_button(ui, "Offset shell", self.cage_mode == CageMode::Offset)
+                    .on_hover_text(
+                        "Offset-shell cage: the low mesh is pushed out by envelope + margin (outer) and pulled in to margin - envelope (inner); rays inside a cone project each low point along its normal through the high surface",
+                    );
+                self.control_rects.insert("cage_mode_offset", r.rect);
+                if r.clicked() {
+                    self.cage_mode = CageMode::Offset;
+                    self.viewport_dirty = true;
+                }
+                let r = compact_segment_button(ui, "Cage ray", self.cage_mode == CageMode::Ray)
+                    .on_hover_text(
+                        "Cage ray: one inward ray per texel from low point + normal * envelope (the v1.7.0 cage, unchanged)",
+                    );
+                self.control_rects.insert("cage_mode_ray", r.rect);
+                if r.clicked() {
+                    self.cage_mode = CageMode::Ray;
+                    self.viewport_dirty = true;
+                }
+            });
+        });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Envelope").size(12.0).color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -8089,6 +8779,52 @@ impl EditorApp {
                 }
             });
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Margin").size(12.0).color(theme::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = ui
+                    .add_enabled(
+                        self.cage_mode == CageMode::Offset,
+                        egui::DragValue::new(&mut self.bake_margin)
+                            .range(-0.5..=0.5)
+                            .speed(0.01)
+                            .suffix(" units")
+                            .fixed_decimals(2),
+                    )
+                    .on_hover_text(
+                        "Per-vertex bake margin in world units, positive or negative (offset shell only): the outer shell sits at envelope + margin, the inner bound at margin - envelope",
+                    );
+                self.control_rects.insert("cage_margin", r.rect);
+            });
+        });
+        if self.cage_mode == CageMode::Offset {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Rays").size(12.0).color(theme::muted()));
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut self.cage_rays)
+                            .range(1..=9)
+                            .speed(1)
+                            .max_decimals(0),
+                    )
+                    .on_hover_text("Rays per texel inside the cone of the offset shell (1 to 9)");
+                self.control_rects.insert("cage_rays", r.rect);
+                ui.label(RichText::new("Cone").size(12.0).color(theme::muted()));
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut self.cage_cone)
+                            .range(0.0..=60.0)
+                            .speed(1.0)
+                            .suffix(" deg")
+                            .max_decimals(0),
+                    )
+                    .on_hover_text(
+                        "Half-angle of the ray cone around the low point normal (0 to 60 degrees)",
+                    );
+                self.control_rects.insert("cage_cone", r.rect);
+            });
+        }
+        self.ui_cone_ao(ui);
         let (top_level, top_res) = self
             .doc
             .as_ref()
@@ -8119,12 +8855,23 @@ impl EditorApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Format").size(12.0).color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (fmt, label) in [
-                    (BakeFormat::Exr, "EXR"),
-                    (BakeFormat::Png16, "PNG 16"),
-                    (BakeFormat::Png8, "PNG 8"),
+                for (fmt, label, key) in [
+                    (BakeFormat::Exr32, "EXR 32", "bake_fmt_exr32"),
+                    (BakeFormat::Exr, "EXR 16", "bake_fmt_exr"),
+                    (BakeFormat::Png16, "PNG 16", "bake_fmt_png16"),
+                    (BakeFormat::Png8, "PNG 8", "bake_fmt_png8"),
                 ] {
-                    if segment_button(ui, label, self.bake_format == fmt).clicked() {
+                    let r = compact_segment_button(ui, label, self.bake_format == fmt)
+                        .on_hover_text(match fmt {
+                            BakeFormat::Exr32 => {
+                                "32-bit float OpenEXR (unclamped AO and curvature)"
+                            }
+                            BakeFormat::Exr => "16-bit half-float OpenEXR",
+                            BakeFormat::Png16 => "16-bit greyscale PNG",
+                            BakeFormat::Png8 => "8-bit PNG",
+                        });
+                    self.control_rects.insert(key, r.rect);
+                    if r.clicked() {
                         self.bake_format = fmt;
                     }
                 }
@@ -8213,7 +8960,7 @@ impl EditorApp {
         self.bake_action_row(ui, can_bake);
         self.bake_result_rows(ui);
         ui.label(
-            RichText::new("Cage high-to-low: normal, AO and curvature are transferred from the top multires level down to the active level's mesh and active UV set through a cage. Rays start at low point + normal * envelope and march inward.")
+            RichText::new("Cage high-to-low: normal, AO and curvature are transferred from the top multires level down to the active level's mesh and active UV set. Cage ray marches one ray inward from low point + normal * envelope; Offset shell casts inside the offset shell with the per-vertex bake margin.")
                 .size(11.0)
                 .color(theme::faint()),
         );
@@ -8261,8 +9008,22 @@ impl EditorApp {
     fn bake_result_rows(&mut self, ui: &mut Ui) {
         if let Some(ms) = self.bake_last_ms {
             theme::kv_row(ui, "Last bake", &format!("{ms:.0} ms"));
-            for (name, bytes) in &self.bake_files {
-                theme::kv_row(ui, name, &format!("{bytes} B"));
+            for (i, (name, bytes)) in self.bake_files.iter().enumerate() {
+                let value = match self.bake_coverage.get(i) {
+                    Some((_map, tile, cov)) => {
+                        if *tile == 0 {
+                            format!("{bytes} B · {:.1}%", cov * 100.0)
+                        } else {
+                            format!(
+                                "{bytes} B · {:.1}% · UDIM {}",
+                                cov * 100.0,
+                                udim_label(*tile)
+                            )
+                        }
+                    }
+                    None => format!("{bytes} B"),
+                };
+                theme::kv_row(ui, name, &value);
             }
         }
     }
@@ -8303,6 +9064,92 @@ impl EditorApp {
             }
         });
         ui.horizontal(|ui| {
+            ui.label(RichText::new("Path").size(12.0).color(theme::muted()));
+            for (path, label, key, tip) in [
+                (
+                    "spin",
+                    "Spin",
+                    "tt_path_spin",
+                    "Fixed spin: the mesh rotates around the chosen axis at a fixed elevation",
+                ),
+                (
+                    "orbit",
+                    "Orbit",
+                    "tt_path_orbit",
+                    "Camera orbit: the camera moves around the mesh from angle 0 to the end angle at the chosen elevation and radius",
+                ),
+            ] {
+                let r = compact_segment_button(ui, label, self.turntable_path == path)
+                    .on_hover_text(tip);
+                self.control_rects.insert(key, r.rect);
+                if r.clicked() {
+                    self.turntable_path = path.to_owned();
+                }
+            }
+            ui.label(RichText::new("GIF").size(12.0).color(theme::muted()));
+            for (pal, label, key, tip) in [
+                (
+                    "global",
+                    "Global",
+                    "tt_palette_global",
+                    "One GIF palette shared by every frame (smaller file)",
+                ),
+                (
+                    "frame",
+                    "Frame",
+                    "tt_palette_frame",
+                    "Per-frame GIF palette: each frame gets its own 256-colour palette (finer colour on moving highlights)",
+                ),
+            ] {
+                let r = compact_segment_button(ui, label, self.turntable_palette == pal)
+                    .on_hover_text(tip);
+                self.control_rects.insert(key, r.rect);
+                if r.clicked() {
+                    self.turntable_palette = pal.to_owned();
+                }
+            }
+        });
+        if self.turntable_path == "orbit" {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("End").size(12.0).color(theme::muted()));
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut self.turntable_end)
+                            .range(-720.0..=720.0)
+                            .speed(1.0)
+                            .suffix(" deg")
+                            .max_decimals(0),
+                    )
+                    .on_hover_text(
+                        "Orbit end azimuth in degrees: the camera sweeps from 0 to this angle over the frames, inclusive",
+                    );
+                self.control_rects.insert("tt_end", r.rect);
+                ui.label(RichText::new("Elev").size(12.0).color(theme::muted()));
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut self.turntable_elevation)
+                            .range(-89.0..=89.0)
+                            .speed(0.5)
+                            .suffix(" deg")
+                            .max_decimals(0),
+                    )
+                    .on_hover_text("Orbit camera elevation above the horizon in degrees (-89 to 89)");
+                self.control_rects.insert("tt_elevation", r.rect);
+                ui.label(RichText::new("Rad").size(12.0).color(theme::muted()));
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut self.turntable_radius)
+                            .range(0.0..=100.0)
+                            .speed(0.05)
+                            .max_decimals(2),
+                    )
+                    .on_hover_text(
+                        "Orbit camera distance in world units (0 = fitted to the sculpt)",
+                    );
+                self.control_rects.insert("tt_radius", r.rect);
+            });
+        }
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Res").size(12.0).color(theme::muted()));
             for res in [512u32, 1024] {
                 let r = compact_segment_button(ui, &res.to_string(), self.turntable_res == res)
@@ -8324,7 +9171,7 @@ impl EditorApp {
             let can = self.doc.is_some() && !self.turntable_running;
             let r = theme::action_button(ui, "download", "Export turntable", false, can)
                 .on_hover_text(
-                    "Render the active level rotating around the chosen axis to <bake folder>/turntable: turntable_000.png... and turntable.gif",
+                    "Render the active level to <bake folder>/turntable: turntable_000.png..., turntable.gif and turntable.webp",
                 );
             self.control_rects.insert("turntable_export", r.rect);
             if r.clicked() {
@@ -8361,7 +9208,21 @@ impl EditorApp {
                 .find(|(n, _)| n.ends_with(".gif"))
                 .map(|(_, b)| *b)
                 .unwrap_or(0);
-            theme::kv_row(ui, "Files", &format!("{pngs} PNG + GIF ({gif} B)"));
+            let webp = self
+                .turntable_files
+                .iter()
+                .find(|(n, _)| n.ends_with(".webp"))
+                .map(|(_, b)| *b)
+                .unwrap_or(0);
+            theme::kv_row(
+                ui,
+                "Files",
+                &format!(
+                    "{pngs} PNG · GIF {:.1} KB · WebP {:.1} KB",
+                    gif as f64 / 1024.0,
+                    webp as f64 / 1024.0
+                ),
+            );
         }
     }
 
@@ -8389,12 +9250,23 @@ impl EditorApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Format").size(12.0).color(theme::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (fmt, label) in [
-                        (BakeFormat::Exr, "EXR"),
-                        (BakeFormat::Png16, "PNG 16"),
-                        (BakeFormat::Png8, "PNG 8"),
+                    for (fmt, label, key) in [
+                        (BakeFormat::Exr32, "EXR 32", "bake_fmt_exr32"),
+                        (BakeFormat::Exr, "EXR 16", "bake_fmt_exr"),
+                        (BakeFormat::Png16, "PNG 16", "bake_fmt_png16"),
+                        (BakeFormat::Png8, "PNG 8", "bake_fmt_png8"),
                     ] {
-                        if segment_button(ui, label, self.bake_format == fmt).clicked() {
+                        let r = compact_segment_button(ui, label, self.bake_format == fmt)
+                            .on_hover_text(match fmt {
+                                BakeFormat::Exr32 => {
+                                    "32-bit float OpenEXR (unclamped AO and curvature)"
+                                }
+                                BakeFormat::Exr => "16-bit half-float OpenEXR",
+                                BakeFormat::Png16 => "16-bit greyscale PNG",
+                                BakeFormat::Png8 => "8-bit PNG",
+                            });
+                        self.control_rects.insert(key, r.rect);
+                        if r.clicked() {
                             self.bake_format = fmt;
                         }
                     }
@@ -8481,6 +9353,7 @@ impl EditorApp {
                     );
                 self.control_rects.insert("bake_select", r.rect);
             });
+            self.ui_cone_ao(ui);
         }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Resolution").size(12.0).color(theme::muted()));
@@ -8669,9 +9542,9 @@ impl EditorApp {
                 .size(10.5)
                 .color(theme::faint()),
         );
-        ui.add_space(5.0);
+        ui.add_space(3.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(2.0);
 
         // ---- Painted seams card.
         theme::section_label(ui, "Seams");
@@ -8679,7 +9552,7 @@ impl EditorApp {
         ui.horizontal(|ui| {
             let mut on = self.seam_tool;
             let r = ui
-                .checkbox(&mut on, RichText::new("Paint seams").size(12.0))
+                .checkbox(&mut on, RichText::new("Paint seams").size(12.0).color(theme::text()))
                 .on_hover_text(
                     "Drag on the surface in the viewport to paint seam edges; Unwrap cuts along them",
                 );
@@ -8687,10 +9560,20 @@ impl EditorApp {
             if r.changed() {
                 self.set_seam_tool(on);
             }
+            let mut pick = self.seam_pick;
+            let r = ui
+                .checkbox(&mut pick, RichText::new("Pick edge").size(12.0).color(theme::text()))
+                .on_hover_text(
+                    "Click a mesh edge in the viewport to add it as a seam edge; Unwrap cuts along seams",
+                );
+            self.control_rects.insert("seam_pick_toggle", r.rect);
+            if r.changed() {
+                self.set_seam_pick(pick);
+            }
             let r = ui
                 .add_enabled(
                     self.seam_count() > 0,
-                    egui::Button::new(RichText::new("Clear seams").size(11.5)),
+                    egui::Button::new(RichText::new("Clear").size(11.5)),
                 )
                 .on_hover_text("Remove every painted seam of the active subtool (undoable)");
             self.control_rects.insert("seam_clear", r.rect);
@@ -8705,9 +9588,9 @@ impl EditorApp {
                 &format!("{} seg  ·  {:.2} u", info.segments, info.total_length),
             );
         }
-        ui.add_space(5.0);
+        ui.add_space(3.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(2.0);
 
         // ---- Automatic unwrap settings.
         theme::section_label(ui, "UV unwrap");
@@ -8752,6 +9635,15 @@ impl EditorApp {
         let has_doc = self.doc.is_some();
         let has_uv = has_any_uv;
         ui.horizontal(|ui| {
+            let r = ui
+                .checkbox(
+                    &mut self.uv_rotate_to_fit,
+                    RichText::new("Rotate to fit").size(12.0).color(theme::text()),
+                )
+                .on_hover_text(
+                    "Let the packer rotate islands by 0 or 90 degrees to fit the atlas (Unwrap and Pack)",
+                );
+            self.control_rects.insert("uv_rotate_to_fit", r.rect);
             let can_unwrap = has_doc && !self.unwrap_running;
             let r = theme::action_button(ui, "unwrap", "Unwrap", true, can_unwrap)
                 .on_hover_text(
@@ -8791,8 +9683,263 @@ impl EditorApp {
             };
             ui.label(RichText::new(&self.unwrap_status).size(11.0).color(color));
         }
-        if let Some(layout) = self.uv_layout().cloned() {
-            ui.add_space(2.0);
+        // ---- Hand UV editing (v1.8): island select, move/rotate/scale with snapping.
+        let layout_now = self.uv_layout().cloned();
+        let island_count = layout_now.as_ref().map_or(0, |l| l.islands.len());
+        if island_count > 0 && self.uv_selected_island >= island_count {
+            self.uv_selected_island = island_count - 1;
+        }
+        theme::section_label(ui, "Islands");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Island").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    island_count > 0,
+                    egui::DragValue::new(&mut self.uv_selected_island)
+                        .range(0..=island_count.saturating_sub(1))
+                        .speed(0.25)
+                        .max_decimals(0),
+                )
+                .on_hover_text(
+                    "Island to move, rotate, scale or assign to a UDIM tile (drag or type the index)",
+                );
+            self.control_rects.insert("uv_island", r.rect);
+            ui.label(
+                RichText::new(format!("of {island_count}"))
+                    .size(11.0)
+                    .color(theme::faint()),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = ui
+                    .add(
+                        egui::DragValue::new(&mut self.uv_snap)
+                            .range(0.0..=0.5)
+                            .speed(0.005)
+                            .suffix(" u")
+                            .max_decimals(3),
+                    )
+                    .on_hover_text(
+                        "UV snap grid step: edits snap the island bbox minimum to the nearest multiple (0 = off)",
+                    );
+                self.control_rects.insert("uv_snap", r.rect);
+                ui.label(RichText::new("Snap").size(12.0).color(theme::muted()));
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Move").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    has_uv,
+                    egui::DragValue::new(&mut self.uv_edit_du)
+                        .range(-1.0..=1.0)
+                        .speed(0.005)
+                        .prefix("u ")
+                        .max_decimals(3),
+                )
+                .on_hover_text("Move offset along U in UV units");
+            self.control_rects.insert("uv_move_du", r.rect);
+            let r = ui
+                .add_enabled(
+                    has_uv,
+                    egui::DragValue::new(&mut self.uv_edit_dv)
+                        .range(-1.0..=1.0)
+                        .speed(0.005)
+                        .prefix("v ")
+                        .max_decimals(3),
+                )
+                .on_hover_text("Move offset along V in UV units");
+            self.control_rects.insert("uv_move_dv", r.rect);
+            let r = ui
+                .add_enabled(
+                    has_uv && island_count > 0,
+                    egui::Button::new(RichText::new("Move").size(11.5)),
+                )
+                .on_hover_text(
+                    "Move the selected island by (du, dv) around its bbox centre (undoable, snapped to the Snap grid)",
+                );
+            self.control_rects.insert("uv_move_apply", r.rect);
+            if r.clicked() {
+                let (du, dv) = (self.uv_edit_du, self.uv_edit_dv);
+                self.do_edit_island(IslandEdit::Move { du, dv });
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Rotate").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    has_uv,
+                    egui::DragValue::new(&mut self.uv_edit_deg)
+                        .range(-360.0..=360.0)
+                        .speed(1.0)
+                        .suffix(" deg")
+                        .max_decimals(0),
+                )
+                .on_hover_text("Rotation around the island centre in degrees (counter-clockwise)");
+            self.control_rects.insert("uv_rotate_deg", r.rect);
+            let r = ui
+                .add_enabled(
+                    has_uv && island_count > 0,
+                    egui::Button::new(RichText::new("Rotate").size(11.5)),
+                )
+                .on_hover_text(
+                    "Rotate the selected island around its bbox centre (undoable, snapped to the Snap grid)",
+                );
+            self.control_rects.insert("uv_rotate_apply", r.rect);
+            if r.clicked() {
+                let deg = self.uv_edit_deg;
+                self.do_edit_island(IslandEdit::Rotate { deg });
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Scale").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    has_uv,
+                    egui::DragValue::new(&mut self.uv_edit_scale)
+                        .range(0.1..=10.0)
+                        .speed(0.02)
+                        .suffix(" x")
+                        .max_decimals(3),
+                )
+                .on_hover_text("Scale factor around the island centre (1.0 = unchanged)");
+            self.control_rects.insert("uv_scale_factor", r.rect);
+            let r = ui
+                .add_enabled(
+                    has_uv && island_count > 0,
+                    egui::Button::new(RichText::new("Scale").size(11.5)),
+                )
+                .on_hover_text(
+                    "Scale the selected island around its bbox centre (undoable, snapped to the Snap grid)",
+                );
+            self.control_rects.insert("uv_scale_apply", r.rect);
+            if r.clicked() {
+                let factor = self.uv_edit_scale;
+                self.do_edit_island(IslandEdit::Scale { factor });
+            }
+        });
+        ui.add_space(2.0);
+
+        // ---- Packing controls: margin, rotate-to-fit and fill ratio.
+        theme::section_label(ui, "Packing");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Margin").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    has_uv,
+                    egui::DragValue::new(&mut self.uv_pack_margin)
+                        .range(0.0..=32.0)
+                        .speed(0.25)
+                        .suffix(" px")
+                        .max_decimals(1),
+                )
+                .on_hover_text("Gap between islands in atlas pixels when packing (0 to 32)");
+            self.control_rects.insert("uv_pack_margin", r.rect);
+            let r = ui
+                .checkbox(&mut self.uv_pack_rotate, RichText::new("Rotate").size(12.0).color(theme::text()))
+                .on_hover_text("Rotate islands by 0 or 90 degrees to fit the atlas when packing");
+            self.control_rects.insert("uv_pack_rotate", r.rect);
+            let r = ui
+                .add_enabled(
+                    has_uv,
+                    egui::Button::new(RichText::new("Pack").size(11.5)),
+                )
+                .on_hover_text(
+                    "Repack every island of every used tile with this margin and rotation setting (undoable); reports the fill ratio",
+                );
+            self.control_rects.insert("uv_pack_apply", r.rect);
+            if r.clicked() {
+                self.do_pack_uv();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Fill").size(12.0).color(theme::muted()));
+            ui.label(
+                RichText::new(match (self.uv_fill_ratio, layout_now.as_ref()) {
+                    (Some(fill), Some(l)) => format!(
+                        "{:.1}% · {} island(s) · {} tile(s)",
+                        fill * 100.0,
+                        l.islands.len(),
+                        l.tiles_used().len()
+                    ),
+                    _ => "pack to report the fill ratio".to_owned(),
+                })
+                .size(11.5)
+                .color(theme::text())
+                .family(FontFamily::Monospace),
+            );
+        });
+        ui.add_space(2.0);
+
+        // ---- UDIM tiles: active tile selector and per-island tile assignment.
+        theme::section_label(ui, "UDIM tiles");
+        ui.add_space(2.0);
+        let active_udim = layout_now
+            .as_ref()
+            .map_or(1001, |l| udim_label(l.active_tile));
+        let mut active_edit = active_udim;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Active").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    has_uv,
+                    egui::DragValue::new(&mut active_edit)
+                        .range(1001..=1100)
+                        .speed(1)
+                        .max_decimals(0),
+                )
+                .on_hover_text(
+                    "Active UDIM tile (1001 to 1100): the tile shown in the UV view and targeted by tile edits",
+                );
+            self.control_rects.insert("uv_active_tile", r.rect);
+            if r.changed() {
+                self.do_activate_uv_tile(active_edit);
+            }
+            let tiles_text = match layout_now.as_ref() {
+                Some(l) => {
+                    let t: Vec<String> = l
+                        .tiles_used()
+                        .into_iter()
+                        .map(|t| udim_label(t).to_string())
+                        .collect();
+                    if t.len() > 1 {
+                        format!("used: {}", t.join(", "))
+                    } else {
+                        "single tile".to_owned()
+                    }
+                }
+                None => "no tiles".to_owned(),
+            };
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(tiles_text).size(10.5).color(theme::faint()));
+            });
+        });
+        let island_udim = layout_now.as_ref().map_or(1001, |l| {
+            udim_label(l.islands.get(self.uv_selected_island).map_or(0, |i| i.tile))
+        });
+        let mut island_edit = island_udim;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Island tile").size(12.0).color(theme::muted()));
+            let r = ui
+                .add_enabled(
+                    has_uv,
+                    egui::DragValue::new(&mut island_edit)
+                        .range(1001..=1100)
+                        .speed(1)
+                        .max_decimals(0),
+                )
+                .on_hover_text(
+                    "UDIM tile of the selected island (1001 to 1100); island UVs stay local to their tile and bake and export offset them by the tile",
+                );
+            self.control_rects.insert("uv_island_tile", r.rect);
+            if r.changed() {
+                self.do_set_island_tile(island_edit);
+            }
+        });
+        ui.add_space(2.0);
+
+        if let Some(layout) = layout_now {
             theme::kv_row(
                 ui,
                 "Islands",
@@ -8805,26 +9952,19 @@ impl EditorApp {
             );
             theme::kv_row(
                 ui,
-                "Distortion",
+                "Fit",
                 &format!(
-                    "{:.3} mean / {:.3} max",
-                    layout.angle_distortion, layout.max_angle_distortion
-                ),
-            );
-            theme::kv_row(
-                ui,
-                "Density",
-                &format!(
-                    "{:.1} px/u  ·  cov {:.1}%",
+                    "{:.3}/{:.3} · {:.1} px/u · {:.1}%",
+                    layout.angle_distortion,
+                    layout.max_angle_distortion,
                     layout.texel_density,
                     layout.coverage * 100.0
                 ),
             );
-            theme::kv_row(ui, "Time", &format!("{:.0} ms", layout.ms));
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 let tex = self.uv_canvas.texture(ui.ctx(), &layout);
-                let side = 124.0f32;
+                let side = 68.0f32;
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
                 ui.painter().rect_filled(
                     rect.expand(1.0),
@@ -8838,27 +9978,36 @@ impl EditorApp {
                     Color32::WHITE,
                 );
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("UV view").size(11.5).color(theme::text()));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("UV · {}", udim_label(layout.active_tile)))
+                                .size(11.5)
+                                .color(theme::text()),
+                        );
+                        let r = theme::action_button(
+                            ui,
+                            "download",
+                            "Export OBJ",
+                            false,
+                            has_doc && !self.unwrap_running,
+                        )
+                        .on_hover_text(
+                            "Write the mesh with the active UV set in OBJ (vt and f v/vt/vn); island UVs are offset by their UDIM tile",
+                        );
+                        self.control_rects.insert("uv_export_obj", r.rect);
+                        if r.clicked() {
+                            self.native_export_dialog("obj");
+                        }
+                    });
                     ui.label(
-                        RichText::new("Islands tinted; blue lines are seams.")
-                            .size(10.0)
-                            .color(theme::faint()),
+                        RichText::new(if layout.is_udim() {
+                            "Active tile tinted; blue lines are seams."
+                        } else {
+                            "Islands tinted; blue lines are seams."
+                        })
+                        .size(10.0)
+                        .color(theme::faint()),
                     );
-                    ui.add_space(2.0);
-                    let r = theme::action_button(
-                        ui,
-                        "download",
-                        "Export OBJ",
-                        false,
-                        has_doc && !self.unwrap_running,
-                    )
-                    .on_hover_text(
-                        "Write the mesh with the active UV set in OBJ (vt and f v/vt/vn)",
-                    );
-                    self.control_rects.insert("uv_export_obj", r.rect);
-                    if r.clicked() {
-                        self.native_export_dialog("obj");
-                    }
                 });
             });
         } else {
@@ -9778,6 +10927,8 @@ impl EditorApp {
                             // Drawing is click based; a drag in Draw mode does nothing.
                         } else if self.seam_tool {
                             self.seam_begin(pos, rect);
+                        } else if self.seam_pick {
+                            // Edge picking works on clicks, not drags.
                         } else if self.lasso_tool {
                             self.lasso_begin(pos, rect);
                         } else if self.guide_mode {
@@ -9832,10 +10983,14 @@ impl EditorApp {
                 // the nearest control point of the selected curve.
                 if response.clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        match self.curve_tool {
-                            CurveTool::Draw => self.curve_draw_click(pos, rect),
-                            CurveTool::Edit => self.curve_edit_click(pos, rect),
-                            CurveTool::None => {}
+                        if self.seam_pick {
+                            self.pick_seam_click(pos, rect);
+                        } else {
+                            match self.curve_tool {
+                                CurveTool::Draw => self.curve_draw_click(pos, rect),
+                                CurveTool::Edit => self.curve_edit_click(pos, rect),
+                                CurveTool::None => {}
+                            }
                         }
                     }
                 }
@@ -9870,6 +11025,7 @@ impl EditorApp {
                 if let (Some(pos), Some(world)) = (hover, self.cursor_world) {
                     if self.curve_tool == CurveTool::None
                         && !self.seam_tool
+                        && !self.seam_pick
                         && !self.lasso_tool
                         && (!dragging || self.drag.is_some())
                     {
@@ -9886,6 +11042,8 @@ impl EditorApp {
                 // Corner hint, above the camera preset row along the bottom edge.
                 let hint = if self.seam_tool {
                     "Seam tool  Drag across the surface to paint seam edges     Esc  Close tool"
+                } else if self.seam_pick {
+                    "Pick edge  Click an edge to add it as a seam     Esc  Close tool"
                 } else if self.lasso_tool {
                     "Lasso  Drag a loop around the region to select     Esc  Close tool"
                 } else {

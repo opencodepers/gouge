@@ -124,6 +124,7 @@ fn sample_layout() -> UvLayout {
         angle_distortion: 0.0,
         texel_density: 100.0,
         fallback: false,
+        tile: 0,
     });
     layout
 }
@@ -210,7 +211,7 @@ fn format_v7_round_trips_uv_layouts_per_subtool() {
     let bytes = std::fs::read(&path).unwrap();
     // Header: magic "GOUGE", then the format version as a little-endian u16.
     let version = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
-    assert_eq!(version, 10, "new files use format version 10");
+    assert_eq!(version, 11, "new files use format version 11");
 
     let back = load_doc(&path).unwrap();
     let layout = back.uv_layout().expect("UV layout survives save/load");

@@ -432,6 +432,10 @@ pub struct UvSetInfo {
     pub coverage: f32,
     pub angle_distortion: f32,
     pub texel_density: f32,
+    /// UDIM tiles that hold at least one island (labels such as `1001`).
+    pub tiles: Vec<u32>,
+    /// Active tile index of the set (`0` = UDIM 1001).
+    pub active_tile: u32,
 }
 
 /// Summary of the UV sets of the active subtool.
@@ -3485,6 +3489,12 @@ impl SculptDoc {
                     coverage: l.coverage,
                     angle_distortion: l.angle_distortion,
                     texel_density: l.texel_density,
+                    tiles: l
+                        .tiles_used()
+                        .into_iter()
+                        .map(crate::uv::udim_label)
+                        .collect(),
+                    active_tile: l.active_tile,
                 })
                 .collect(),
         }
@@ -3660,6 +3670,70 @@ impl SculptDoc {
         self.subtools[subtool].active_uv_set = 0;
         self.push_uv_entry("clear UVs", before, before_active, Vec::new(), 0);
         Ok(())
+    }
+
+    /// Replace the active UV set with an edited layout (island move, rotate, scale, pack or
+    /// tile assignment) as one undo step. The layout must not be empty and must describe the
+    /// same mesh as the set it replaces.
+    pub fn replace_active_uv_layout(
+        &mut self,
+        layout: UvLayout,
+        label: &str,
+    ) -> Result<(), String> {
+        if layout.is_empty() {
+            return Err("cannot store an empty UV layout".to_owned());
+        }
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].uv_sets.clone();
+        let before_active = self.subtools[subtool].active_uv_set;
+        let index = self.active_uv_set();
+        let Some(current) = before.get(index) else {
+            return Err("the active subtool has no UV layout to edit: unwrap first".to_owned());
+        };
+        if current.triangles != layout.triangles || current.vertices != layout.vertices {
+            return Err(format!(
+                "edited UV layout ({}/{} vertices/triangles) does not match the active set ({}/{}): unwrap again",
+                layout.vertices, layout.triangles, current.vertices, current.triangles
+            ));
+        }
+        let mut after = before.clone();
+        after[index] = layout;
+        self.subtools[subtool].uv_sets = after.clone();
+        self.subtools[subtool].active_uv_set = index;
+        self.push_uv_entry(label, before, before_active, after, index);
+        Ok(())
+    }
+
+    /// Select the active UDIM tile of the active UV set (0 = UDIM 1001, up to 99 = UDIM
+    /// 1100). Returns the previous tile. Undoable.
+    pub fn activate_uv_tile(&mut self, tile: u32) -> Result<u32, String> {
+        if tile >= crate::uv::MAX_UDIM_TILES {
+            return Err(format!(
+                "tile {tile} is outside 0..{}",
+                crate::uv::MAX_UDIM_TILES - 1
+            ));
+        }
+        let subtool = self.active_subtool;
+        let index = self.active_uv_set();
+        let Some(current) = self.subtools[subtool].uv_sets.get(index) else {
+            return Err("the active subtool has no UV layout: unwrap first".to_owned());
+        };
+        let before_tile = current.active_tile;
+        if before_tile == tile {
+            return Ok(before_tile);
+        }
+        let before = self.subtools[subtool].uv_sets.clone();
+        let mut after = before.clone();
+        after[index].active_tile = tile;
+        self.subtools[subtool].uv_sets = after.clone();
+        self.push_uv_entry(
+            &format!("activate UV tile {}", crate::uv::udim_label(tile)),
+            before,
+            index,
+            after,
+            index,
+        );
+        Ok(before_tile)
     }
 
     /// Manually painted seam segments of the active subtool (world space).

@@ -64,7 +64,7 @@ fn v14_curve_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names.len(), 88, "tool count");
+    assert_eq!(names.len(), 94, "tool count");
     for tool in [
         "add_curve",
         "edit_curve",

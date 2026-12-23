@@ -74,7 +74,7 @@ fn file_names(dir: &std::path::Path) -> Vec<String> {
 fn v17_mcp_schemas_and_new_tools() {
     let mut s = Server::new();
     let tools = tool_list(&mut s);
-    assert_eq!(tools.len(), 88, "tool count is 88");
+    assert_eq!(tools.len(), 94, "tool count is 94");
     let def = |name: &str| {
         tools
             .iter()
@@ -561,6 +561,7 @@ fn v17_mcp_multiscale_selective_cage_bake_and_renders() {
         file_names(&tt_out),
         vec![
             "turntable.gif",
+            "turntable.webp",
             "turntable_000.png",
             "turntable_001.png",
             "turntable_002.png",

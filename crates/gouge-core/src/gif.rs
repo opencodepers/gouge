@@ -12,7 +12,7 @@ fn q5(v: u8) -> u32 {
 }
 
 /// Build a 256-colour palette from sampled RGBA pixels with median cut.
-fn median_cut(frames: &[Vec<u8>], channels: usize) -> Vec<[u8; 3]> {
+fn median_cut(frames: &[&[u8]], channels: usize) -> Vec<[u8; 3]> {
     // Sample at most about 100k pixels evenly across all frames.
     let total_px: usize = frames
         .iter()
@@ -234,13 +234,28 @@ fn push_subblocks(out: &mut Vec<u8>, data: &[u8]) {
     out.push(0);
 }
 
-/// Encode RGBA8 frames as an animated, looping GIF89a. `delay_cs` is the frame delay in
-/// hundredths of a second (2 = 50 fps, 4 = 25 fps, 5 = 20 fps).
+/// Encode RGBA8 frames as an animated, looping GIF89a with one global 256-colour palette.
+/// `delay_cs` is the frame delay in hundredths of a second (2 = 50 fps, 4 = 25 fps,
+/// 5 = 20 fps).
 pub fn encode_gif(
     width: u32,
     height: u32,
     frames: &[Vec<u8>],
     delay_cs: u16,
+) -> Result<Vec<u8>, String> {
+    encode_gif_with(width, height, frames, delay_cs, false)
+}
+
+/// Encode RGBA8 frames as an animated, looping GIF89a. When `per_frame_palette` is true the
+/// file has no global colour table: every frame carries its own 256-colour local palette built
+/// from that frame alone, which keeps the colours of one frame from being spent on another.
+/// When it is false the output is byte-identical to [`encode_gif`].
+pub fn encode_gif_with(
+    width: u32,
+    height: u32,
+    frames: &[Vec<u8>],
+    delay_cs: u16,
+    per_frame_palette: bool,
 ) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return Err(format!(
@@ -259,17 +274,34 @@ pub fn encode_gif(
             ));
         }
     }
-    let palette = median_cut(frames, 4);
+    let global_palette = if per_frame_palette {
+        None
+    } else {
+        Some(median_cut(
+            &frames.iter().map(|f| f.as_slice()).collect::<Vec<_>>(),
+            4,
+        ))
+    };
     let mut out: Vec<u8> = Vec::with_capacity(want / 2 * frames.len() + 1024);
     out.extend_from_slice(b"GIF89a");
     out.extend_from_slice(&(width as u16).to_le_bytes());
     out.extend_from_slice(&(height as u16).to_le_bytes());
-    // Global colour table, 8-bit resolution, 256 entries.
-    out.push(0xF7);
-    out.push(0);
-    out.push(0);
-    for p in &palette {
-        out.extend_from_slice(p);
+    match &global_palette {
+        Some(palette) => {
+            // Global colour table, 8-bit resolution, 256 entries.
+            out.push(0xF7);
+            out.push(0);
+            out.push(0);
+            for p in palette {
+                out.extend_from_slice(p);
+            }
+        }
+        None => {
+            // No global colour table; colour resolution 8 bits, no sort, no table.
+            out.push(0x70);
+            out.push(0);
+            out.push(0);
+        }
     }
     // NETSCAPE2.0 loop forever.
     out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
@@ -281,13 +313,25 @@ pub fn encode_gif(
         out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]);
         out.extend_from_slice(&delay_cs.to_le_bytes());
         out.extend_from_slice(&[0x00, 0x00]);
-        // Image descriptor: full frame, global colour table.
+        // Image descriptor: full frame.
         out.push(0x2C);
         out.extend_from_slice(&[0, 0, 0, 0]);
         out.extend_from_slice(&(width as u16).to_le_bytes());
         out.extend_from_slice(&(height as u16).to_le_bytes());
-        out.push(0);
-        let indices = index_frame(frame, 4, &palette, &mut cache);
+        let indices = if let Some(palette) = &global_palette {
+            // Global colour table.
+            out.push(0);
+            index_frame(frame, 4, palette, &mut cache)
+        } else {
+            // Local colour table: flag set, 8-bit resolution, 256 entries.
+            let palette = median_cut(&[frame.as_slice()], 4);
+            out.push(0x87);
+            for p in &palette {
+                out.extend_from_slice(p);
+            }
+            let mut local_cache: HashMap<u32, u8> = HashMap::new();
+            index_frame(frame, 4, &palette, &mut local_cache)
+        };
         out.push(8); // LZW minimum code size
         let lzw = lzw_encode(&indices);
         push_subblocks(&mut out, &lzw);

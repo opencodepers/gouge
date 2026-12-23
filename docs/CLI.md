@@ -956,4 +956,123 @@ JSON adds `seams` (bool), `cage` (envelope or null) and `overlay_lines` (number 
 
 ### `gouge-editor` screenshot flags (v1.7.0)
 
-`--bake-space cage`, `--cage-envelope F`, `--cage-preview`, `--bake-select`, `--bake-wide`, `--lasso "x,y,z;…"`, `--lasso-feather F`, `--seams "x,y,z;…"`, `--uv-new-set`, `--turntable`; `--bake-maps` accepts `ao_wide` and `curvature_wide`; `--view` accepts `select`. Apply order: open/demo, view, tab, preview, curve, deformers, shell, thickness check, brush, clip mode, shell copy, rays and cone, seams, lasso, unwrap, new UV set, bake, turntable, falloff. Default MCP server version `1.7.0` and 88 tools.
+`--bake-space cage`, `--cage-envelope F`, `--cage-preview`, `--bake-select`, `--bake-wide`, `--lasso "x,y,z;…"`, `--lasso-feather F`, `--seams "x,y,z;…"`, `--uv-new-set`, `--turntable`; `--bake-maps` accepts `ao_wide` and `curvature_wide`; `--view` accepts `select`. Apply order: open/demo, view, tab, preview, curve, deformers, shell, thickness check, brush, clip mode, shell copy, rays and cone, seams, lasso, unwrap, new UV set, bake, turntable, falloff. v1.7.0 default MCP server version `1.7.0` and 88 tools (v1.8.0 raises this to `1.8.0` and 94 tools).
+
+## v1.8.0 hand UV editing and UDIM, offset-shell cage projection, cone AO and 32-bit float EXR, orbit turntable and WebP
+
+67 commands (no new subcommand); `uv`, `seam`, `unwrap`, `bake`, `turntable` and `batch` gain options. `.gouge` moves to **format version 11**. Details and limits in [BAKING.md](BAKING.md); measured numbers in [PERFORMANCE.md](PERFORMANCE.md).
+
+### `gouge uv` hand editing, packing and UDIM tiles
+
+`gouge uv PATH [options]`. The v1.3/v1.7 viewing, listing and set actions are unchanged (`--set`, `--list`, `--activate N`, `--remove N`); `--list` and plain view also report `tiles` (UDIM labels in use), `active_tile`, `active_udim` and `is_udim`. The new actions edit the **active** UV set and are one undo step each; pass exactly one action per call.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--islands` | off | List the islands of the active (or `--set`) set: index, triangles, tile/UDIM, bbox, UV/world area, distortion, texel density |
+| `--move ISLAND --du F --dv F` | 0, 0 | Move island `ISLAND` by (du, dv) UV units inside its tile |
+| `--rotate ISLAND --deg F` | 0 | Rotate island `ISLAND` counter-clockwise by `F` degrees around its bbox centre |
+| `--scale ISLAND --factor F` | 1 | Scale island `ISLAND` by `F` (0.01 to 1000) around its bbox centre |
+| `--snap F` | 0 | UV snap grid step for `--move`, `--rotate` and `--scale` (0 = off): the island is translated so its bbox minimum is a multiple of `F` |
+| `--pack` | off | Repack every island of every used tile with one uniform scale per tile |
+| `--margin-px F` | 2 | Packing margin in atlas pixels, 0 to 32 (use with `--pack`) |
+| `--no-rotate` | off | Pack without rotating islands to their minimum-area rectangle or 90 degree turns |
+| `--tile ISLAND --udim N` | — | Assign island `ISLAND` to UDIM tile `N` (1001 to 1100) |
+| `--activate-tile N` | — | Make UDIM tile `N` (1001 to 1100) the active tile of the active UV set |
+
+Island UVs stay tile-local inside `[0,1]^2`; edits clamp them to the tile. JSON for edits: `action` (`move`, `rotate`, `scale`), `island`, `bbox_before`, `bbox_after`, `snapped`, `snap`, `tiles`, `active_tile`, `coverage`, `undo_depth`, `saved`, `saved_bytes`. Pack JSON: `action: "pack"`, `islands`, `tiles`, `fill_ratio` (mean covered fraction of the used tiles, 0..1), `margin_px`, `rotate_to_fit`, `coverage`. Tile JSON: `action: "tile"`, `island`, `tile` (0-based), `udim`, `tiles`, `coverage`. Activate-tile JSON: `action: "activate_tile"`, `previous`, `active_tile`, `active_udim`, `tiles`. `--islands` JSON: `islands` array with `index`, `triangles`, `tile`, `udim`, `bbox`, `uv_area`, `world_area`, `angle_distortion`, `texel_density`.
+
+```bash
+gouge uv head.gouge --islands --json
+gouge uv head.gouge --move 0 --du -0.02 --dv 0.03 --snap 0.05 --json
+gouge uv head.gouge --rotate 0 --deg 15 --snap 0.05 --json
+gouge uv head.gouge --scale 0 --factor 0.9 --snap 0.05 --json
+gouge uv head.gouge --pack --margin-px 2 --json
+gouge uv head.gouge --pack --margin-px 2 --no-rotate --json
+gouge uv head.gouge --tile 0 --udim 1002 --json
+gouge uv head.gouge --activate-tile 1002 --json
+```
+
+### `gouge seam` per-edge picking
+
+`gouge seam PATH [--pick --origin "x,y,z" --direction "dx,dy,dz" | --view VIEW --u U --v V | --points "x,y,z;…" [--radius R] | --clear | --list] [--json]`. Exactly one operation. `--pick` casts a ray against the active level's mesh and picks the triangle edge nearest the hit point in the triangle plane; `--view` picks the edge nearest to view coordinates `u`, `v` (0..1) in an orthographic view (`front`, `back`, `left`, `right`, `top`, `bottom`; `u` 0 = left, `v` 0 = top). The picked edge is added to the subtool's seam list (undoable) and cut by the next unwrap. JSON: `action: "pick"`, `pick` (`triangle`, `edge`, `edge_slot`, `points`, `midpoint`, `length`), `added`, `segments`, `total_length`, `undo_depth`, `saved`, `saved_bytes`; an error when no edge is hit.
+
+```bash
+gouge seam head.gouge --pick --origin 0,0,3 --direction 0,0,-1 --json
+gouge seam head.gouge --view front --u 0.5 --v 0.35 --json
+```
+
+### `gouge unwrap` rotate-to-fit
+
+`gouge unwrap PATH [...] [--no-rotate] [--json]`: `--no-rotate` sets `UvOptions.rotate_to_fit = false`, keeping islands in their solved orientation instead of rotating them to their minimum-area rectangle or 90 degree turns while packing (default: rotate). JSON adds `rotate_to_fit`.
+
+### `gouge export` with UDIM UVs
+
+OBJ export writes `vt` in global UDIM coordinates (`uv.udim_uv`: island UV plus the tile cell origin; tile 0 adds 0, so single-tile output is unchanged). JSON adds `uv_udim` (bool) and `uv_tiles` (UDIM labels in use); the text output notes the tiles when there is more than one. Batch `export` does the same.
+
+### `gouge bake` with offset-shell cage, cone AO and 32-bit float EXR
+
+Full tables in [BAKING.md](BAKING.md). New flags since v1.7.0:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--cage-mode ray\|offset` | ray | Cage projection: `ray` is the v1.7.0 single inward ray (unchanged); `offset` is the offset-shell projection |
+| `--margin F` | 0 | Per-vertex bake margin in world units, -0.5 to 0.5 (offset mode): outer shell at `(envelope + margin).max(0)`, inner bound at `margin - envelope` |
+| `--cage-rays N` | 5 | Rays per texel inside the cone of the offset shell, 1 to 9 |
+| `--cage-cone F` | 20 | Cone half-angle in degrees around the low normal, 0 to 60 (offset mode) |
+| `--ao-cone` | off | Trace cone AO from `--ao-samples` rays instead of the 12-direction hemisphere estimate (AO map only) |
+| `--ao-samples N` | 64 | Cone AO rays per texel, 1 to 256 |
+| `--ao-cone-deg F` | 60 | Cone AO half-angle in degrees, 0 to 90 |
+| `--ao-denoise N` | 1 | 3 x 3 denoise passes over cone AO, 0 to 4; ignored unless `--ao-cone` is on |
+| `--format exr32` | — | 32-bit float uncompressed OpenEXR (UV and cage), accepted by `--format` beside `png`, `png16` and `exr`; AO and curvature stay unclamped |
+
+- UV and cage JSON add `map_coverage`: one entry per map per tile `{map, tile, covered, pixels, coverage}` (`tile` 0-based, 0 = UDIM 1001), plus the option values (`cage_mode`, `margin`, `cage_rays`, `cage_cone` for cage; `ao_cone`, `ao_samples`, `ao_cone_deg`, `ao_denoise` for both). Text output prints a `map coverage:` block with one line per entry; the file list keeps the per-file rounded coverage.
+- With UDIM tiles, UV and cage bakes write one file per used tile: `{map}_{udim}.png`, `{map}_{udim}_16.png` or `{map}_{udim}.exr` (for example `normal_1001.png`, `normal_1002.png`). Single-tile layouts keep the old names.
+- Batch step `bake` accepts `cage_mode`, `margin`, `cage_rays`, `cage_cone`, `ao_cone`, `ao_samples`, `ao_cone_deg`, `ao_denoise` and `format: "exr32"` and prints the `map_coverage` lines.
+
+### `gouge turntable` orbit path, per-frame GIF palettes and WebP
+
+The v1.7.0 flags stay. New flags:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--path spin\|orbit` | spin | `spin` rotates the mesh around `--axis` with a fixed camera (unchanged); `orbit` moves the camera around the static mesh |
+| `--end F` | start + 360 | Orbit end azimuth in degrees (azimuth runs from `--start` to `--end` inclusive over the frames) |
+| `--elevation F` | 15 | Orbit camera elevation in degrees, -89 to 89 |
+| `--radius F` | fitted | Orbit camera distance from the mesh centre in world units (default: the fitted camera distance at `--start`) |
+| `--gif-palette global\|frame` | global | `global` shares one 256-colour palette across frames; `frame` builds one palette per frame |
+
+Every turntable export now also writes **`turntable.webp`** next to the PNG sequence and `turntable.gif` (`encode_webp_anim`, lossless VP8L literal frames, 25 fps = 40 ms). JSON adds `path`, `end_deg`, `elevation_deg`, `radius` (orbit values), `gif_palette`, `delay_ms`, `webp` (path) and `webp_bytes`. `--axis` still selects the spin axis. Batch step `turntable` accepts `path`, `end_deg` (or `end`), `elevation_deg` (or `elevation`), `radius` and `gif_palette`.
+
+### Batch steps added or changed in v1.8.0
+
+**New step `uv`** (the v1.7.0 `uv_sets` step is unchanged):
+
+```json
+{"cmd": "uv", "action": "show"}
+{"cmd": "uv", "action": "islands"}
+{"cmd": "uv", "action": "edit", "island": 0, "edit": "move", "du": -0.02, "dv": 0.03, "snap": 0.05}
+{"cmd": "uv", "action": "edit", "island": 0, "edit": "rotate", "deg": 15, "snap": 0.05}
+{"cmd": "uv", "action": "edit", "island": 0, "edit": "scale", "factor": 0.9, "snap": 0.05}
+{"cmd": "uv", "action": "pack", "margin_px": 2, "rotate_to_fit": true}
+{"cmd": "uv", "action": "tile", "island": 0, "udim": 1002}
+{"cmd": "uv", "action": "activate_tile", "udim": 1002}
+```
+
+Other batch changes: `unwrap` accepts `rotate_to_fit` (default true) or `no_rotate: true`; `seam` accepts `pick: {"origin": [x, y, z], "direction": [dx, dy, dz]}` or `view`, `u`, `v`; `export` writes UDIM UVs; `bake` accepts the new cage, cone AO, denoise and `format: "exr32"` fields; `turntable` accepts the orbit and palette fields. Example:
+
+```json
+{"steps": [
+  {"cmd": "new", "shape": "head", "res": 24, "path": "b.gouge"},
+  {"cmd": "unwrap"},
+  {"cmd": "uv", "action": "pack", "margin_px": 2},
+  {"cmd": "uv", "action": "move", "island": 0, "du": -0.02, "dv": 0.03, "snap": 0.05},
+  {"cmd": "uv", "action": "tile", "island": 0, "udim": 1002},
+  {"cmd": "seam", "view": "front", "u": 0.5, "v": 0.35},
+  {"cmd": "bake", "space": "uv", "out": "uv", "res": 256, "maps": ["normal", "ao"], "format": "exr32", "ao_cone": true, "ao_samples": 64, "ao_denoise": 1},
+  {"cmd": "turntable", "out": "turn", "frames": 12, "res": 256, "path": "orbit", "end_deg": 360, "elevation_deg": 20, "gif_palette": "frame"}
+]}
+```
+
+### `gouge-editor` screenshot flags (v1.8.0)
+
+`--cage-mode ray|offset`, `--bake-margin F`, `--cage-rays N`, `--cage-cone F`, `--ao-cone`, `--ao-samples N`, `--ao-cone-deg F`, `--ao-denoise N`, `--uv-island N`, `--uv-snap F`, `--uv-pack-margin F`, `--uv-no-pack-rotate`, `--uv-tile N`, `--uv-pick-edge`, `--turntable-orbit`, `--turntable-end F`, `--turntable-elevation F`, `--turntable-radius F`, `--gif-per-frame`; `--bake-format` accepts `exr32`. Default MCP server version `1.8.0` and 94 tools.

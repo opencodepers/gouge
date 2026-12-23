@@ -219,16 +219,20 @@ pub enum BakeFormat {
     Png16,
     /// Uncompressed half-float RGB OpenEXR.
     Exr,
+    /// Uncompressed 32-bit float OpenEXR (v1.8.0): RGB for normal and colour, one `Y`
+    /// channel for AO, curvature and the other scalar maps, unclamped.
+    Exr32,
 }
 
 impl BakeFormat {
-    pub const NAMES: [&str; 3] = ["png", "png16", "exr"];
+    pub const NAMES: [&str; 4] = ["png", "png16", "exr", "exr32"];
 
     pub fn name(self) -> &'static str {
         match self {
             BakeFormat::Png8 => "png8",
             BakeFormat::Png16 => "png16",
             BakeFormat::Exr => "exr",
+            BakeFormat::Exr32 => "exr32",
         }
     }
 
@@ -238,6 +242,7 @@ impl BakeFormat {
             BakeFormat::Png8 => "png",
             BakeFormat::Png16 => "png16",
             BakeFormat::Exr => "exr",
+            BakeFormat::Exr32 => "exr32",
         }
     }
 
@@ -246,6 +251,7 @@ impl BakeFormat {
             "png" | "png8" | "png-8" | "8" => Some(BakeFormat::Png8),
             "png16" | "png-16" | "16" => Some(BakeFormat::Png16),
             "exr" | "openexr" | "half" => Some(BakeFormat::Exr),
+            "exr32" | "exr-32" | "exr_f32" | "float" | "openexr32" => Some(BakeFormat::Exr32),
             _ => None,
         }
     }
@@ -254,7 +260,7 @@ impl BakeFormat {
     pub fn ext(self) -> &'static str {
         match self {
             BakeFormat::Png8 | BakeFormat::Png16 => "png",
-            BakeFormat::Exr => "exr",
+            BakeFormat::Exr | BakeFormat::Exr32 => "exr",
         }
     }
 }
@@ -343,6 +349,17 @@ pub struct UvBakeOptions {
     /// Edge bleed in pixels: uncovered pixels within this distance of an island copy the
     /// nearest covered pixel so mip chains do not bleed background colour (0 to 32).
     pub padding: u32,
+    /// Cone-traced ambient occlusion (v1.8.0): trace `ao_samples` rays inside a cone of
+    /// half-angle `ao_cone_deg` around the surface normal instead of the 12-direction
+    /// horizon estimate. Both `ao` and `ao_wide` use it.
+    pub ao_cone: bool,
+    /// Rays traced per texel in cone-traced AO (1 to 256).
+    pub ao_samples: u32,
+    /// Half-angle of the AO sample cone in degrees (0 to 90; 90 is the full hemisphere).
+    pub ao_cone_deg: f32,
+    /// Denoise passes over the AO map (0 to 4). Each pass is a 3 x 3 weighted average over
+    /// covered neighbours (centre 4, edges 2, corners 1); 0 leaves the raw trace.
+    pub ao_denoise: u32,
 }
 
 impl Default for UvBakeOptions {
@@ -370,6 +387,10 @@ impl Default for UvBakeOptions {
             thickness_steps: 64,
             thickness_max_voxels: 48.0,
             padding: 4,
+            ao_cone: false,
+            ao_samples: 64,
+            ao_cone_deg: 60.0,
+            ao_denoise: 1,
         }
     }
 }
@@ -466,6 +487,15 @@ impl UvBakeOptions {
         if self.padding > 32 {
             return Err("padding must be in 0..=32 pixels".to_owned());
         }
+        if !(1..=256).contains(&self.ao_samples) {
+            return Err("ao_samples must be in 1..=256".to_owned());
+        }
+        if !(self.ao_cone_deg.is_finite() && (0.0..=90.0).contains(&self.ao_cone_deg)) {
+            return Err("ao_cone_deg must be in 0..=90 degrees".to_owned());
+        }
+        if self.ao_denoise > 4 {
+            return Err("ao_denoise must be in 0..=4 passes".to_owned());
+        }
         Ok(())
     }
 }
@@ -475,6 +505,58 @@ pub const CAGE_MAP_NAMES: [&str; 3] = ["normal", "ao", "curvature"];
 /// Smallest and largest cage envelope in world units.
 pub const MIN_CAGE_ENVELOPE: f32 = 0.0;
 pub const MAX_CAGE_ENVELOPE: f32 = 2.0;
+/// Smallest and largest per-vertex bake margin in world units.
+pub const MIN_CAGE_MARGIN: f32 = -0.5;
+pub const MAX_CAGE_MARGIN: f32 = 0.5;
+/// Largest secondary ray tilt of the offset-shell cage projection, in degrees.
+pub const MAX_CAGE_CONE_DEG: f32 = 60.0;
+
+/// How a cage bake finds the high surface (v1.8.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CageMode {
+    /// The v1.7.0 cage: one ray per texel from `point + normal * envelope` along `-normal`.
+    /// Default, so existing files, CLI calls and tests keep the old behaviour.
+    Ray,
+    /// Offset-shell projection: the low mesh is pushed out along its vertex normals by
+    /// `envelope + margin` (the per-vertex bake margin) to make an outer shell, and pulled
+    /// in to `margin - envelope` for an inner bound; several rays inside a cone of half-angle
+    /// `cone_deg` are cast from the outer shell inward, and the high hit nearest to the low
+    /// point inside the shell wins.
+    Offset,
+}
+
+impl CageMode {
+    pub const NAMES: [&str; 2] = ["ray", "offset"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CageMode::Ray => "ray",
+            CageMode::Offset => "offset",
+        }
+    }
+
+    /// Short selector label used by CLI and editor.
+    pub fn label(self) -> &'static str {
+        match self {
+            CageMode::Ray => "Cage ray",
+            CageMode::Offset => "Offset shell",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<CageMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "ray" | "cage" | "single" => Some(CageMode::Ray),
+            "offset" | "shell" | "offset-shell" => Some(CageMode::Offset),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CageMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
 
 /// Settings for a high-to-low cage bake: cast from a cage around the low mesh (the active
 /// level's mesh) inward to the high source and bake the detail into the low mesh's UV layout
@@ -504,6 +586,27 @@ pub struct CageBakeOptions {
     pub padding: u32,
     /// Selective bake: AO and curvature only change texels inside the lasso selection.
     pub select_only: bool,
+    /// Cage projection mode (v1.8.0): `Ray` keeps the v1.7.0 single ray; `Offset` uses the
+    /// offset shell.
+    pub mode: CageMode,
+    /// Per-vertex bake margin in world units (-0.5 to 0.5): each low vertex of the offset
+    /// shell is pushed by `envelope + margin` along its normal. Positive moves the shell
+    /// outward, negative pulls it inside the low surface. Ignored by `CageMode::Ray`.
+    pub margin: f32,
+    /// Number of rays cast from each outer-shell point (1 to 9: one centre ray plus
+    /// `rays - 1` tilted rays). Ignored by `CageMode::Ray`.
+    pub rays: u32,
+    /// Half-angle of the offset-shell ray cone in degrees (0 to 60). Ignored by
+    /// `CageMode::Ray`.
+    pub cone_deg: f32,
+    /// Cone-traced AO on the high field (v1.8.0), same meaning as in `UvBakeOptions`.
+    pub ao_cone: bool,
+    /// Rays traced per texel in cone-traced AO (1 to 256).
+    pub ao_samples: u32,
+    /// Half-angle of the AO sample cone in degrees (0 to 90).
+    pub ao_cone_deg: f32,
+    /// Denoise passes over the AO map (0 to 4).
+    pub ao_denoise: u32,
 }
 
 impl Default for CageBakeOptions {
@@ -522,6 +625,14 @@ impl Default for CageBakeOptions {
             curvature_radius_voxels: 4.0,
             padding: 4,
             select_only: false,
+            mode: CageMode::Ray,
+            margin: 0.0,
+            rays: 5,
+            cone_deg: 20.0,
+            ao_cone: false,
+            ao_samples: 64,
+            ao_cone_deg: 60.0,
+            ao_denoise: 1,
         }
     }
 }
@@ -594,8 +705,48 @@ impl CageBakeOptions {
         if self.padding > 32 {
             return Err("padding must be in 0..=32 pixels".to_owned());
         }
+        if !(self.margin.is_finite() && (MIN_CAGE_MARGIN..=MAX_CAGE_MARGIN).contains(&self.margin))
+        {
+            return Err(format!(
+                "bake margin {:.3} is outside {MIN_CAGE_MARGIN}..={MAX_CAGE_MARGIN}",
+                self.margin
+            ));
+        }
+        if !(1..=9).contains(&self.rays) {
+            return Err("cage rays must be in 1..=9".to_owned());
+        }
+        if !(self.cone_deg.is_finite() && (0.0..=MAX_CAGE_CONE_DEG).contains(&self.cone_deg)) {
+            return Err(format!(
+                "cage cone {:.1} is outside 0..={MAX_CAGE_CONE_DEG} degrees",
+                self.cone_deg
+            ));
+        }
+        if !(1..=256).contains(&self.ao_samples) {
+            return Err("ao_samples must be in 1..=256".to_owned());
+        }
+        if !(self.ao_cone_deg.is_finite() && (0.0..=90.0).contains(&self.ao_cone_deg)) {
+            return Err("ao_cone_deg must be in 0..=90 degrees".to_owned());
+        }
+        if self.ao_denoise > 4 {
+            return Err("ao_denoise must be in 0..=4 passes".to_owned());
+        }
         Ok(())
     }
+}
+
+/// Coverage of one output map (one file): how many texels of its raster hit the surface.
+#[derive(Clone, Debug, Serialize)]
+pub struct MapCoverage {
+    /// Map name (`normal`, `ao`, `curvature`, ...).
+    pub map: String,
+    /// UDIM tile index (0 for single-tile bakes; 0 = UDIM 1001 when the layout uses tiles).
+    pub tile: u32,
+    /// Texels that hit the surface.
+    pub covered: u32,
+    /// Total texels in the map (`width * height`).
+    pub pixels: u32,
+    /// `covered / pixels`.
+    pub coverage: f32,
 }
 
 /// Result of one UV-space bake.
@@ -610,6 +761,9 @@ pub struct UvBakeResult {
     pub files: Vec<BakeFile>,
     /// Pixels of the largest map that fall inside an island (0..1 coverage).
     pub coverage: f32,
+    /// Per-file coverage (v1.8.0): one entry per map, and per map and UDIM tile when the
+    /// layout spans tiles.
+    pub map_coverage: Vec<MapCoverage>,
     pub islands: usize,
     /// Wall time of the bake in milliseconds (excluding file writes).
     pub ms: f64,

@@ -44,15 +44,18 @@ impl UvCanvas {
         mix(uv.triangles as u64);
         mix(uv.ms.to_bits());
         mix(uv.angle_deg.to_bits() as u64);
+        mix(uv.active_tile as u64);
         mix(mode as u64 + 1);
         mix(size as u64);
-        if let Some(u) = uv.uvs.first() {
-            mix(u[0].to_bits() as u64);
-            mix(u[1].to_bits() as u64);
+        // Hash every corner and island tile so island edits, tile assignments and repacks
+        // always rebuild the atlas texture.
+        for c in &uv.uvs {
+            mix(c[0].to_bits() as u64);
+            mix(c[1].to_bits() as u64);
         }
-        if let Some(u) = uv.uvs.last() {
-            mix(u[0].to_bits() as u64);
-            mix(u[1].to_bits() as u64);
+        for isl in &uv.islands {
+            mix(isl.tile as u64);
+            mix(isl.uv_area.to_bits() as u64);
         }
         h
     }
@@ -138,6 +141,17 @@ impl UvCanvas {
             let id = *island_ids.entry(root).or_insert(next);
             *slot = id;
         }
+        // Only draw the islands that live on the active UDIM tile. Island UVs are tile-local,
+        // so different tiles would otherwise overlap in the single atlas view.
+        let tri_on_active_tile = |t: usize| -> bool {
+            if !uv.is_udim() || uv.tri_island.len() != tris {
+                return true;
+            }
+            let island = uv.tri_island[t] as usize;
+            uv.islands
+                .get(island)
+                .is_none_or(|isl| isl.tile == uv.active_tile)
+        };
         let island_colors: Vec<Color32> = (0..island_ids.len())
             .map(|i| island_tint(i, mode))
             .collect();
@@ -150,6 +164,9 @@ impl UvCanvas {
         // Fill every triangle with its island tint blended over the checker.
         let mut uv_px: Vec<(f32, f32)> = uv.uvs.iter().map(|c| to_px(*c)).collect();
         for t in 0..tris {
+            if !tri_on_active_tile(t) {
+                continue;
+            }
             let (a, b, c) = (uv_px[t * 3], uv_px[t * 3 + 1], uv_px[t * 3 + 2]);
             let min_x = a.0.min(b.0).min(c.0).floor().max(0.0) as usize;
             let max_x = (a.0.max(b.0).max(c.0).ceil() as usize).min(s - 1);
@@ -192,6 +209,9 @@ impl UvCanvas {
         let mut edge_info: std::collections::HashMap<EdgeKey, (u32, usize)> =
             std::collections::HashMap::with_capacity(tris * 3);
         for t in 0..tris {
+            if !tri_on_active_tile(t) {
+                continue;
+            }
             for k in 0..3 {
                 let p = quant(uv.uvs[t * 3 + k]);
                 let q = quant(uv.uvs[t * 3 + (k + 1) % 3]);
@@ -205,6 +225,9 @@ impl UvCanvas {
         }
         let mut seams: Vec<((f32, f32), (f32, f32))> = Vec::new();
         for t in 0..tris {
+            if !tri_on_active_tile(t) {
+                continue;
+            }
             for k in 0..3 {
                 let i0 = t * 3 + k;
                 let i1 = t * 3 + (k + 1) % 3;

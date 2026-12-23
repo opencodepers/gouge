@@ -158,8 +158,8 @@ fn uv_sets_and_seams_round_trip_in_format_v10() {
     save_doc(&doc, &path).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(&bytes[..6], b"GOUGE\0");
-    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 10);
-    assert_eq!(fileio::FORMAT_VERSION, 10);
+    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 11);
+    assert_eq!(fileio::FORMAT_VERSION, 11);
     let loaded = load_doc(&path).unwrap();
     assert_eq!(loaded.uv_set_count(), 2);
     assert_eq!(loaded.active_uv_set(), 0);

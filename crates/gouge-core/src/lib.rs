@@ -23,6 +23,7 @@ pub mod threads;
 pub mod uv;
 pub mod volume;
 pub mod voxelize;
+pub mod webp;
 
 pub use bake::{
     bake_maps, write_bake_files, BakeFile, BakeFormat, BakeOptions, BakeResult, BakeView,
@@ -50,7 +51,7 @@ pub use doc::{
     UvSetsInfo, MM_PER_UNIT,
 };
 pub use fileio::{load_doc, save_doc};
-pub use gif::encode_gif;
+pub use gif::{encode_gif, encode_gif_with};
 pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};
 pub use provider::{hosted_image, provider_blockout, PROVIDER_KEY_ENV, PROVIDER_URL_ENV};
 pub use select::{SeamInfo, SelectMode, SelectStats, SelectionInfo};
@@ -62,6 +63,7 @@ pub use shell::{
 pub use uv::{UvIsland, UvLayout, UvOptions};
 pub use volume::{Block, BlockSnapshot, Volume, VolumeStats, BAND, BLOCK, BLOCK_POINTS};
 pub use voxelize::voxelize_mesh;
+pub use webp::encode_webp_anim;
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

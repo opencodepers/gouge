@@ -1480,6 +1480,71 @@ pub fn render_turntable_frames(
     Ok(out)
 }
 
+/// Render `frames` camera-orbit turntable images: the camera moves around the mesh bounds
+/// centre from `start_deg` to `end_deg` azimuth (inclusive over the frames) at a fixed
+/// `elevation_deg` and `radius`, while the mesh stays still. Returns one RGBA8 image per frame
+/// (row 0 at the top).
+#[allow(clippy::too_many_arguments)]
+pub fn render_orbit_frames(
+    renderer: &mut Renderer,
+    mesh: &gouge_mesh::Mesh,
+    colors: Option<&[[f32; 3]]>,
+    materials: Option<&[u8]>,
+    settings: &RenderSettings,
+    frames: u32,
+    start_deg: f32,
+    end_deg: f32,
+    elevation_deg: f32,
+    radius: f32,
+) -> Result<Vec<Vec<u8>>, String> {
+    if !(1..=720).contains(&frames) {
+        return Err(format!("turntable frames {frames} are outside 1..=720"));
+    }
+    if !(start_deg.is_finite() && end_deg.is_finite()) {
+        return Err("orbit start and end angles must be numbers".to_owned());
+    }
+    if !(elevation_deg.is_finite() && (-89.0..=89.0).contains(&elevation_deg)) {
+        return Err("orbit elevation must be between -89 and 89 degrees".to_owned());
+    }
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err("orbit radius must be a positive number".to_owned());
+    }
+    let normals: Vec<[f32; 3]> = if mesh.normals.len() == mesh.positions.len() {
+        mesh.normals.clone()
+    } else {
+        gouge_mesh::Mesh::compute_normals(&mesh.positions, &mesh.indices)
+    };
+    let pivot = match mesh.bounds() {
+        Some((lo, hi)) => (Vec3::from_array(lo) + Vec3::from_array(hi)) * 0.5,
+        None => settings.camera.target,
+    };
+    let mut out = Vec::with_capacity(frames as usize);
+    for i in 0..frames {
+        let t = if frames > 1 {
+            i as f32 / (frames - 1) as f32
+        } else {
+            0.0
+        };
+        let azimuth = (start_deg + (end_deg - start_deg) * t).to_radians();
+        let mut frame_settings = settings.clone();
+        frame_settings.camera.yaw = azimuth;
+        frame_settings.camera.pitch = elevation_deg.to_radians().clamp(-1.45, 1.45);
+        frame_settings.camera.distance = radius;
+        frame_settings.camera.target = pivot;
+        let scene = SceneMesh {
+            key: i as u64 + 1,
+            positions: &mesh.positions,
+            normals: &normals,
+            colors,
+            materials,
+            indices: &mesh.indices,
+            lines: None,
+        };
+        out.push(renderer.render_rgba(Some(scene), &frame_settings)?);
+    }
+    Ok(out)
+}
+
 /// Write an RGBA8 image as a PNG file. Returns the number of bytes written.
 pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<u64, String> {
     if rgba.len() != (width * height * 4) as usize {

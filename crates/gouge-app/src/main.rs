@@ -53,6 +53,25 @@ struct Args {
     seams: Option<String>,
     uv_new_set: bool,
     turntable: bool,
+    uv_island: Option<usize>,
+    uv_snap: Option<f32>,
+    uv_pack_margin: Option<f32>,
+    uv_no_pack_rotate: bool,
+    uv_tile: Option<u32>,
+    uv_pick_edge: bool,
+    cage_mode: Option<String>,
+    bake_margin: Option<f32>,
+    cage_rays: Option<u32>,
+    cage_cone: Option<f32>,
+    ao_cone: bool,
+    ao_samples: Option<u32>,
+    ao_cone_deg: Option<f32>,
+    ao_denoise: Option<u32>,
+    turntable_orbit: bool,
+    turntable_end: Option<f32>,
+    turntable_elevation: Option<f32>,
+    turntable_radius: Option<f32>,
+    gif_per_frame: bool,
 }
 
 fn next_arg(items: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
@@ -119,6 +138,25 @@ fn parse_args() -> Result<Args, String> {
         seams: None,
         uv_new_set: false,
         turntable: false,
+        uv_island: None,
+        uv_snap: None,
+        uv_pack_margin: None,
+        uv_no_pack_rotate: false,
+        uv_tile: None,
+        uv_pick_edge: false,
+        cage_mode: None,
+        bake_margin: None,
+        cage_rays: None,
+        cage_cone: None,
+        ao_cone: false,
+        ao_samples: None,
+        ao_cone_deg: None,
+        ao_denoise: None,
+        turntable_orbit: false,
+        turntable_end: None,
+        turntable_elevation: None,
+        turntable_radius: None,
+        gif_per_frame: false,
     };
     let mut items = std::env::args().skip(1).peekable();
     while let Some(item) = items.next() {
@@ -215,6 +253,103 @@ fn parse_args() -> Result<Args, String> {
             "--seams" => args.seams = Some(next_arg(&mut items, "--seams")?),
             "--uv-new-set" => args.uv_new_set = true,
             "--turntable" => args.turntable = true,
+            "--uv-island" => {
+                args.uv_island = Some(
+                    next_arg(&mut items, "--uv-island")?
+                        .parse()
+                        .map_err(|_| "--uv-island must be an integer".to_owned())?,
+                )
+            }
+            "--uv-snap" => {
+                args.uv_snap = Some(
+                    next_arg(&mut items, "--uv-snap")?
+                        .parse()
+                        .map_err(|_| "--uv-snap must be a number".to_owned())?,
+                )
+            }
+            "--uv-pack-margin" => {
+                args.uv_pack_margin = Some(
+                    next_arg(&mut items, "--uv-pack-margin")?
+                        .parse()
+                        .map_err(|_| "--uv-pack-margin must be a number".to_owned())?,
+                )
+            }
+            "--uv-no-pack-rotate" => args.uv_no_pack_rotate = true,
+            "--uv-tile" => {
+                args.uv_tile = Some(
+                    next_arg(&mut items, "--uv-tile")?
+                        .parse()
+                        .map_err(|_| "--uv-tile must be a UDIM tile (1001 to 1100)".to_owned())?,
+                )
+            }
+            "--uv-pick-edge" => args.uv_pick_edge = true,
+            "--cage-mode" => args.cage_mode = Some(next_arg(&mut items, "--cage-mode")?),
+            "--bake-margin" => {
+                args.bake_margin = Some(
+                    next_arg(&mut items, "--bake-margin")?
+                        .parse()
+                        .map_err(|_| "--bake-margin must be a number".to_owned())?,
+                )
+            }
+            "--cage-rays" => {
+                args.cage_rays = Some(
+                    next_arg(&mut items, "--cage-rays")?
+                        .parse()
+                        .map_err(|_| "--cage-rays must be an integer from 1 to 9".to_owned())?,
+                )
+            }
+            "--cage-cone" => {
+                args.cage_cone = Some(
+                    next_arg(&mut items, "--cage-cone")?
+                        .parse()
+                        .map_err(|_| "--cage-cone must be a number".to_owned())?,
+                )
+            }
+            "--ao-cone" => args.ao_cone = true,
+            "--ao-samples" => {
+                args.ao_samples = Some(
+                    next_arg(&mut items, "--ao-samples")?
+                        .parse()
+                        .map_err(|_| "--ao-samples must be an integer from 1 to 256".to_owned())?,
+                )
+            }
+            "--ao-cone-deg" => {
+                args.ao_cone_deg = Some(
+                    next_arg(&mut items, "--ao-cone-deg")?
+                        .parse()
+                        .map_err(|_| "--ao-cone-deg must be a number".to_owned())?,
+                )
+            }
+            "--ao-denoise" => {
+                args.ao_denoise = Some(
+                    next_arg(&mut items, "--ao-denoise")?
+                        .parse()
+                        .map_err(|_| "--ao-denoise must be an integer from 0 to 4".to_owned())?,
+                )
+            }
+            "--turntable-orbit" => args.turntable_orbit = true,
+            "--turntable-end" => {
+                args.turntable_end = Some(
+                    next_arg(&mut items, "--turntable-end")?
+                        .parse()
+                        .map_err(|_| "--turntable-end must be a number".to_owned())?,
+                )
+            }
+            "--turntable-elevation" => {
+                args.turntable_elevation = Some(
+                    next_arg(&mut items, "--turntable-elevation")?
+                        .parse()
+                        .map_err(|_| "--turntable-elevation must be a number".to_owned())?,
+                )
+            }
+            "--turntable-radius" => {
+                args.turntable_radius = Some(
+                    next_arg(&mut items, "--turntable-radius")?
+                        .parse()
+                        .map_err(|_| "--turntable-radius must be a number".to_owned())?,
+                )
+            }
+            "--gif-per-frame" => args.gif_per_frame = true,
             "--bake" => args.bake = Some(PathBuf::from(next_arg(&mut items, "--bake")?)),
             "--theme" => args.theme = next_arg(&mut items, "--theme")?,
             "--unwrap" => args.unwrap = true,
@@ -297,7 +432,26 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --seams PTS       Paint seam edges along \"x,y,z;...\" before the screenshot\n\
   --uv-new-set      Add a second UV set after the unwrap\n\
   --turntable       Run a small turntable export (4 frames, 128 px) before the screenshot\n\
-  --bake-format F   UV bake format: png (default), png16 or exr\n\
+  --turntable-orbit  Turntable orbit path (shows the orbit controls; default is fixed spin)\n\
+  --turntable-end F  Orbit end azimuth in degrees (default 360)\n\
+  --turntable-elevation F  Orbit camera elevation in degrees (default 15)\n\
+  --turntable-radius F  Orbit camera distance in world units (0 = fitted)\n\
+  --gif-per-frame   Per-frame GIF palettes for the turntable\n\
+  --uv-island N     Select UV island N for hand-editing controls\n\
+  --uv-snap F       UV snap grid step for hand edits and packing\n\
+  --uv-pack-margin F  Pack margin in atlas pixels (default 2)\n\
+  --uv-no-pack-rotate  Pack without rotating islands to fit\n\
+  --uv-tile N       Assign the selected island to UDIM tile N (1001 to 1100) and activate it\n\
+  --uv-pick-edge    Turn the per-edge seam pick tool on\n\
+  --cage-mode MODE  Cage projection: ray (default) or offset (shows the Offset shell controls)\n\
+  --bake-margin F   Per-vertex bake margin in world units, -0.5 to 0.5 (offset shell)\n\
+  --cage-rays N     Offset-shell rays per texel, 1 to 9 (default 5)\n\
+  --cage-cone F     Offset-shell cone half-angle in degrees, 0 to 60 (default 20)\n\
+  --ao-cone          Cone-traced AO with denoise for bakes\n\
+  --ao-samples N    Cone AO rays per texel, 1 to 256 (default 64)\n\
+  --ao-cone-deg F   Cone AO half-angle in degrees, 0 to 90 (default 60)\n\
+  --ao-denoise N    Cone AO denoise passes, 0 to 4 (default 1)\n\
+  --bake-format F   Bake format: png (default), png16, exr or exr32 (32-bit float EXR)\n\
   --bake-maps LIST  Comma list of UV bake maps (default: all six)\n\
   --bake-res N      Bake resolution with --bake (default 512)\n\
   --unwrap          With --screenshot, run the UV unwrap first (UV and UV-bake shots)\n\
@@ -364,6 +518,25 @@ fn main() -> ExitCode {
             seams: args.seams.clone(),
             uv_new_set: args.uv_new_set,
             turntable: args.turntable,
+            uv_island: args.uv_island,
+            uv_snap: args.uv_snap,
+            uv_pack_margin: args.uv_pack_margin,
+            uv_no_pack_rotate: args.uv_no_pack_rotate,
+            uv_tile: args.uv_tile,
+            uv_pick_edge: args.uv_pick_edge,
+            cage_mode: args.cage_mode,
+            bake_margin: args.bake_margin,
+            cage_rays: args.cage_rays,
+            cage_cone: args.cage_cone,
+            ao_cone: args.ao_cone,
+            ao_samples: args.ao_samples,
+            ao_cone_deg: args.ao_cone_deg,
+            ao_denoise: args.ao_denoise,
+            turntable_orbit: args.turntable_orbit,
+            turntable_end: args.turntable_end,
+            turntable_elevation: args.turntable_elevation,
+            turntable_radius: args.turntable_radius,
+            gif_per_frame: args.gif_per_frame,
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,

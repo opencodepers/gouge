@@ -1,6 +1,86 @@
 # Performance
 
-This page records what was measured for v1.6.0, v1.5.0, v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+This page records what was measured for v1.8.0, v1.7.0, v1.6.0, v1.5.0, v1.4.0, v1.3.0, v1.2.0, v1.1.0, v1.0.0, v0.6.0, v0.5.0, v0.4.0, v0.3.0, v0.2.0 and v0.1.0 on the same machine type, with the same method. All numbers come from real runs of the release binaries. Nothing here is an estimate.
+
+## v1.8.0 on the build VM (measured 2026-12-23)
+
+Environment of this run (reported by the VM, not assumed): Linux 7.0.0-38-generic x86_64, **AMD Ryzen 7 3800X 8-Core Processor, 4 vCPUs visible** (`lscpu CPU(s): 4`), **15,988 MiB RAM (15.6 GiB)** (`free -m total`), no display, Vulkan device **`llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`** where rendering is involved (software Vulkan; every render number is a CPU / llvmpipe number), `gouge 1.8.0` and `gouge-editor 1.8.0` release binaries (`cargo build --release --locked -p gouge-cli -p gouge-app`). Script: `scripts/bench-v18.sh` (default threads = all cores the VM reports). Every operation ran 3 times; the tables show all three runs and the median. The VM is shared, so repeats differ. The v1.7.0 numbers are in [releases/v1.7.0.md](releases/v1.7.0.md).
+
+### Hand UV editing, packing and UDIM (head res 48, 26,228 triangles, 33 automatic islands, mean distortion 0.0140, coverage 0.508)
+
+Each row is one CLI invocation (load, edit, save, process start) with `--json`:
+
+| Operation | Runs (ms) | Median | Result |
+| --- | --- | --- | --- |
+| `uv --islands` | not timed separately | | 33 islands, tiles `[1001]` |
+| `uv --move 0 --du -0.02 --dv 0.03 --snap 0.05` | 21.67 / 23.22 / 21.43 | 21.67 ms | bbox min 0.45, 0.15 (snapped) |
+| `uv --rotate 0 --deg 15 --snap 0.05` | 26.71 / 18.51 / 19.05 | 19.05 ms | snapped |
+| `uv --scale 0 --factor 0.9 --snap 0.05` | 27.46 / 18.44 / 17.03 | 18.44 ms | snapped |
+| `uv --pack --margin-px 2` | 24.97 / 28.60 / 55.88 | 28.60 ms | 33 islands, fill ratio **0.4522**, rotate-to-fit on |
+| `uv --pack --margin-px 2 --no-rotate` | 29.12 / 21.03 / 19.33 | 21.03 ms | fill ratio 0.4522, rotate-to-fit off |
+| `uv --pack --margin-px 8` | 34.97 / 23.57 / 23.66 | 23.66 ms | fill ratio **0.4206** (wider margin) |
+| `uv --tile 1 --udim 1002` | 15.46 / 15.66 / 15.67 | 15.66 ms | tile 1, tiles `[1001, 1002]` |
+| `uv --pack --margin-px 2` across two tiles | 23.31 / 23.76 / 23.25 | 23.31 ms | tiles `[1001, 1002]`, fill ratio 0.4264 (mean of both tiles) |
+| `uv --activate-tile 1002` | 7.67 / 6.58 / 6.81 | 6.81 ms | active tile 1 (UDIM 1002) |
+| `seam --view front --u 0.5 --v 0.5` | 14.85 / 15.00 / 14.96 | 14.96 ms | edge pick, 1 seam segment (duplicate pick reports `added=0`) |
+| `seam --pick --origin 0,0,3 --direction 0,0,-1` | 14.90 / 15.13 / 15.06 | 15.06 ms | edge pick, 2 seam segments |
+| `export OBJ` with UDIM UVs | 45.25 / 50.56 / 60.45 | 50.56 ms | 78,684 `vt` corners, u range 0.002 to 1.998 (1002 offsets u by 1.0), 3,751,647 B |
+| `bake --space uv --res 256 --maps normal,ao` on the two-tile layout | 546.49 / 613.14 / 584.99 | 584.99 ms | 4 files: `normal_1001.png` 31,544 B, `normal_1002.png` 19,424 B, `ao_1001.png` 13,419 B, `ao_1002.png` 3,530 B; coverage normal/ao 0.481 on UDIM 1001 and 0.372 on UDIM 1002 |
+
+### Cage projection: ray against offset shell (head res 24 low + res 48 high level, UV-space 256 px, normal+ao+curvature)
+
+| Mode / options | Runs (ms) | Median | Bake ms | Coverage | Normal / AO / curvature bytes |
+| --- | --- | --- | --- | --- | --- |
+| `--cage-mode ray`, envelope 0.05 | 302.48 / 302.94 / 307.66 | 302.94 ms | 295.8 | 0.460 (per map 0.460 / 0.460 / 0.460) | 39,705 / 15,618 / 25,390 |
+| `--cage-mode offset --margin 0.02 --cage-rays 5 --cage-cone 20`, envelope 0.05 | 514.69 / 522.08 / 549.82 | 522.08 ms | 538.8 | 0.460 (0.460 / 0.460 / 0.460) | 40,001 / 15,621 / 25,427 |
+| `--cage-mode offset --margin -0.02 --cage-rays 5 --cage-cone 20`, envelope 0.05 | 514.62 / 515.58 / 556.33 | 515.58 ms | 545.3 | 0.460 (0.460 / 0.460 / 0.460) | 39,586 / 15,646 / 25,335 |
+| `--cage-mode offset --margin 0.04 --cage-rays 5 --cage-cone 20`, envelope 0.12 | 698.25 / 633.31 / 634.03 | 634.03 ms | 622.3 | 0.460 (0.460 / 0.460 / 0.460) | 39,683 / 15,621 / 25,461 |
+
+Offset shell with 5 rays and a 20 degree cone costs about **1.8 to 2.1 times** the single-ray cage on this scene (median 522.08 ms against 302.94 ms at envelope 0.05), for the same coverage (0.460). On this smooth head the positive and negative margins of ±0.02 change the normal map by under 0.5% in byte size and leave coverage unchanged; the shell geometry matters on cavities and undercuts, which this head does not have. The single-ray mode is the default and its output is unchanged from v1.7.0.
+
+### Cone-traced AO with denoise (head res 48, UV-space 256 px, `--maps ao`)
+
+Image statistics are over all 65,536 pixels of the 8-bit grey PNG (uncovered background is 0). "Roughness" is the mean absolute difference to the right neighbour pixel (8-bit levels).
+
+| Bake | Runs (ms) | Median | Bake ms | PNG bytes | Mean | Std | Roughness |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| baseline hemisphere AO (no cone) | 270.80 / 234.02 / 233.00 | 234.02 ms | 202.6 | 13,125 | 157.00 | 118.75 | 8.13 |
+| `--ao-cone --ao-samples 16 --ao-denoise 0` | 295.17 / 294.30 / 287.64 | 294.30 ms | 259.3 | 11,142 | 157.98 | 119.56 | 8.10 |
+| `--ao-cone --ao-samples 16 --ao-denoise 1` | 299.21 / 370.94 / 368.85 | 368.85 ms | 330.1 | 10,969 | 157.99 | 119.54 | 7.97 |
+| `--ao-cone --ao-samples 64 --ao-denoise 0` | 1194.34 / 1025.65 / 1024.95 | 1025.65 ms | 989.6 | 11,155 | 158.00 | 119.56 | 8.07 |
+| `--ao-cone --ao-samples 64 --ao-denoise 1` | 1040.35 / 1044.88 / 1042.48 | 1042.48 ms | 1002.7 | 10,970 | 158.00 | 119.54 | 7.95 |
+| `--ao-cone --ao-samples 256 --ao-denoise 1` | 3896.80 / 3900.10 / 4017.90 | 3900.10 ms | 3983.2 | 10,959 | 158.02 | 119.54 | 7.95 |
+
+Plainly: cone AO costs roughly linear in sample count (bake 259 ms at 16 samples, 990 ms at 64, 3,983 ms at 256 on this 256 px bake), about **1.3 times** the baseline bake at 16 samples and **4.9 times** at 64. On this smooth head the cone changes the AO only subtly (mean 157.0 baseline against 158.0 at 64 samples) and the sample count barely moves roughness (8.10 at 16 against 8.07 at 64, raw); one denoise pass lowers roughness by about **1.5%** (8.10 to 7.97 at 16 samples, 8.07 to 7.95 at 64) and cuts the PNG size by about 1.5 to 2%. These numbers do not show a large visible quality gain on this shape; deep creases and sharper geometry are where a 60 degree cone differs more, and that was not measured separately.
+
+### EXR 32 against PNG and half-float EXR (head res 48, UV-space 256 px, AO + curvature, cone AO 64 samples)
+
+| Format | Runs (ms) | Median | AO file | Curvature file |
+| --- | --- | --- | --- | --- |
+| `png` (8-bit) | 1125.45 / 1089.13 / 1087.08 | 1089.13 ms | `ao.png` 10,970 B | `curvature.png` 24,154 B |
+| `png16` (16-bit) | 1089.11 / 1139.07 / 1141.26 | 1139.07 ms | `ao_16.png` 39,481 B | `curvature_16.png` 70,602 B |
+| `exr` (half-float, 3-channel B,G,R) | 1108.57 / 1133.68 / 1104.81 | 1108.57 ms | `ao.exr` 397,625 B | `curvature.exr` 397,625 B |
+| `exr32` (32-bit float, single channel) | 1106.47 / 1115.82 / 1087.31 | 1106.47 ms | `ao.exr` 266,517 B | `curvature.exr` 266,517 B |
+
+The EXR writers add essentially no time over the bake itself (the four medians sit within the run variance; AO+curvature cone bake dominates). The 32-bit float EXR is 266,517 B for a 256 x 256 scalar map (65,536 x 4 bytes = 262,144 B plus header), smaller than the half-float file because half-float is written as 3 channels B,G,R and float32 as one Y channel; it is uncompressed and stores AO and curvature unclamped instead of 0 to 1.
+
+### Turntable: spin against orbit, GIF palettes and WebP (sphere res 32 painted, 12 frames at 256 px, 12 fps, llvmpipe)
+
+| Run | Runs (ms) | Median | PNG bytes | GIF bytes | WebP bytes | Render ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| spin around Y, global GIF palette | 367.94 / 357.64 / 351.45 | 357.64 ms | 666,067 | 123,641 | 1,801,466 | 340.75 |
+| spin around Y, per-frame GIF palette | 622.71 / 612.58 / 589.49 | 612.58 ms | 666,067 | 129,382 | 1,801,466 | 579.24 |
+| orbit 0 to 360, elevation 20, auto radius, per-frame GIF palette | 666.93 / 656.61 / 660.28 | 660.28 ms | 693,764 | 135,698 | 1,794,742 | 649.91 |
+| orbit 0 to 180, elevation 30, radius 2.0, global GIF palette | 351.83 / 362.90 / 315.29 | 351.83 ms | 734,952 | 132,576 | 1,964,994 | 304.67 |
+
+Per-frame GIF palettes cost about **+0.7 times** the global palette on the same frames (median 612.58 ms against 357.64 ms) and add about 4.6% to the GIF (129,382 B against 123,641 B). The animated WebP is **10 to 12 times** the GIF size (1.8 MB against 124 to 136 KB at these frames): the writer is pure Rust, lossless, VP8L literal frames with no LZ77 or prediction, so files are large; GIF stays the small option. Orbit costs about the same per frame as spin (render 649.91 ms for 360 degrees at elevation 20 against 340.75 ms for the default spin on this fast 12-frame run; the orbit here also differs in elevation and radius).
+
+### Showcase run (real files in `examples/renders/v18-*`, llvmpipe)
+
+- UV scene (head res 24 + res 48 high level): unwrap 39 islands, edge pick at front 0.5/0.35, island move/rotate/scale with snap, pack fill ratio 0.4532, island moved to UDIM 1002, repack across two tiles fill ratio 0.4868; 512 px bake normal+ao with cone AO 64: `normal_1001.png` 109,839 B, `normal_1002.png` 36,907 B, `ao_1001.png` 40,796 B, `ao_1002.png` 9,907 B; coverage 0.467 on UDIM 1001 and 0.506 on UDIM 1002.
+- Cage at 512 px, envelope 0.08: ray 1,072.1 ms, offset margin +0.02 2,261.8 ms, offset margin -0.02 2,018.8 ms; coverage 0.460 for all three; EXR 32 offset cage: `normal.exr` 3,154,233 B, `ao.exr` 1,057,045 B, `curvature.exr` 1,057,045 B (single-channel float32, 512 x 512 = 1,048,576 B + header).
+- Cone AO at 512 px on head res 48: baseline 1,014.6 ms (`ao.png` 35,563 B), cone 64 with denoise 3,884.6 ms (29,256 B), cone 64 raw 4,761.6 ms (29,742 B); EXR 32 `ao.exr` and `curvature.exr` 1,057,045 B each.
+- Orbit turntable: 24 frames at 512 px, 0 to 360 at elevation 20, auto radius 3.72, per-frame GIF palette: 2,237.2 ms, 4,399,378 B PNG, GIF 781,792 B, WebP 14,155,366 B. Spin comparison with global palette: 1,154.5 ms, 4,384,104 B PNG, GIF 772,311 B, WebP 14,190,524 B.
 
 ## v1.6.0 on the build VM (measured 2026-12-22)
 

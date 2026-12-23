@@ -999,7 +999,7 @@ fn convex_hull(points: &[[f32; 2]]) -> Vec<Vec2> {
 
 /// Angle (radians) by which the island must be rotated so its bounding box has minimum area.
 /// Tests every convex-hull edge direction; deterministic, 0 when the hull is degenerate.
-fn best_bbox_rotation(uv: &[[f32; 2]]) -> f32 {
+pub(crate) fn best_bbox_rotation(uv: &[[f32; 2]]) -> f32 {
     let hull = convex_hull(uv);
     if hull.len() < 3 {
         return 0.0;
@@ -1175,7 +1175,7 @@ fn flatten_chart_cut(geo: &Geo, tris: &[u32], iterations: u32, depth: u32) -> Ve
 }
 
 /// Pack the flattened charts into the unit square.
-fn pack_islands(charts: &[Chart], padding_uv: f32) -> (Vec<[f32; 2]>, f32) {
+fn pack_islands(charts: &[Chart], padding_uv: f32, rotate_to_fit: bool) -> (Vec<[f32; 2]>, f32) {
     // Per island: normalised raw uv per local vertex (origin at bbox min), width, height.
     struct Island {
         chart: usize,
@@ -1194,19 +1194,22 @@ fn pack_islands(charts: &[Chart], padding_uv: f32) -> (Vec<[f32; 2]>, f32) {
         }
         let mut uv: Vec<[f32; 2]> = ch.uv.iter().map(|p| [p[0] - lo.x, p[1] - lo.y]).collect();
         // Align the island to its minimum-area bounding rectangle (the best hull-edge angle)
-        // so shelf packing does not waste atlas space on arbitrarily rotated charts.
-        let angle = best_bbox_rotation(&uv);
-        if angle.abs() > 1e-6 {
-            let (s, c) = angle.sin_cos();
-            let mut rlo = Vec2::splat(f32::INFINITY);
-            let mut rot: Vec<Vec2> = Vec::with_capacity(uv.len());
-            for p in &uv {
-                let q = Vec2::new(p[0] * c + p[1] * s, -p[0] * s + p[1] * c);
-                rlo = rlo.min(q);
-                rot.push(q);
-            }
-            for (p, q) in uv.iter_mut().zip(rot.iter()) {
-                *p = [q[0] - rlo.x, q[1] - rlo.y];
+        // so shelf packing does not waste atlas space on arbitrarily rotated charts. When
+        // rotate_to_fit is off the solved orientation is kept as is.
+        if rotate_to_fit {
+            let angle = best_bbox_rotation(&uv);
+            if angle.abs() > 1e-6 {
+                let (s, c) = angle.sin_cos();
+                let mut rlo = Vec2::splat(f32::INFINITY);
+                let mut rot: Vec<Vec2> = Vec::with_capacity(uv.len());
+                for p in &uv {
+                    let q = Vec2::new(p[0] * c + p[1] * s, -p[0] * s + p[1] * c);
+                    rlo = rlo.min(q);
+                    rot.push(q);
+                }
+                for (p, q) in uv.iter_mut().zip(rot.iter()) {
+                    *p = [q[0] - rlo.x, q[1] - rlo.y];
+                }
             }
         }
         let mut lo = Vec2::splat(f32::INFINITY);
@@ -1218,7 +1221,7 @@ fn pack_islands(charts: &[Chart], padding_uv: f32) -> (Vec<[f32; 2]>, f32) {
         }
         let w = (hi.x - lo.x).max(0.0);
         let h = (hi.y - lo.y).max(0.0);
-        let (w, h) = if h > w {
+        let (w, h) = if h > w && rotate_to_fit {
             // Rotate 90 degrees so islands are wider than tall for tidy shelves.
             for p in uv.iter_mut() {
                 let (x, y) = (p[0], p[1]);
@@ -1425,7 +1428,7 @@ pub fn unwrap_mesh_with_seams(
 
     // Pack islands and collect per-corner UVs.
     let padding_uv = opts.padding_px / opts.atlas_size as f32;
-    let (packed_uv, _) = pack_islands(&charts, padding_uv);
+    let (packed_uv, _) = pack_islands(&charts, padding_uv, opts.rotate_to_fit);
     let mut uvs: Vec<[f32; 2]> = vec![[0.0, 0.0]; ntri * 3];
     let mut offset = 0usize;
     for ch in charts.iter() {
@@ -1507,6 +1510,7 @@ pub fn unwrap_mesh_with_seams(
             angle_distortion: dist,
             texel_density: density,
             fallback: ch.fallback,
+            tile: 0,
         });
         total_world += w_area;
         total_uv += u_area;
@@ -1521,10 +1525,21 @@ pub fn unwrap_mesh_with_seams(
     if dens_min.is_infinite() {
         dens_min = 0.0;
     }
+    let mut tri_island: Vec<u32> = vec![0; ntri];
+    for (ci, ch) in charts.iter().enumerate() {
+        for &t in &ch.tris {
+            if (t as usize) < ntri {
+                tri_island[t as usize] = ci as u32;
+            }
+        }
+    }
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(UvLayout {
         uvs,
         islands,
+        tri_island,
+        active_tile: 0,
+        rotate_to_fit: opts.rotate_to_fit,
         atlas_size: opts.atlas_size,
         angle_deg: opts.angle_deg,
         padding_px: opts.padding_px,

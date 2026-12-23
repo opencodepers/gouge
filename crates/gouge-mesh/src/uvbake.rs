@@ -26,14 +26,16 @@
 use crate::Mesh;
 use glam::{Vec2, Vec3};
 use gouge_core::bake::{
-    BakeFile, BakeFormat, CageBakeOptions, FieldSampler, NormalSpace, UvBakeOptions, UvBakeResult,
-    UV_MAP_NAMES,
+    BakeFile, BakeFormat, CageBakeOptions, CageMode, FieldSampler, MapCoverage, NormalSpace,
+    UvBakeOptions, UvBakeResult, UV_MAP_NAMES,
 };
 use gouge_core::imageio::{
-    encode_exr_rgb, encode_png_gray16, encode_png_gray8, encode_png_rgb16, encode_png_rgb8,
+    encode_exr_f32, encode_exr_rgb, encode_png_gray16, encode_png_gray8, encode_png_rgb16,
+    encode_png_rgb8,
 };
 use gouge_core::paint::PAINT_BASE;
 use gouge_core::threads;
+use gouge_core::uv::udim_label;
 use gouge_core::volume::Volume;
 use gouge_core::UvLayout;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -83,6 +85,7 @@ impl MapKind {
     }
 }
 
+#[derive(Clone)]
 struct Tri {
     p: [Vec3; 3],
     n: [Vec3; 3],
@@ -428,47 +431,64 @@ fn shade(
         }
         MapKind::Ao | MapKind::AoWide => {
             let wide = matches!(kind, MapKind::AoWide);
-            let n_dirs = opts.ao_directions as usize;
-            let n_steps = opts.ao_steps as usize;
-            let ao_r = if wide {
+            let ao_radius_voxels = if wide {
                 opts.ao_wide_radius_voxels
             } else {
                 opts.ao_radius_voxels
-            } * voxel;
-            let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-            let t1 = n.cross(helper).normalize_or_zero();
-            let t2 = n.cross(t1);
-            let start = p + n * (voxel * 0.5);
-            let mut acc = 0.0f32;
-            let mut wsum = 0.0f32;
-            let edge = gouge_core::BAND * voxel * 0.9;
-            for k in 0..n_dirs {
-                let z = 0.12 + 0.86 * (k as f32 + 0.5) / n_dirs as f32;
-                let r = (1.0 - z * z).max(0.0).sqrt();
-                let phi = k as f32 * 2.399_963_2;
-                let (sp, cp) = phi.sin_cos();
-                let ld = t1 * (cp * r) + t2 * (sp * r) + n * z;
-                let mut h = voxel * 1.6;
-                for _ in 0..n_steps {
-                    if h > ao_r {
-                        break;
+            };
+            let ao = if opts.ao_cone {
+                ao_cone_at(
+                    sampler,
+                    p,
+                    n,
+                    voxel,
+                    opts.ao_samples,
+                    opts.ao_cone_deg,
+                    ao_radius_voxels,
+                )
+            } else {
+                let n_dirs = opts.ao_directions as usize;
+                let n_steps = opts.ao_steps as usize;
+                let ao_r = ao_radius_voxels * voxel;
+                let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                let t1 = n.cross(helper).normalize_or_zero();
+                let t2 = n.cross(t1);
+                let start = p + n * (voxel * 0.5);
+                let mut acc = 0.0f32;
+                let mut wsum = 0.0f32;
+                let edge = gouge_core::BAND * voxel * 0.9;
+                for k in 0..n_dirs {
+                    let z = 0.12 + 0.86 * (k as f32 + 0.5) / n_dirs as f32;
+                    let r = (1.0 - z * z).max(0.0).sqrt();
+                    let phi = k as f32 * 2.399_963_2;
+                    let (sp, cp) = phi.sin_cos();
+                    let ld = t1 * (cp * r) + t2 * (sp * r) + n * z;
+                    let mut h = voxel * 1.6;
+                    for _ in 0..n_steps {
+                        if h > ao_r {
+                            break;
+                        }
+                        let w = 1.0 - 0.5 * (h / ao_r);
+                        let d = sampler.sample_world(start + ld * h);
+                        let blocked = if d >= edge {
+                            0.0
+                        } else if d <= -edge {
+                            1.0
+                        } else {
+                            let along = d / z.max(0.05);
+                            ((h - along) / h).clamp(0.0, 1.0)
+                        };
+                        acc += blocked * w;
+                        wsum += w;
+                        h *= 1.65;
                     }
-                    let w = 1.0 - 0.5 * (h / ao_r);
-                    let d = sampler.sample_world(start + ld * h);
-                    let blocked = if d >= edge {
-                        0.0
-                    } else if d <= -edge {
-                        1.0
-                    } else {
-                        let along = d / z.max(0.05);
-                        ((h - along) / h).clamp(0.0, 1.0)
-                    };
-                    acc += blocked * w;
-                    wsum += w;
-                    h *= 1.65;
                 }
-            }
-            let ao = if wsum > 0.0 { 1.0 - acc / wsum } else { 1.0 };
+                if wsum > 0.0 {
+                    1.0 - acc / wsum
+                } else {
+                    1.0
+                }
+            };
             out[0] = 1.0 - sel * (1.0 - ao);
             1
         }
@@ -656,6 +676,226 @@ fn encode_map(kind: MapKind, res: u32, buf: &[f32], format: BakeFormat) -> Resul
             }
             encode_exr_rgb(res, res, &d)
         }
+        BakeFormat::Exr32 => {
+            // 32-bit float EXR: RGB for the colour maps, one Y channel for scalars, unclamped.
+            if rgb {
+                let d: Vec<f32> = buf.iter().take(n * 3).map(|&v| clean(v)).collect();
+                encode_exr_f32(res, res, 3, &d)
+            } else {
+                let d: Vec<f32> = buf.iter().take(n).map(|&v| clean(v)).collect();
+                encode_exr_f32(res, res, 1, &d)
+            }
+        }
+    }
+}
+
+/// Cone-traced ambient occlusion (v1.8.0): `samples` rays spread over a spherical cap of
+/// half-angle `cone_deg` around `n` (90 degrees is the full hemisphere), each marched through
+/// the field up to `radius_voxels` voxels. Returns 1.0 (unoccluded) when no sample has weight.
+pub fn ao_cone_at(
+    sampler: &mut FieldSampler,
+    p: Vec3,
+    n: Vec3,
+    voxel: f32,
+    samples: u32,
+    cone_deg: f32,
+    radius_voxels: f32,
+) -> f32 {
+    let n = n.normalize_or_zero();
+    let n = if n.length_squared() > 0.5 { n } else { Vec3::Y };
+    let samples = samples.clamp(1, 256);
+    let ao_r = radius_voxels * voxel;
+    let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let t1 = n.cross(helper).normalize_or_zero();
+    let t2 = n.cross(t1);
+    let start = p + n * (voxel * 0.5);
+    let edge = gouge_core::BAND * voxel * 0.9;
+    let cos_cone = cone_deg.clamp(0.0, 90.0).to_radians().cos();
+    let mut acc = 0.0f32;
+    let mut wsum = 0.0f32;
+    for k in 0..samples {
+        let ld = if samples == 1 {
+            n
+        } else {
+            let z = 1.0 - (1.0 - cos_cone) * (k as f32 + 0.5) / samples as f32;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let phi = k as f32 * 2.399_963_2;
+            let (sp, cp) = phi.sin_cos();
+            (t1 * (cp * r) + t2 * (sp * r) + n * z).normalize_or_zero()
+        };
+        let dn = ld.dot(n).max(0.05);
+        let mut h = voxel * 1.6;
+        for _ in 0..24 {
+            if h > ao_r {
+                break;
+            }
+            let w = 1.0 - 0.5 * (h / ao_r);
+            let d = sampler.sample_world(start + ld * h);
+            let blocked = if d >= edge {
+                0.0
+            } else if d <= -edge {
+                1.0
+            } else {
+                let along = d / dn;
+                ((h - along) / h).clamp(0.0, 1.0)
+            };
+            acc += blocked * w;
+            wsum += w;
+            h *= 1.65;
+        }
+    }
+    if wsum > 0.0 {
+        (1.0 - acc / wsum).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Denoise one AO buffer in place: `passes` passes of a 3 x 3 weighted average (centre 4,
+/// edges 2, corners 1) over covered (non-NaN) neighbours only. Uncovered pixels stay NaN and
+/// covered pixels are never added or removed.
+fn denoise_ao(buf: &mut [f32], res: u32, passes: u32) {
+    let r = res as usize;
+    for _ in 0..passes.min(4) {
+        let prev = buf.to_vec();
+        for y in 0..r {
+            for x in 0..r {
+                let i = y * r + x;
+                if prev[i].is_nan() {
+                    continue;
+                }
+                let mut sum = 0.0f32;
+                let mut wsum = 0.0f32;
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= r as i32 || ny >= r as i32 {
+                            continue;
+                        }
+                        let ni = ny as usize * r + nx as usize;
+                        if prev[ni].is_nan() {
+                            continue;
+                        }
+                        let weight = if dx == 0 && dy == 0 {
+                            4.0
+                        } else if dx == 0 || dy == 0 {
+                            2.0
+                        } else {
+                            1.0
+                        };
+                        sum += prev[ni] * weight;
+                        wsum += weight;
+                    }
+                }
+                if wsum > 0.0 {
+                    buf[i] = sum / wsum;
+                }
+            }
+        }
+    }
+}
+
+/// Rasterise one map of size `res` x `res` with `ch` channels over `tris` (UVs are local to
+/// one tile). Rows run in parallel; `shade_px` writes a pixel for one triangle hit and
+/// returns the number of channels written (0 leaves the texel uncovered). A fresh
+/// `FieldSampler` is created per worker when a volume is given.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_rows<F>(
+    tris: &[Tri],
+    res: u32,
+    ch: usize,
+    vol: Option<&Volume>,
+    done: &AtomicUsize,
+    total_rows: usize,
+    progress: &(dyn Fn(f32) + Sync),
+    shade_px: F,
+) -> Vec<f32>
+where
+    F: Fn(&Tri, [f32; 3], &mut Option<FieldSampler>, &mut [f32; 3]) -> usize + Sync,
+{
+    let (g, cells) = build_grid(tris, res);
+    let rows: Vec<u32> = (0..res).collect();
+    let row_results: Vec<Vec<f32>> = threads::map_chunks(&rows, |chunk| {
+        let mut out = Vec::with_capacity(chunk.len());
+        let mut sampler = vol.map(FieldSampler::new);
+        for &iy in chunk {
+            let mut row = vec![f32::NAN; res as usize * ch];
+            let cy = (iy as usize * g) / res as usize;
+            for ix in 0..res as usize {
+                let cx = (ix * g) / res as usize;
+                let cell = &cells[cy * g + cx];
+                if cell.is_empty() {
+                    continue;
+                }
+                let q = Vec2::new(
+                    (ix as f32 + 0.5) / res as f32,
+                    1.0 - (iy as f32 + 0.5) / res as f32,
+                );
+                for &ti in cell {
+                    let tri = &tris[ti as usize];
+                    let Some(b) = barycentric(tri.uv, q) else {
+                        continue;
+                    };
+                    let mut px = [0.0f32; 3];
+                    let got = shade_px(tri, b, &mut sampler, &mut px);
+                    if got == 0 {
+                        continue;
+                    }
+                    let dst = ix * ch;
+                    let copy = got.min(ch);
+                    row[dst..dst + copy].copy_from_slice(&px[..copy]);
+                    break;
+                }
+            }
+            let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+            progress((d as f32 / total_rows as f32).clamp(0.0, 1.0));
+            out.push(row);
+        }
+        out
+    });
+    let mut buf: Vec<f32> = Vec::with_capacity(res as usize * res as usize * ch);
+    for row in row_results {
+        buf.extend_from_slice(&row);
+    }
+    buf
+}
+
+/// True when the layout spans UDIM tiles and its triangle-to-island map is complete and
+/// valid, so every triangle has a real tile. Without that map every triangle counts as tile
+/// 0 and the bake uses the single-tile path.
+fn udim_tiles(ntris: usize, uv: &UvLayout) -> bool {
+    uv.is_udim()
+        && uv.tri_island.len() == ntris
+        && uv
+            .tri_island
+            .iter()
+            .all(|&i| (i as usize) < uv.islands.len())
+}
+
+/// Triangles of one UDIM tile (`None` = the whole mesh / single-tile layout).
+fn tile_subset(tris: &[Tri], uv: &UvLayout, tile: Option<u32>) -> Vec<Tri> {
+    match tile {
+        None => tris.to_vec(),
+        Some(t) => tris
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| uv.triangle_tile(*i) == t)
+            .map(|(_, tr)| tr.clone())
+            .collect(),
+    }
+}
+
+/// File name of one map file, with the UDIM suffix when the layout uses tiles.
+fn map_file_name(name: &str, format: BakeFormat, tile: Option<u32>) -> String {
+    let suffix = match tile {
+        Some(t) => format!("_{}", udim_label(t)),
+        None => String::new(),
+    };
+    match format {
+        BakeFormat::Png8 => format!("{name}{suffix}.png"),
+        BakeFormat::Png16 => format!("{name}{suffix}_16.png"),
+        BakeFormat::Exr | BakeFormat::Exr32 => format!("{name}{suffix}.exr"),
     }
 }
 
@@ -690,87 +930,88 @@ pub fn bake_uv_maps(
     if enabled.is_empty() {
         return Err("no maps selected".to_owned());
     }
+    // UDIM: a layout with any island outside tile 0 and a valid triangle-to-island map is
+    // baked once per used tile. A single tile layout (or a layout without a usable
+    // `tri_island` map, where every triangle falls back to tile 0) keeps the v1.7.0
+    // single-buffer path and file names.
+    let tiles: Vec<Option<u32>> = if udim_tiles(tris.len(), uv) {
+        uv.tiles_used().into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
     let total_rows: usize = enabled
         .iter()
-        .map(|&i| opts.res_for(UV_MAP_NAMES[i]) as usize)
+        .map(|&i| opts.res_for(UV_MAP_NAMES[i]) as usize * tiles.len())
         .sum();
     let done = AtomicUsize::new(0);
     progress(0.0);
     let start = Instant::now();
-    let mut files: Vec<BakeFile> = Vec::with_capacity(enabled.len());
-    let mut coverage = 0.0f32;
-    let mut coverage_res = 0u32;
+    let mut files: Vec<BakeFile> = Vec::with_capacity(enabled.len() * tiles.len());
+    let mut map_coverage: Vec<MapCoverage> = Vec::with_capacity(enabled.len() * tiles.len());
+    // Covered texels and total texels per enabled map (summed over its tiles).
+    let mut map_totals: Vec<(u64, u64)> = vec![(0, 0); enabled.len()];
 
-    for &mi in &enabled {
+    for (ei, &mi) in enabled.iter().enumerate() {
         let name = UV_MAP_NAMES[mi];
         let kind = MapKind::from_index(mi);
         let res = opts.res_for(name);
         let ch = kind.channels();
-        let (g, cells) = build_grid(&tris, res);
-        let rows: Vec<u32> = (0..res).collect();
-        let row_results: Vec<Vec<f32>> = threads::map_chunks(&rows, |chunk| {
-            let mut out = Vec::with_capacity(chunk.len());
-            let mut sampler = FieldSampler::new(vol);
-            for &iy in chunk {
-                let mut row = vec![f32::NAN; res as usize * ch];
-                let cy = (iy as usize * g) / res as usize;
-                for ix in 0..res as usize {
-                    let cx = (ix * g) / res as usize;
-                    let cell = &cells[cy * g + cx];
-                    if cell.is_empty() {
-                        continue;
-                    }
-                    let q = Vec2::new(
-                        (ix as f32 + 0.5) / res as f32,
-                        1.0 - (iy as f32 + 0.5) / res as f32,
-                    );
-                    for &ti in cell {
-                        let tri = &tris[ti as usize];
-                        let Some(b) = barycentric(tri.uv, q) else {
-                            continue;
-                        };
-                        let p = tri.p(b);
-                        let n_mesh = tri.n(b);
-                        let mut px = [0.0f32; 3];
-                        let got = shade(kind, opts, &mut sampler, tri, b, p, n_mesh, &mut px);
-                        let dst = ix * ch;
-                        let copy = got.min(ch);
-                        row[dst..dst + copy].copy_from_slice(&px[..copy]);
-                        break;
-                    }
-                }
-                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                progress((d as f32 / total_rows as f32).clamp(0.0, 1.0));
-                out.push(row);
+        for &tile in &tiles {
+            let subset = tile_subset(&tris, uv, tile);
+            let mut buf = rasterize_rows(
+                &subset,
+                res,
+                ch,
+                Some(vol),
+                &done,
+                total_rows,
+                progress,
+                |tri, b, sampler, px| {
+                    let p = tri.p(b);
+                    let n_mesh = tri.n(b);
+                    let s = sampler.as_mut().expect("UV bake needs a field");
+                    shade(kind, opts, s, tri, b, p, n_mesh, px)
+                },
+            );
+            let covered = buf.iter().step_by(ch).filter(|v| !v.is_nan()).count();
+            let pixels = res as usize * res as usize;
+            map_totals[ei].0 += covered as u64;
+            map_totals[ei].1 += pixels as u64;
+            map_coverage.push(MapCoverage {
+                map: name.to_owned(),
+                tile: tile.unwrap_or(0),
+                covered: covered as u32,
+                pixels: pixels as u32,
+                coverage: covered as f32 / pixels as f32,
+            });
+            if opts.ao_cone && opts.ao_denoise > 0 && matches!(kind, MapKind::Ao | MapKind::AoWide)
+            {
+                denoise_ao(&mut buf, res, opts.ao_denoise);
             }
-            out
-        });
-        let mut buf: Vec<f32> = Vec::with_capacity(res as usize * res as usize * ch);
-        for row in row_results {
-            buf.extend_from_slice(&row);
+            pad_buffer(&mut buf, res, ch, opts.padding);
+            let data = encode_map(kind, res, &buf, opts.format)?;
+            let file_name = map_file_name(name, opts.format, tile);
+            files.push(BakeFile {
+                map: name.to_owned(),
+                file_name,
+                width: res,
+                height: res,
+                bytes: data.len() as u64,
+                format: opts.format.name().to_owned(),
+                data,
+            });
         }
-        // Coverage from the largest enabled map.
-        let covered = buf.iter().step_by(ch).filter(|v| !v.is_nan()).count();
-        if res >= coverage_res {
+    }
+    // Overall coverage: the largest enabled map, summed over its tiles.
+    let mut coverage = 0.0f32;
+    let mut coverage_res = 0u32;
+    for (ei, &mi) in enabled.iter().enumerate() {
+        let res = opts.res_for(UV_MAP_NAMES[mi]);
+        let (cov, pix) = map_totals[ei];
+        if res >= coverage_res && pix > 0 {
             coverage_res = res;
-            coverage = covered as f32 / (res as f32 * res as f32);
+            coverage = cov as f32 / pix as f32;
         }
-        pad_buffer(&mut buf, res, ch, opts.padding);
-        let data = encode_map(kind, res, &buf, opts.format)?;
-        let file_name = match opts.format {
-            BakeFormat::Png8 => format!("{name}.png"),
-            BakeFormat::Png16 => format!("{name}_16.png"),
-            BakeFormat::Exr => format!("{name}.exr"),
-        };
-        files.push(BakeFile {
-            map: name.to_owned(),
-            file_name,
-            width: res,
-            height: res,
-            bytes: data.len() as u64,
-            format: opts.format.name().to_owned(),
-            data,
-        });
     }
     progress(1.0);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -781,6 +1022,7 @@ pub fn bake_uv_maps(
         format: opts.format.name().to_owned(),
         files,
         coverage,
+        map_coverage,
         islands: uv.islands.len(),
         ms,
     })
@@ -1150,6 +1392,42 @@ impl Bvh {
         }
         hit
     }
+
+    /// All hits along `dir` within `(0, t_max]`, with interpolated mesh normals (used by the
+    /// offset-shell cage projection, which picks the hit nearest to the low surface point).
+    fn hits_in_range(&self, origin: Vec3, dir: Vec3, t_max: f32, out: &mut Vec<(Vec3, Vec3)>) {
+        out.clear();
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = vec![0i32];
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            let Some(t0) = ray_aabb(origin, dir, node.lo, node.hi) else {
+                continue;
+            };
+            if t0 > t_max {
+                continue;
+            }
+            if node.left < 0 {
+                for k in 0..node.count {
+                    let ti = self.order[(node.start + k) as usize] as usize;
+                    let tri = &self.tris[ti];
+                    if let Some((t, u, v)) = ray_triangle(origin, dir, tri.p) {
+                        if t <= t_max {
+                            let w = 1.0 - u - v;
+                            let n =
+                                (tri.n[0] * w + tri.n[1] * u + tri.n[2] * v).normalize_or_zero();
+                            out.push((origin + dir * t, n));
+                        }
+                    }
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+    }
 }
 
 fn build_bvh_node(
@@ -1274,6 +1552,49 @@ fn ray_triangle(origin: Vec3, dir: Vec3, p: [Vec3; 3]) -> Option<(f32, f32, f32)
     Some((t, u, v))
 }
 
+/// March through the sparse field from `origin` along unit `dir`, up to `max_t` world units,
+/// and return the first surface crossing as `(hit point, gradient normal)`. This is the march
+/// shared by the cage ray and offset-shell paths.
+fn march_field_hit(
+    sampler: &mut FieldSampler,
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    fallback_n: Vec3,
+) -> Option<(Vec3, Vec3)> {
+    let voxel = sampler.voxel();
+    let eps = voxel * 0.35;
+    let mut t = 0.0f32;
+    for _ in 0..1024 {
+        let ph = origin + dir * t;
+        let f = sampler.sample_world(ph);
+        if !f.is_finite() {
+            break;
+        }
+        if f < eps {
+            let gr = sampler.gradient_world(ph);
+            let gl = gr.length();
+            if gl > 1e-6 {
+                let nh = gr / gl;
+                let step = (f / gl).clamp(-voxel * 2.0, voxel * 2.0);
+                return Some((ph - nh * step, nh));
+            }
+            return Some((ph, fallback_n));
+        }
+        let far = f >= gouge_core::BAND * voxel * 0.9;
+        let step = if far {
+            (f * 1.8).max(voxel * 2.0)
+        } else {
+            (f * 0.85).max(voxel * 0.25)
+        };
+        t += step;
+        if t > max_t {
+            break;
+        }
+    }
+    None
+}
+
 /// AO value at a high hit point, sampled from the high field.
 #[allow(clippy::too_many_arguments)]
 fn ao_at(
@@ -1394,17 +1715,22 @@ pub fn bake_cage_maps(
         CageHigh::Volume(v) => v.bounds().map(|(lo, hi)| (hi - lo).length()).unwrap_or(1.0),
     };
     let max_t = opts.envelope * 2.0 + high_diag;
+    let tiles: Vec<Option<u32>> = if udim_tiles(tris.len(), uv) {
+        uv.tiles_used().into_iter().map(Some).collect()
+    } else {
+        vec![None]
+    };
     let total_rows: usize = enabled
         .iter()
-        .map(|&i| opts.res_for(CAGE_MAP_NAMES[i]) as usize)
+        .map(|&i| opts.res_for(CAGE_MAP_NAMES[i]) as usize * tiles.len())
         .sum();
     let done = AtomicUsize::new(0);
     progress(0.0);
     let start = Instant::now();
-    let mut files: Vec<BakeFile> = Vec::with_capacity(enabled.len());
-    let mut coverage = 0.0f32;
-    let mut coverage_res = 0u32;
-    for &mi in &enabled {
+    let mut files: Vec<BakeFile> = Vec::with_capacity(enabled.len() * tiles.len());
+    let mut map_coverage: Vec<MapCoverage> = Vec::with_capacity(enabled.len() * tiles.len());
+    let mut map_totals: Vec<(u64, u64)> = vec![(0, 0); enabled.len()];
+    for (ei, &mi) in enabled.iter().enumerate() {
         let name = CAGE_MAP_NAMES[mi];
         let kind = match mi {
             0 => MapKind::Normal,
@@ -1413,100 +1739,151 @@ pub fn bake_cage_maps(
         };
         let res = opts.res_for(name);
         let ch = kind.channels();
-        let (g, cells) = build_grid(&tris, res);
-        let rows: Vec<u32> = (0..res).collect();
-        let row_results: Vec<Vec<f32>> = threads::map_chunks(&rows, |chunk| {
-            let mut out = Vec::with_capacity(chunk.len());
-            let mut sampler = volume.map(FieldSampler::new);
-            for &iy in chunk {
-                let mut row = vec![f32::NAN; res as usize * ch];
-                let cy = (iy as usize * g) / res as usize;
-                for ix in 0..res as usize {
-                    let cx = (ix * g) / res as usize;
-                    let cell = &cells[cy * g + cx];
-                    if cell.is_empty() {
-                        continue;
+        for &tile in &tiles {
+            let subset = tile_subset(&tris, uv, tile);
+            let mut buf = rasterize_rows(
+                &subset,
+                res,
+                ch,
+                volume,
+                &done,
+                total_rows,
+                progress,
+                |tri, b, sampler, px| {
+                    let p = tri.p(b);
+                    let n_low = tri.n(b).normalize_or_zero();
+                    if n_low.length_squared() < 0.5 {
+                        return 0;
                     }
-                    let q = Vec2::new(
-                        (ix as f32 + 0.5) / res as f32,
-                        1.0 - (iy as f32 + 0.5) / res as f32,
-                    );
-                    for &ti in cell {
-                        let tri = &tris[ti as usize];
-                        let Some(b) = barycentric(tri.uv, q) else {
-                            continue;
-                        };
-                        let p = tri.p(b);
-                        let n_low = tri.n(b).normalize_or_zero();
-                        if n_low.length_squared() < 0.5 {
-                            continue;
-                        }
+                    let hit = if opts.mode == CageMode::Ray {
                         let origin = p + n_low * opts.envelope;
                         let dir = -n_low;
-                        let mut hit: Option<(Vec3, Vec3)> = None;
                         if let Some(s) = sampler.as_mut() {
-                            let voxel = s.voxel();
-                            let eps = voxel * 0.35;
-                            let mut t = 0.0f32;
-                            for _ in 0..1024 {
-                                let ph = origin + dir * t;
-                                let f = s.sample_world(ph);
-                                if !f.is_finite() {
-                                    break;
-                                }
-                                if f < eps {
-                                    let gr = s.gradient_world(ph);
-                                    let gl = gr.length();
-                                    if gl > 1e-6 {
-                                        let nh = gr / gl;
-                                        let step = (f / gl).clamp(-voxel * 2.0, voxel * 2.0);
-                                        hit = Some((ph - nh * step, nh));
-                                    } else {
-                                        hit = Some((ph, n_low));
-                                    }
-                                    break;
-                                }
-                                let far = f >= gouge_core::BAND * voxel * 0.9;
-                                let step = if far {
-                                    (f * 1.8).max(voxel * 2.0)
-                                } else {
-                                    (f * 0.85).max(voxel * 0.25)
-                                };
-                                t += step;
-                                if t > max_t {
-                                    break;
-                                }
-                            }
+                            march_field_hit(s, origin, dir, max_t, n_low)
                         } else if let Some(bvh) = &bvh {
-                            hit = bvh.intersect(origin, dir, max_t);
+                            bvh.intersect(origin, dir, max_t)
+                        } else {
+                            None
                         }
-                        let Some((ph, nh)) = hit else {
-                            continue;
-                        };
-                        let dst = ix * ch;
-                        match kind {
-                            MapKind::Normal => {
-                                // High normal in the low mesh's smoothed vertex tangent frame.
-                                let nm = n_low;
-                                let t_acc = tri.tan(b);
-                                let bt_acc = tri.bitan(b);
-                                let mut tn = t_acc - nm * nm.dot(t_acc);
-                                if tn.length_squared() < 1e-20 {
-                                    let t0 = tri.tan([1.0, 0.0, 0.0]);
-                                    tn = t0 - nm * nm.dot(t0);
-                                }
-                                let tn = tn.normalize_or_zero();
-                                let cross = nm.cross(tn);
-                                let sign = if cross.dot(bt_acc) < 0.0 { -1.0 } else { 1.0 };
-                                let bn = cross * sign;
-                                row[dst] = nh.dot(tn) * 0.5 + 0.5;
-                                row[dst + 1] = nh.dot(bn) * 0.5 + 0.5;
-                                row[dst + 2] = nh.dot(nm) * 0.5 + 0.5;
+                    } else {
+                        // Offset-shell projection (v1.8.0): the outer shell vertex sits at
+                        // `p + n * (envelope + margin)` and the inner bound at
+                        // `p + n * (margin - envelope)`. The margin is applied per vertex along
+                        // its normal: positive pushes the shell outward, negative pulls it in.
+                        let outer_off = (opts.envelope + opts.margin).max(0.0);
+                        let inner_off = opts.margin - opts.envelope;
+                        let len = (outer_off - inner_off).max(1e-5);
+                        let origin = p + n_low * outer_off;
+                        let mut dirs: Vec<Vec3> = Vec::with_capacity(opts.rays as usize);
+                        dirs.push(-n_low);
+                        if opts.rays > 1 && opts.cone_deg > 0.0 {
+                            let helper = if n_low.x.abs() < 0.9 {
+                                Vec3::X
+                            } else {
+                                Vec3::Y
+                            };
+                            let t1 = n_low.cross(helper).normalize_or_zero();
+                            let t2 = n_low.cross(t1);
+                            let (st, ct) = opts.cone_deg.to_radians().sin_cos();
+                            for k in 0..(opts.rays - 1) {
+                                let phi = (k as f32 + 1.0) * 2.399_963_2;
+                                let (sp, cp) = phi.sin_cos();
+                                let tangent = t1 * cp + t2 * sp;
+                                dirs.push((-n_low * ct + tangent * st).normalize_or_zero());
                             }
-                            MapKind::Ao => {
-                                let s = sampler.as_mut().expect("high field for AO");
-                                let voxel = s.voxel();
-                                let ao = ao_at(
+                        }
+                        let mut best: Option<(Vec3, Vec3)> = None;
+                        let mut best_d2 = f32::INFINITY;
+                        let mut mesh_hits: Vec<(Vec3, Vec3)> = Vec::new();
+                        for dir in dirs {
+                            if dir.length_squared() < 0.5 {
+                                continue;
+                            }
+                            let take = |cand: (Vec3, Vec3),
+                                        best: &mut Option<(Vec3, Vec3)>,
+                                        best_d2: &mut f32| {
+                                let d2 = (cand.0 - p).length_squared();
+                                if d2 < *best_d2 - 1e-12 {
+                                    *best_d2 = d2;
+                                    *best = Some(cand);
+                                }
+                            };
+                            if let Some(s) = sampler.as_mut() {
+                                // Outside the stored band the field is clamped to the band
+                                // edge and carries no distance: a positive bake margin can
+                                // put the outer shell farther out than the band, so step the
+                                // march start inward by half a band at a time until the
+                                // field is inside the band, then march the remaining length.
+                                let band = gouge_core::BAND * s.voxel();
+                                let mut o = origin;
+                                let mut max = len;
+                                let mut inside = false;
+                                for _ in 0..256 {
+                                    let f = s.sample_world(o);
+                                    if f >= band * 0.9 {
+                                        let adv = (band * 0.5).min(max);
+                                        if adv <= 1e-6 {
+                                            break;
+                                        }
+                                        o += dir * adv;
+                                        max -= adv;
+                                    } else {
+                                        inside = true;
+                                        break;
+                                    }
+                                }
+                                if inside {
+                                    if let Some(c) = march_field_hit(s, o, dir, max, n_low) {
+                                        take(c, &mut best, &mut best_d2);
+                                    }
+                                }
+                            } else if let Some(bvh) = &bvh {
+                                bvh.hits_in_range(origin, dir, len, &mut mesh_hits);
+                                for c in mesh_hits.drain(..) {
+                                    take(c, &mut best, &mut best_d2);
+                                }
+                            }
+                        }
+                        best
+                    };
+                    let Some((ph, nh)) = hit else {
+                        return 0;
+                    };
+                    match kind {
+                        MapKind::Normal => {
+                            // High normal in the low mesh's smoothed vertex tangent frame.
+                            let nm = n_low;
+                            let t_acc = tri.tan(b);
+                            let bt_acc = tri.bitan(b);
+                            let mut tn = t_acc - nm * nm.dot(t_acc);
+                            if tn.length_squared() < 1e-20 {
+                                let t0 = tri.tan([1.0, 0.0, 0.0]);
+                                tn = t0 - nm * nm.dot(t0);
+                            }
+                            let tn = tn.normalize_or_zero();
+                            let cross = nm.cross(tn);
+                            let sign = if cross.dot(bt_acc) < 0.0 { -1.0 } else { 1.0 };
+                            let bn = cross * sign;
+                            px[0] = nh.dot(tn) * 0.5 + 0.5;
+                            px[1] = nh.dot(bn) * 0.5 + 0.5;
+                            px[2] = nh.dot(nm) * 0.5 + 0.5;
+                            3
+                        }
+                        MapKind::Ao => {
+                            let s = sampler.as_mut().expect("high field for AO");
+                            let voxel = s.voxel();
+                            let ao = if opts.ao_cone {
+                                ao_cone_at(
+                                    s,
+                                    ph,
+                                    nh,
+                                    voxel,
+                                    opts.ao_samples,
+                                    opts.ao_cone_deg,
+                                    opts.ao_radius_voxels,
+                                )
+                            } else {
+                                ao_at(
                                     s,
                                     ph,
                                     nh,
@@ -1514,60 +1891,68 @@ pub fn bake_cage_maps(
                                     opts.ao_directions as usize,
                                     opts.ao_steps as usize,
                                     opts.ao_radius_voxels,
-                                );
-                                let sel = if opts.select_only {
-                                    s.selection_world(ph)
-                                } else {
-                                    1.0
-                                };
-                                row[dst] = 1.0 - sel * (1.0 - ao);
-                            }
-                            _ => {
-                                let s = sampler.as_mut().expect("high field for curvature");
-                                let voxel = s.voxel();
-                                let k = curvature_at(s, ph, voxel, opts.curvature_radius_voxels);
-                                let sel = if opts.select_only {
-                                    s.selection_world(ph)
-                                } else {
-                                    1.0
-                                };
-                                row[dst] = 0.5 + sel * (k - 0.5);
-                            }
+                                )
+                            };
+                            let sel = if opts.select_only {
+                                s.selection_world(ph)
+                            } else {
+                                1.0
+                            };
+                            px[0] = 1.0 - sel * (1.0 - ao);
+                            1
                         }
-                        break;
+                        _ => {
+                            let s = sampler.as_mut().expect("high field for curvature");
+                            let voxel = s.voxel();
+                            let k = curvature_at(s, ph, voxel, opts.curvature_radius_voxels);
+                            let sel = if opts.select_only {
+                                s.selection_world(ph)
+                            } else {
+                                1.0
+                            };
+                            px[0] = 0.5 + sel * (k - 0.5);
+                            1
+                        }
                     }
-                }
-                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                progress((d as f32 / total_rows as f32).clamp(0.0, 1.0));
-                out.push(row);
+                },
+            );
+            let covered = buf.iter().step_by(ch).filter(|v| !v.is_nan()).count();
+            let pixels = res as usize * res as usize;
+            map_totals[ei].0 += covered as u64;
+            map_totals[ei].1 += pixels as u64;
+            map_coverage.push(MapCoverage {
+                map: name.to_owned(),
+                tile: tile.unwrap_or(0),
+                covered: covered as u32,
+                pixels: pixels as u32,
+                coverage: covered as f32 / pixels as f32,
+            });
+            if kind == MapKind::Ao && opts.ao_cone && opts.ao_denoise > 0 {
+                denoise_ao(&mut buf, res, opts.ao_denoise);
             }
-            out
-        });
-        let mut buf: Vec<f32> = Vec::with_capacity(res as usize * res as usize * ch);
-        for row in row_results {
-            buf.extend_from_slice(&row);
+            pad_buffer(&mut buf, res, ch, opts.padding);
+            let data = encode_map(kind, res, &buf, opts.format)?;
+            let file_name = map_file_name(name, opts.format, tile);
+            files.push(BakeFile {
+                map: name.to_owned(),
+                file_name,
+                width: res,
+                height: res,
+                bytes: data.len() as u64,
+                format: opts.format.name().to_owned(),
+                data,
+            });
         }
-        let covered = buf.iter().step_by(ch).filter(|v| !v.is_nan()).count();
-        if res >= coverage_res {
+    }
+    let mut coverage = 0.0f32;
+    let mut coverage_res = 0u32;
+    for (ei, &mi) in enabled.iter().enumerate() {
+        let res = opts.res_for(CAGE_MAP_NAMES[mi]);
+        let (cov, pix) = map_totals[ei];
+        if res >= coverage_res && pix > 0 {
             coverage_res = res;
-            coverage = covered as f32 / (res as f32 * res as f32);
+            coverage = cov as f32 / pix as f32;
         }
-        pad_buffer(&mut buf, res, ch, opts.padding);
-        let data = encode_map(kind, res, &buf, opts.format)?;
-        let file_name = match opts.format {
-            BakeFormat::Png8 => format!("{name}.png"),
-            BakeFormat::Png16 => format!("{name}_16.png"),
-            BakeFormat::Exr => format!("{name}.exr"),
-        };
-        files.push(BakeFile {
-            map: name.to_owned(),
-            file_name,
-            width: res,
-            height: res,
-            bytes: data.len() as u64,
-            format: opts.format.name().to_owned(),
-            data,
-        });
     }
     progress(1.0);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1578,6 +1963,7 @@ pub fn bake_cage_maps(
         format: opts.format.name().to_owned(),
         files,
         coverage,
+        map_coverage,
         islands: uv.islands.len(),
         ms,
     })

@@ -1,6 +1,9 @@
 //! `.gouge` document file format: a small JSON header followed by raw little-endian samples.
 //!
-//! Layout (format version 10, written by v1.7.0 and later; versions 7 to 9 differ only in
+//! Layout (format version 11, written by v1.8.0 and later; version 10 (v1.7.0) differs in
+//! the UV header: v11 adds per-island `tile` (UDIM), per-layout `tri_island`, `active_tile`
+//! and `rotate_to_fit`, and appends one little-endian `u32` island index per triangle after
+//! each UV set's coordinates in the data section). Versions 7 to 9 differ only in
 //! the header JSON and the data section: v8 adds `curves` per subtool and `dyn_topo`, v9 adds
 //! `deformers`, v10 stores `uv_sets` with `active_uv_set` instead of one `uv`, `seams` per
 //! subtool and selection blocks per level in the data section). For v1.7.0 the JSON header
@@ -41,7 +44,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
 /// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 10;
+pub const FORMAT_VERSION: u16 = 11;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -125,6 +128,17 @@ struct UvHeader {
     fallback_islands: usize,
     ms: f64,
     islands: Vec<UvIsland>,
+    /// UDIM fields below are format version 11; older files default to one tile.
+    #[serde(default)]
+    tri_island: Vec<u32>,
+    #[serde(default)]
+    active_tile: u32,
+    #[serde(default = "default_true")]
+    rotate_to_fit: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize)]
@@ -207,6 +221,9 @@ fn uv_header(u: &UvLayout) -> UvHeader {
         fallback_islands: u.fallback_islands,
         ms: u.ms,
         islands: u.islands.clone(),
+        tri_island: u.tri_island.clone(),
+        active_tile: u.active_tile,
+        rotate_to_fit: u.rotate_to_fit,
     }
 }
 
@@ -316,6 +333,11 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 payload.extend_from_slice(&qu.to_le_bytes());
                 payload.extend_from_slice(&qv.to_le_bytes());
             }
+            // Format version 11: island index of every triangle.
+            for t in 0..u.triangles {
+                let isl = u.tri_island.get(t).copied().unwrap_or(0);
+                payload.extend_from_slice(&isl.to_le_bytes());
+            }
             uv_headers.push(uv_header(u));
         }
         let active_uv_set = if uv_sets.is_empty() {
@@ -419,9 +441,14 @@ fn read_level(bytes: &[u8], cursor: &mut usize, lh: &LevelHeader) -> Result<Volu
     Ok(vol)
 }
 
-fn read_uv(bytes: &[u8], cursor: &mut usize, uh: &UvHeader) -> Result<UvLayout, String> {
+fn read_uv(
+    bytes: &[u8],
+    cursor: &mut usize,
+    uh: &UvHeader,
+    version: u16,
+) -> Result<UvLayout, String> {
     let corners = uh.triangles * 3;
-    let need = corners * 4;
+    let need = corners * 4 + if version >= 11 { uh.triangles * 4 } else { 0 };
     if bytes.len() < *cursor + need {
         return Err("truncated .gouge data section".to_owned());
     }
@@ -432,9 +459,35 @@ fn read_uv(bytes: &[u8], cursor: &mut usize, uh: &UvHeader) -> Result<UvLayout, 
         *cursor += 4;
         uvs.push([qu as f32 / 65535.0, qv as f32 / 65535.0]);
     }
+    let mut tri_island = Vec::new();
+    if version >= 11 {
+        tri_island.reserve(uh.triangles);
+        for _ in 0..uh.triangles {
+            let isl = u32::from_le_bytes([
+                bytes[*cursor],
+                bytes[*cursor + 1],
+                bytes[*cursor + 2],
+                bytes[*cursor + 3],
+            ]);
+            *cursor += 4;
+            let isl = if (isl as usize) < uh.islands.len() {
+                isl
+            } else {
+                0
+            };
+            tri_island.push(isl);
+        }
+    }
     Ok(UvLayout {
         uvs,
         islands: uh.islands.clone(),
+        tri_island,
+        active_tile: if version >= 11 { uh.active_tile } else { 0 },
+        rotate_to_fit: if version >= 11 {
+            uh.rotate_to_fit
+        } else {
+            true
+        },
         atlas_size: uh.atlas_size,
         angle_deg: uh.angle_deg,
         padding_px: uh.padding_px,
@@ -451,7 +504,7 @@ fn read_uv(bytes: &[u8], cursor: &mut usize, uh: &UvHeader) -> Result<UvLayout, 
     })
 }
 
-/// Parse a document from bytes. Reads format versions 1 to 10.
+/// Parse a document from bytes. Reads format versions 1 to 11.
 pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
     if bytes.len() < 12 || &bytes[..6] != MAGIC {
         return Err("not a Gouge document (bad magic)".to_owned());
@@ -570,7 +623,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
         let mut uv_active = 0usize;
         if version >= 10 {
             for uh in &sh.uv_sets {
-                uv_sets.push(read_uv(bytes, &mut cursor, uh)?);
+                uv_sets.push(read_uv(bytes, &mut cursor, uh, version)?);
             }
             uv_active = if uv_sets.is_empty() {
                 0
@@ -579,7 +632,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
             };
         } else if version >= 7 {
             if let Some(uh) = &sh.uv {
-                uv_sets.push(read_uv(bytes, &mut cursor, uh)?);
+                uv_sets.push(read_uv(bytes, &mut cursor, uh, version)?);
             }
         }
         subtools.push(SubTool {

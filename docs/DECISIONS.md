@@ -782,3 +782,84 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** `UV_MAP_NAMES` grows from six to eight: `ao_wide` and `curvature_wide` join the list. `UvBakeOptions` gains `map_res: [u32; 8]`, `ao_wide`, `curvature_wide`, `ao_wide_radius_voxels` (default 64), `curvature_wide_radius_voxels` (default 16) and `select_only`. `ao_wide` calls the same hemisphere AO estimator with the wider trace length; `curvature_wide` the same Laplacian curvature estimator with the wider radius. Files are written next to the others as `ao_wide.png` / `curvature_wide.png` (and `_16.png` / `.exr`). Both default off; `--maps all` and MCP `all` now mean all eight UV maps while the default map list stays the five base maps.
 
 **Consequences.** No new algorithm, only a second radius; the maps are local estimates at two scales, not a multi-bounce or global AO solve. Bake time grows with each extra map (roughly one AO pass per wide AO map). `map_res` arrays grow from 6 to 8 entries in the API; CLI `--map-res`, MCP `map_res` and the editor grid accept the new names.
+
+## D-99: `.gouge` format version 11 is accepted for hand UV edits and UDIM
+
+**Context.** v1.8.0 adds a triangle-to-island map, a tile index per island, an active tile and a rotate-to-fit flag to each UV set. Some of that state (the triangle map and island tiles) cannot be derived reliably from UV coordinates once islands are moved or overlapping, and it must survive save/open.
+
+**Decision.** `FORMAT_VERSION = 11`. The UV set header gains `active_tile`, `rotate_to_fit` and a `tile` per island; the payload appends `triangles` u32 island indices per UV set after its UV coordinates. Version 1 to 10 files still open: missing state defaults to tile 0 (UDIM 1001), active tile 0, rotate-to-fit true, and `ensure_tri_island` derives the island map from UV connectivity on load. Saving always writes version 11; older Gouge builds reject v11 with the version error.
+
+**Consequences.** Files with no hand edits grow by four bytes per mesh triangle per UV set. Users who open a v1.8.0 file in an older Gouge version get a clear version error rather than a misread file. v1.7.0 tags and release assets stay as they are (D-108).
+
+## D-100: Two cage projection modes are kept, with Cage ray as the default
+
+**Context.** The v1.7.0 cage bake casts one ray per texel from `p_low + n_low * envelope` along `-n_low`. An offset-shell projection changes where rays start and how they are chosen, which changes output on concave or steep low geometry. Silently replacing the old estimator would make existing bakes unreproducible.
+
+**Decision.** `CageMode::{Ray, Offset}` with names `ray` and `offset`, labels "Cage ray" and "Offset shell". `Ray` is the default in `CageBakeOptions::default()`, in the CLI (`--cage-mode ray`), in MCP and in the editor. `Offset` is opt-in. The editor keeps both as a Projection row in the cage Bake panel; CLI, MCP and batch expose `cage_mode` / `--cage-mode`.
+
+**Consequences.** Existing commands, files and tests produce identical files unless `offset` is requested. Both modes share UV rasterisation, tangent frames, padding and file writers, so coverage and file naming are comparable.
+
+## D-101: Offset shell geometry uses vertex normals, envelope plus margin, and a cone of rays inside the shell
+
+**Context.** A per-vertex bake margin must move the projection surface in or out relative to the envelope and must be bounded so a mistaken value cannot cast across the whole model.
+
+**Decision.** The outer offset is `(envelope + margin).max(0)` and the inner bound is `margin - envelope`, both along the low mesh's vertex normals. `margin` is one global value in -0.5..=0.5 world units (`MIN_CAGE_MARGIN`, `MAX_CAGE_MARGIN`), `rays` is 1..=9 (default 5) and `cone_deg` is 0..=60 (default 20, `MAX_CAGE_CONE_DEG`). Each texel casts `rays` rays in the cone around the low normal, each ray marching only inside the shell; among the low points hit in the shell the nearest wins. Values outside the bounds are rejected by validation.
+
+**Consequences.** Positive margins push the capture shell outward and negative margins pull it inward; the effective envelope is still at least the margin. The shell is derived from the low mesh and is not an editable cage; deep undercuts or self-intersecting shells can still miss and those texels stay uncovered in `coverage`.
+
+## D-102: Cone AO is optional and denoise runs only when cone AO is on
+
+**Context.** Multi-ray cone AO changes the AO map. To keep v1.7.0 AO output byte-identical by default, the new estimator and denoise must be opt-in.
+
+**Decision.** `UvBakeOptions` and `CageBakeOptions` add `ao_cone: bool` (default false), `ao_samples: u32` (default 64, 1..=256), `ao_cone_deg: f32` (default 60, 0..=90) and `ao_denoise: u32` (default 1, 0..=4 passes). When `ao_cone` is false the base hemisphere AO estimator runs and `ao_denoise` is ignored. When true, the AO map traces `ao_samples` rays inside the cone around the normal, and `ao_denoise` applies up to four 3 x 3 passes with weights 4/2/1 over covered pixels only. Cone AO affects the AO map only; cavity, curvature and wide maps keep their old estimators.
+
+**Consequences.** Old commands and defaults are unchanged. The denoise count has no effect without cone AO, so the default `ao_denoise = 1` does not alter baseline output. Measured cost and quality are in [PERFORMANCE.md](PERFORMANCE.md).
+
+## D-103: Animated WebP is hand-rolled in pure Rust instead of linking libwebp
+
+**Context.** The project has no image codec dependency beyond `png` and the in-house GIF encoder, and the VM and release builds should not need a C library for WebP. A full VP8 encoder is large and lossy; the requirement is a valid animated WebP alongside PNG and GIF.
+
+**Decision.** `gouge_core::webp::encode_webp_anim(width, height, frames, delay_ms, loop_count)` writes a RIFF/WebP container with VP8X, ANIM, ANMF chunks and one VP8L lossless frame per image. Each frame uses literal (uncompressed) pixel data with no LZ77, no backward references and no colour cache. `encode_webp_anim` is pure Rust with no new dependency. The turntable export always writes `turntable.webp` next to the PNG frames and `turntable.gif`.
+
+**Consequences.** Output is valid, pixel-exact lossless WebP, verified by decoding with Pillow during development; files are much larger than libwebp output because the frames are not compressed. An LZ77/transform encoder stays on the roadmap. GIF `encode_gif` is unchanged and byte-identical; `encode_gif_with(..., per_frame_palette)` adds the optional per-frame palette.
+
+## D-104: UDIM tiles are 0-based internally with 1001 labels, island UVs tile-local, bake files suffixed, OBJ UVs offset globally
+
+**Context.** UDIM numbering starts at 1001 but indices are easier to store as small integers, and islands must not straddle tile borders.
+
+**Decision.** `UDIM_BASE = 1001`, `MAX_UDIM_TILES = 100` (labels 1001 to 1100); `UvIsland.tile` is 0-based (0 = 1001), `udim_label(tile)` and `parse_udim(label)` convert, `udim_cell(tile)` gives the cell origin, `udim_uv(corner)` returns the tile-local UV plus the cell origin. Island UVs are stored tile-local in `[0,1]^2`. UV and cage bakes write one file per used tile with a `_{udim}` suffix (`{map}_{udim}.png`, `_{udim}_16.png`, `_{udim}.exr`); a layout with one tile keeps the old unsuffixed names. OBJ export writes `vt` in global coordinates through `udim_uv` and reports `uv_udim` and `uv_tiles`. The editor UV canvas draws only the active tile and is captioned `UV · 1001`.
+
+**Consequences.** Old single-tile exports and bakes are byte-identical. Tile labels outside 1001..=1100 are rejected. An island cannot span two tiles, there is no cross-tile packing, and layout stats such as coverage and fill ratio are per used tile (`fill_ratio` is the mean over used tiles).
+
+## D-105: Orbit turntable moves the camera and leaves the mesh static
+
+**Context.** v1.7.0 spins the mesh with a fixed camera, which cannot express a start/end azimuth, an elevation or a camera radius. Both must be available side by side.
+
+**Decision.** `render_orbit_frames(renderer, mesh, colors, materials, settings, frames, start_deg, end_deg, elevation_deg, radius)` keeps the mesh static and moves the camera around the bounds centre: azimuth is interpolated from `start_deg` to `end_deg` inclusive over the frames, elevation is clamped to -89..=89 degrees and radius defaults to the fitted camera distance when omitted (0 in the editor). `path` is `spin` or `orbit` (default `spin`); `render_turntable_frames` is unchanged for spin. Per-frame GIF palettes are opt-in (`--gif-palette frame`, `gif_palette: "frame"`, editor **Frame**), with one global palette as the default.
+
+**Consequences.** Spin output stays byte-identical. Orbit frames have the same lighting and floor as spin, and the floor is static so the camera motion reads against it. There is no easing, keyframe animation or video container; GIF delay stays in whole centiseconds (25 fps = 4 cs) and WebP delay in whole milliseconds (25 fps = 40 ms).
+
+## D-106: Editor canvas shows the active UDIM tile only
+
+**Context.** Island UVs are tile-local, so drawing every island into one `[0,1]^2` atlas canvas would overlap islands from different tiles and make seams and edits unreadable.
+
+**Decision.** `UvCanvas::image` draws only triangles whose island lives on `UvLayout.active_tile` when the layout uses more than one tile (`is_udim()` and a valid `tri_island` map); single-tile layouts draw as before. The texture cache key hashes every UV corner, island tile and area and the active tile, so island edits, tile assignments and repacks always rebuild the texture. The canvas caption shows the active UDIM label.
+
+**Consequences.** The UV tab needs an active-tile selector (the **Active** field in the UDIM tiles section) to look at another tile; switching tiles is undoable like other tile edits. Export and baking are unaffected by the active tile and use every island's own tile.
+
+## D-107: The CI Linux test job stays pinned to ubuntu-24.04 with the Mesa workaround
+
+**Context.** The Linux test job crashed inside Mesa 26.2.4 during the v1.7.0 release cycle on the default runner image. Pinning the job to ubuntu-24.04 and keeping the software-renderer environment made the job reliable.
+
+**Decision.** Keep the Linux test job pinned to `ubuntu-24.04` and keep the Mesa workaround and its note in the workflow. Do not spend release time investigating the Mesa crash. Xvfb windowed smoke runs on the pinned image.
+
+**Consequences.** CI stays green on the pinned image; the newer Mesa crash is documented as an environment issue rather than fixed. Moving back to a newer runner image needs a separate investigation with a real Mesa build.
+
+## D-108: The v1.7.0 tag and release stay at 668e11f
+
+**Context.** Two follow-up commits landed on main after the v1.7.0 release (the CI pin and showcase CI screenshots). Moving an annotated tag or re-cutting a release would break checksums and downstream pins.
+
+**Decision.** Keep the annotated tag `v1.7.0` at `668e11f` and keep release 494070243 and its nine assets unchanged. The follow-up commits ship in v1.8.0.
+
+**Consequences.** v1.8.0 is a normal minor release on top of main; nobody needs to re-download v1.7.0. History stays append-only.
+

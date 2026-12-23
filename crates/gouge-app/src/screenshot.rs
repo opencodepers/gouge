@@ -92,6 +92,44 @@ pub struct ScreenshotOptions {
     pub uv_new_set: bool,
     /// Run a small turntable export (4 frames, 128 px) before the screenshot.
     pub turntable: bool,
+    /// Selected UV island for hand-editing screenshots.
+    pub uv_island: Option<usize>,
+    /// UV snap grid step for hand-editing screenshots.
+    pub uv_snap: Option<f32>,
+    /// Pack margin in atlas pixels for Packing screenshots.
+    pub uv_pack_margin: Option<f32>,
+    /// Pack without island rotation for Packing screenshots.
+    pub uv_no_pack_rotate: bool,
+    /// Assign the selected island to this UDIM tile (and make it the active tile).
+    pub uv_tile: Option<u32>,
+    /// Turn the per-edge seam pick tool on before the screenshot.
+    pub uv_pick_edge: bool,
+    /// Cage projection mode for the bake / cage screenshots: `ray` or `offset`.
+    pub cage_mode: Option<String>,
+    /// Per-vertex bake margin in world units for the offset-shell cage.
+    pub bake_margin: Option<f32>,
+    /// Offset-shell rays per texel (1..=9).
+    pub cage_rays: Option<u32>,
+    /// Offset-shell cone half-angle in degrees (0..=60).
+    pub cage_cone: Option<f32>,
+    /// Cone-traced AO with denoise for the bake screenshots.
+    pub ao_cone: bool,
+    /// Cone AO rays per texel (1..=256).
+    pub ao_samples: Option<u32>,
+    /// Cone AO half-angle in degrees (0..=90).
+    pub ao_cone_deg: Option<f32>,
+    /// Cone AO denoise passes (0..=4).
+    pub ao_denoise: Option<u32>,
+    /// Camera-orbit turntable path instead of the fixed spin (shows the orbit controls).
+    pub turntable_orbit: bool,
+    /// Orbit end azimuth in degrees.
+    pub turntable_end: Option<f32>,
+    /// Orbit camera elevation in degrees.
+    pub turntable_elevation: Option<f32>,
+    /// Orbit camera radius in world units (0 = fitted).
+    pub turntable_radius: Option<f32>,
+    /// Per-frame GIF palettes for the turntable.
+    pub gif_per_frame: bool,
 }
 
 /// Parse "x,y,z;x,y,z" into world points.
@@ -280,6 +318,61 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         if opts.uv_new_set {
             app.do_new_uv_set();
         }
+        if opts.uv_island.is_some()
+            || opts.uv_snap.is_some()
+            || opts.uv_pack_margin.is_some()
+            || opts.uv_no_pack_rotate
+        {
+            app.set_uv_edit_options(
+                opts.uv_island.unwrap_or(0),
+                opts.uv_snap.unwrap_or(0.0),
+                opts.uv_pack_margin.unwrap_or(2.0),
+                !opts.uv_no_pack_rotate,
+                true,
+            )?;
+        }
+        if let Some(udim) = opts.uv_tile {
+            if !app.do_set_island_tile(udim) {
+                return Err(format!(
+                    "assign UDIM tile before screenshot failed: {}",
+                    app.unwrap_status()
+                ));
+            }
+            app.do_activate_uv_tile(udim);
+        }
+        if opts.uv_pick_edge {
+            app.set_seam_pick(true);
+        }
+        let v18_cage = |app: &mut EditorApp| -> Result<(), String> {
+            app.set_cage_v18_options(
+                opts.cage_mode.as_deref().unwrap_or("ray"),
+                opts.bake_margin.unwrap_or(0.0),
+                opts.cage_rays.unwrap_or(5),
+                opts.cage_cone.unwrap_or(20.0),
+                opts.ao_cone,
+                opts.ao_samples.unwrap_or(64),
+                opts.ao_cone_deg.unwrap_or(60.0),
+                opts.ao_denoise.unwrap_or(1),
+            )
+        };
+        if opts.cage_mode.is_some() || opts.bake_margin.is_some() {
+            v18_cage(&mut app)?;
+            if opts.bake.is_none() {
+                app.set_bake_mode("cage");
+            }
+        }
+        if opts.ao_cone
+            || opts.ao_samples.is_some()
+            || opts.ao_cone_deg.is_some()
+            || opts.ao_denoise.is_some()
+        {
+            app.set_uv_cone_ao(
+                opts.ao_cone,
+                opts.ao_samples.unwrap_or(64),
+                opts.ao_cone_deg.unwrap_or(60.0),
+                opts.ao_denoise.unwrap_or(1),
+            )?;
+        }
         if let Some(text) = &opts.seams {
             let pts = parse_curve_points(text)?;
             app.paint_seams_path(&pts, 0.06)?;
@@ -334,6 +427,7 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                 app.set_bake_mode("cage");
                 app.set_uv_bake_options(res, fmt, gouge_core::NormalSpace::Tangent);
                 app.set_cage_options(opts.cage_envelope.unwrap_or(0.05), true, true, true)?;
+                v18_cage(&mut app)?;
                 app.set_bake_select_only(opts.bake_select);
                 app.set_cage_preview(opts.cage_preview);
                 app.do_bake();
@@ -392,6 +486,21 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                 );
             };
             app.set_bake_dir(&dir.display().to_string());
+            app.set_turntable_v18_options(
+                if opts.turntable_orbit {
+                    "orbit"
+                } else {
+                    "spin"
+                },
+                opts.turntable_end.unwrap_or(360.0),
+                opts.turntable_elevation.unwrap_or(15.0),
+                opts.turntable_radius.unwrap_or(0.0),
+                if opts.gif_per_frame {
+                    "frame"
+                } else {
+                    "global"
+                },
+            )?;
             app.set_turntable_options(4, "y", 128)?;
             app.do_turntable();
             app.wait_for_turntable();

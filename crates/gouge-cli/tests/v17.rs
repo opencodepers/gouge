@@ -582,7 +582,10 @@ fn v17_batch_render_and_turntable_cli() {
         "{out}"
     );
     assert!(out.contains("select_only=true"), "{out}");
-    assert!(out.contains("turntable frames=3 axis=y 80x80"), "{out}");
+    assert!(
+        out.contains("turntable frames=3 path=spin axis=y 80x80"),
+        "{out}"
+    );
     for f in [
         "batch_cage/normal.png",
         "batch_cage/ao.png",
@@ -598,5 +601,5 @@ fn v17_batch_render_and_turntable_cli() {
     assert!(dir.join("batch_turn/turntable_000.png").exists());
     assert!(dir.join("batch_turn/turntable_002.png").exists());
     let info = run_json(&["info", bdoc.to_str().unwrap(), "--json"]);
-    assert_eq!(info["format_version"], 10, "{info}");
+    assert_eq!(info["format_version"], 11, "{info}");
 }
