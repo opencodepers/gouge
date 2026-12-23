@@ -519,6 +519,7 @@ fn v18_screenshot_new_panels_both_themes() {
         exr_compression: None,
         exr_tiles: None,
         tile_res: Vec::new(),
+        ..Default::default()
     };
 
     // UV tab: hand editing, packing, UDIM tile 1002 and the edge pick tool, both themes.

@@ -1125,3 +1125,61 @@ New steps `margin` and `cage` (fields mirror the CLI flags), and the `uv` step g
 ### `gouge-editor` screenshot flags (v1.9.0)
 
 `--uv-island-b N`, `--uv-cross-tile`, `--uv-stitch-pick`, `--margin-brush paint|erase`, `--margin-value F`, `--margin-radius F`, `--margin-points PTS`, `--cage-mesh-push`, `--cage-mesh-op init,smooth,inflate,deflate,push,reset`, `--ao-denoise-mode blur|bilateral`, `--exr-compression none|zip|zips`, `--exr-tiles N`, `--tile-res U:R` (repeatable); `--cage-mode` accepts `mesh`; `--ao-samples` default 32. MCP server version `1.9.0` with 104 tools.
+
+## v1.10.0 commands and options
+
+72 commands: the v1.9.0 71 plus `uv-resolve`.
+
+### `gouge uv-resolve <path> [--set N] [--json]`
+
+Reports the per-island and total angle and area distortion of the active (or `--set`) UV set. JSON: `action` (`"uv-resolve"`), `distortion { islands: [{island, triangles, angle_mean, angle_max, area_mean, area_max}], total_angle_mean, total_angle_max, total_area_mean, total_area_max, uv_area, world_area }`, `island_limit` (448), `island_limit_exceeded`, `islands` (count), `path`, `uv_set`.
+
+### `gouge turntable` WebP options
+
+- `--webp-lossy`: also write an animated lossy (VP8) WebP next to the lossless `turntable.webp` as `turntable_lossy.webp`.
+- `--webp-quality <Q>`: lossy quality 50 to 95 (with `--webp-lossy` or `--webp-report`; default 75).
+- `--webp-preset <small|web|quality>`: quality preset 50 / 75 / 90.
+- `--webp-report`: encode GIF, lossless WebP and lossy WebP at the Small, Web and Quality presets in one run (`turntable_lossy_{small,web,quality}.webp`) and report the bytes.
+
+Lossless WebP stays the default for existing flags. JSON adds `webp_lossy` (`{bytes, file, preset, quality, vs_gif, vs_lossless}` or null) and, with `--webp-report`, `webp_report { gif_bytes, lossless_webp_bytes, presets: [{preset, quality, bytes, file, vs_gif, vs_lossless}] }`. The text output prints the same table (GIF, lossless, and lossy bytes with ratios at every preset).
+
+### Automatic re-solve on `uv-merge` and `uv-stitch`
+
+Both commands run `merge_islands_resolved` / `stitch_edges_resolved` with the re-solve on by default. JSON adds `auto_resolve` (bool) and `resolve`: null, or an object `{island, triangles, angle_before, angle_after, area_before, area_after, total_angle_before, total_angle_after, total_area_before, total_area_after, uv_scale, uv_rotation_deg, solved}`. A solve is kept only when the island's combined angle + area distortion does not get worse; closed or non-disk charts skip it. `--no-resolve` skips the re-solve and keeps the exact v1.9.0 merged/stitched UVs.
+
+### `gouge uv --pack --strong [--tiles N]`
+
+- `--strong`: use `strong_pack_uv` (cost on fill, distortion and seam length; MaxRects over five island orderings, binary-searched uniform scale, best of the tile layouts) instead of the v1.9.0 shelf packer.
+- `--tiles <0|2|4|8>`: target UDIM tiles for `--strong` (2 = 2 x 1 layout, 4 = 2 x 2, 8 = 4 x 2; 0 = the tiles the layout already uses). `--tiles` without `--strong` is an error.
+
+JSON: `packer` (`"strong"` or `"shelf"`), `strong` (bool), `tiles`, `target_tiles` (for strong), `fill_ratio`, and `cost`: null for the shelf packer or `{fill_ratio, distortion, seam_length, seam_ratio, total, weight_fill, weight_distortion, weight_seam}` with `total = weight_fill * (1 - fill_ratio) + weight_distortion * distortion + weight_seam * seam_ratio` (distortion = 0.5 * (total angle mean + total area mean); seam length = island boundary length on the outer tile border or crossing internal tile borders). The text output prints the cost breakdown and weights.
+
+### `gouge bake --material <NAME>` and `--no-mirror-reuse`
+
+- `--material <NAME>` (UV and cage space): per-material output names `{map}_{material}_{udim}.{ext}`, for example `normal_steel_plate_1001.png`; a single-tile layout uses `_1001`, PNG16 is `..._16.png`, EXR is `..._1001.exr`. Names are slugged with `material_slug` (lowercase ASCII letters, digits and `-`; other character runs become `_`; fallback `material`).
+- `--no-mirror-reuse` (UV space): shade every mirrored island pair directly instead of baking one side once and reusing it. Reuse is on by default.
+
+JSON adds `material` (string or null), `mirror_reuse` (bool) and, for UV bakes, `mirror { enabled, pairs, reused_islands, reused_triangles, reused_texels, pair_info }`; the `files` entries carry the new names. Both text and JSON report the mirror stats and the material slug.
+
+### Batch steps added or changed in v1.10.0
+
+- `turntable`: `webp_lossy`, `webp_quality`, `webp_preset`, `webp_report`.
+- `uv` action `merge` / `stitch`: `auto_resolve`, `resolve`, `no_resolve`.
+- `uv` action `pack` (with `strong: true`): `strong`, `tiles`, `weights` (`{fill, distortion, seam}`).
+- `bake` (UV): `material` / `material_name`, `mirror_reuse` / `no_mirror_reuse`; `bake` (cage): `material` / `material_name`.
+
+```json
+{"steps": [
+  {"cmd": "new", "shape": "head", "res": 24, "path": "b.gouge"},
+  {"cmd": "unwrap"},
+  {"cmd": "uv", "action": "merge", "island_a": 3, "island_b": 6},
+  {"cmd": "uv", "action": "pack", "strong": true, "tiles": 4, "margin_px": 2},
+  {"cmd": "bake", "space": "uv", "out": "maps", "res": 256, "maps": "normal,ao", "material": "Steel Plate"},
+  {"cmd": "turntable", "out": "turn", "frames": 12, "res": 256, "webp_report": true}
+]}
+```
+
+### `gouge-editor` screenshot flags (v1.10.0)
+
+`--turntable-lossy`, `--webp-quality Q`, `--uv-merge-a A`, `--uv-merge-b B` (merge with automatic re-solve), `--uv-no-auto-resolve`, `--uv-strong-pack`, `--uv-pack-tiles 1|2|4|8`, `--uv-pack-run`, `--bake-material NAME`, `--bake-no-mirror-reuse`; MCP server version `1.10.0` with 104 tools.
+

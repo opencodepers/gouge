@@ -11,14 +11,15 @@ use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::imageio::ExrCompression;
 use gouge_core::uv::UV_ISLAND_LIMIT;
 use gouge_core::{
-    bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
-    provider_blockout, save_doc, write_bake_files, BakeFormat, BakeOptions, BakeView, BlockoutInfo,
-    BrushParams, CageBakeOptions, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind,
-    Falloff, FalloffCurve, NormalSpace, SelectMode, ShellOptions, ShellSource, SplineCurve,
-    Symmetry, ThicknessOptions, UvBakeOptions, UvLayout, UvOptions, CAGE_MAP_NAMES,
-    CURVE_DEFAULT_SAMPLES, PROMPT_PRESETS, SHAPE_NAMES,
+    bake_maps, build_shape, encode_webp_anim_lossy, image_blockout, load_blockout_image, load_doc,
+    prompt_blockout, provider_blockout, save_doc, webp_preset, write_bake_files, BakeFormat,
+    BakeOptions, BakeView, BlockoutInfo, BrushParams, CageBakeOptions, ClipMode, CurveEdit,
+    CurvePoint, DeformAxis, DeformerKind, Falloff, FalloffCurve, NormalSpace, SelectMode,
+    ShellOptions, ShellSource, SplineCurve, Symmetry, ThicknessOptions, UvBakeOptions, UvLayout,
+    UvOptions, WebpPreset, CAGE_MAP_NAMES, CURVE_DEFAULT_SAMPLES, PROMPT_PRESETS, SHAPE_NAMES,
+    WEBP_QUALITY_MAX, WEBP_QUALITY_MIN,
 };
-use gouge_mesh::Mesh;
+use gouge_mesh::{Mesh, PackCost};
 use gouge_render::{Camera, LineSeg, Material, RenderSettings, Renderer, SceneMesh};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -443,7 +444,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "bake_maps",
-            "description": "Bake texture maps from the active level into `out`. `space: \"world\"` (default) is an orthographic projection in one `view` and writes 8-bit PNG normal (world-space), AO and cavity. `space: \"uv\"` rasterizes the saved UV layout (or `uv_set`) and bakes normal (smoothed per-vertex tangents), AO, cavity, curvature, thickness, vertex-colour (`color`) and the multi-scale maps `ao_wide` and `curvature_wide` into the islands in 8-bit PNG (`png`), 16-bit PNG (`png16`) or half-float OpenEXR (`exr`), with tangent-space or object-space normals, an optional per-map resolution, and `select: true` to bake AO, cavity and curvature only inside the lasso selection (unselected texels stay neutral: AO 1.0, cavity/curvature 0.5). `space: \"cage\"` is a high-to-low cage bake: the low mesh is the active level, the high source is the top multires level or `high_level`, or a separate OBJ `high_mesh` (normal map only); each low point casts from `point + normal * envelope` inward and the high normal is written in the low mesh's smoothed tangent frame, with AO and curvature sampled on the high field. File names are `{map}.png`, `{map}_16.png` or `{map}.exr`; uncovered pixels near islands are padded. Deterministic. Returns file names, sizes, resolutions, formats, coverage and bake time.",
+            "description": "Bake texture maps from the active level into `out`. `space: \"world\"` (default) is an orthographic projection in one `view` and writes 8-bit PNG normal (world-space), AO and cavity. `space: \"uv\"` rasterizes the saved UV layout (or `uv_set`) and bakes normal (smoothed per-vertex tangents), AO, cavity, curvature, thickness, vertex-colour (`color`) and the multi-scale maps `ao_wide` and `curvature_wide` into the islands in 8-bit PNG (`png`), 16-bit PNG (`png16`) or half-float OpenEXR (`exr`), with tangent-space or object-space normals, an optional per-map resolution, and `select: true` to bake AO, cavity and curvature only inside the lasso selection (unselected texels stay neutral: AO 1.0, cavity/curvature 0.5). `space: \"cage\"` is a high-to-low cage bake: the low mesh is the active level, the high source is the top multires level or `high_level`, or a separate OBJ `high_mesh` (normal map only); each low point casts from `point + normal * envelope` inward and the high normal is written in the low mesh's smoothed tangent frame, with AO and curvature sampled on the high field. File names are `{map}.png`, `{map}_16.png` or `{map}.exr`; uncovered pixels near islands are padded. With `material` (UV and cage space) file names become `{map}_{material}_{udim}.{ext}` (a single-tile layout uses `_1001`), so bakes of several materials can share one folder. UV bakes detect mirrored UV island pairs (`mirror_reuse`, default true), shade the source island once and reuse its texels for the mirrored target with the mirrored normal channel flipped, and report the saved texels; `mirror_reuse: false` shades every island directly. Deterministic. Returns file names, sizes, resolutions, formats, coverage, mirror reuse statistics and bake time.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -468,6 +469,8 @@ pub fn tool_definitions() -> Value {
                     "ao_wide_radius": {"type": "number", "minimum": 0, "default": 64, "description": "AO trace length of `ao_wide` in voxels of the active level."},
                     "curvature_wide_radius": {"type": "number", "minimum": 0, "default": 16, "description": "Laplacian radius of `curvature_wide` in voxels of the active level."},
                     "uv_set": {"type": "integer", "minimum": 0, "description": "UV set index to bake into (default: the active set)."},
+                    "material": {"type": "string", "description": "Per-material output naming (UV and cage space): file names become {map}_{material}_{udim}.{ext} (single-tile layouts use _1001). The name is slugged (lower-case ASCII, spaces to _)."},
+                    "mirror_reuse": {"type": "boolean", "default": true, "description": "UV space: detect mirrored UV island pairs, bake the source island once and reuse its texels for the mirrored target (mirrored normal channel flipped); false shades every island directly."},
                     "envelope": {"type": "number", "minimum": 0, "maximum": 2, "default": 0.05, "description": "Cage space: envelope in world units; rays start at low point + normal * envelope and march inward."},
                     "high_level": {"type": "integer", "minimum": 0, "description": "Cage space: multires level index used as the high source (default: the top level)."},
                     "high_mesh": {"type": "string", "description": "Cage space: path to a separate high OBJ mesh (supports the normal map only)."},
@@ -508,7 +511,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "uv_info",
-            "description": "Report a saved UV layout of the active subtool: island list, angle distortion, texel density, atlas coverage and atlas settings, plus the active UV set index, set count and a summary of every set. Pass `set` to inspect another set. Returns `{has_uv: false}` when there is none.",
+            "description": "Report a saved UV layout of the active subtool: island list, angle distortion, texel density, atlas coverage and atlas settings, plus the active UV set index, set count and a summary of every set. Also returns `distortion`: per-island and total angle and area distortion (mean and max) measured by the same check the re-solve uses. Pass `set` to inspect another set. Returns `{has_uv: false}` when there is none.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"set": {"type": "integer", "minimum": 0, "description": "UV set index to report (default: the active set)."}}
@@ -1028,7 +1031,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "render_turntable",
-            "description": "Render a turntable of the active mesh into `out`: a PNG sequence `turntable_000.png`, ... (frame count `frames`, 360 degrees around `axis`, `frames` steps) and an animated looping `turntable.gif` at `fps`. `res` (or `resolution`) sets the square size, `width`/`height` override it. `view` supports clay, painted, mask, polygroup and select. Deterministic and headless.",
+            "description": "Render a turntable of the active mesh into `out`: a PNG sequence `turntable_000.png`, ... (frame count `frames`, 360 degrees around `axis`, `frames` steps), an animated looping lossless `turntable.gif` at `fps` and a lossless animated `turntable.webp`. `res` (or `resolution`) sets the square size, `width`/`height` override it. `view` supports clay, painted, mask, polygroup and select. Lossy WebP (VP8) is optional and never replaces the lossless file: `webp_lossy: true` also writes `turntable_lossy.webp` at `webp_quality` (50 to 95) or `webp_preset` (`small` 50, `web` 75, `quality` 90); `webp_report: true` encodes GIF, lossless WebP and lossy WebP at all three presets in one run (`turntable_lossy_small.webp`, `turntable_lossy_web.webp`, `turntable_lossy_quality.webp`) and returns their bytes next to the GIF and lossless bytes. Deterministic and headless.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1048,7 +1051,11 @@ pub fn tool_definitions() -> Value {
                     "end_deg": {"type": "number", "default": 360, "description": "Orbit path: camera azimuth of the last frame in degrees (default start_deg + 360)."},
                     "elevation_deg": {"type": "number", "minimum": -89, "maximum": 89, "default": 15, "description": "Orbit path: camera elevation above the horizon in degrees."},
                     "radius": {"type": "number", "minimum": 0, "description": "Orbit path: camera distance from the mesh centre in world units (default: the fitted camera distance)."},
-                    "gif_palette": {"type": "string", "enum": ["global", "frame"], "default": "global", "description": "GIF palette: one global 256-colour palette for all frames, or one palette per frame (local colour table)."}
+                    "gif_palette": {"type": "string", "enum": ["global", "frame"], "default": "global", "description": "GIF palette: one global 256-colour palette for all frames, or one palette per frame (local colour table)."},
+                    "webp_lossy": {"type": "boolean", "default": false, "description": "Also write an animated lossy (VP8) WebP next to the lossless one as turntable_lossy.webp. Lossless WebP stays the default."},
+                    "webp_quality": {"type": "integer", "minimum": 50, "maximum": 95, "description": "Lossy WebP quality, 50 to 95 (default 75, or the preset value when webp_preset is given)."},
+                    "webp_preset": {"type": "string", "enum": ["small", "web", "quality"], "description": "Lossy WebP quality preset: small (50), web (75) or quality (90)."},
+                    "webp_report": {"type": "boolean", "default": false, "description": "Encode GIF, lossless WebP and lossy WebP at the Small, Web and Quality presets in one run and return the bytes of each (plus ratios to GIF and to lossless)."}
                 },
                 "required": ["out"]
             }
@@ -1092,13 +1099,16 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "pack_uv",
-            "description": "Repack the UV islands of the active UV set: `margin_px` is the spacing between islands in atlas pixels and `rotate_to_fit` aligns each island to its minimum-area rectangle and turns tall islands sideways before shelf packing. By default each single-tile island is packed inside its own UDIM tile and islands that already span tiles are left unchanged; with `cross_tile: true` all islands are packed across the whole used tile grid so islands may span tile borders. Returns the tiles, island count, fill ratio (mean covered fraction of each used tile), the cross_tile flag and coverage. Undoable.",
+            "description": "Repack the UV islands of the active UV set. `margin_px` is the spacing between islands in atlas pixels and `rotate_to_fit` aligns each island to its minimum-area rectangle and turns tall islands sideways before shelf packing. By default (`strong: false`) each single-tile island is packed inside its own UDIM tile and islands that already span tiles are left unchanged; with `cross_tile: true` all islands are packed across the whole used tile grid so islands may span tile borders. With `strong: true` the strong cross-tile packer runs instead: it tries several placement orders and scales, targets `tiles` UDIM tiles (0 = the tiles the layout already uses, or 2, 4 or 8 = 2 x 1, 2 x 2, 4 x 2 tiles) and chooses the candidate with the lowest `cost` = weights.fill * (1 - fill_ratio) + weights.distortion * distortion + weights.seam * seam_ratio (default weights 1.0, 0.5, 0.25), where distortion is the layout's mean angle/area distortion and seam is the island boundary length on the outer or internal tile borders. Returns the tiles, island count, fill ratio (mean covered fraction of each used tile), the cross_tile flag, coverage, the packer name and the winning cost. Undoable.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "margin_px": {"type": "number", "minimum": 0, "maximum": 32, "default": 2},
                     "rotate_to_fit": {"type": "boolean", "default": true},
-                    "cross_tile": {"type": "boolean", "default": false, "description": "Pack across the whole used tile grid (islands may span tile borders, never crossing the outer grid border or each other)."}
+                    "cross_tile": {"type": "boolean", "default": false, "description": "Pack across the whole used tile grid (islands may span tile borders, never crossing the outer grid border or each other)."},
+                    "strong": {"type": "boolean", "default": false, "description": "Use the strong cross-tile packer (cost on fill, distortion and seam length; best of several strategies) instead of the v1.9 shelf packer."},
+                    "tiles": {"type": "integer", "enum": [0, 2, 4, 8], "default": 0, "description": "Strong packer only: target tiles, 0 = the tiles the layout already uses, or 2, 4, 8 UDIM tiles (2 x 1, 2 x 2, 4 x 2)."},
+                    "weights": {"type": "object", "description": "Strong packer cost weights.", "properties": {"fill": {"type": "number", "minimum": 0, "default": 1.0}, "distortion": {"type": "number", "minimum": 0, "default": 0.5}, "seam": {"type": "number", "minimum": 0, "default": 0.25}}}
                 }
             }
         },
@@ -1127,22 +1137,24 @@ pub fn tool_definitions() -> Value {
     let v19 = json!([
         {
             "name": "merge_uv_islands",
-            "description": "Merge two UV islands of the active UV set that share a 3D mesh edge (a seam cut) into one chart: the two edges are lined up with a similarity transform (rotation, uniform scale, translation), the second chart's UVs are re-fitted and both become one island. Reduces the island count by one (the UV panel shows the count against the 448 limit). Returns the island counts before and after, merged island index, triangles merged, UV scale and rotation. Undoable and saved with the document.",
+            "description": "Merge two UV islands of the active UV set that share a 3D mesh edge (a seam cut) into one chart: the two edges are lined up with a similarity transform (rotation, uniform scale, translation), the second chart's UVs are re-fitted and both become one island. Reduces the island count by one (the UV panel shows the count against the 448 limit). After the merge the merged chart is automatically re-solved with the LSCM unflattener (`auto_resolve`, default true) and the result reports per-island and total angle and area distortion before and after; set `auto_resolve: false` to skip it. Returns the island counts before and after, merged island index, triangles merged, UV scale and rotation, plus the resolve report. Undoable and saved with the document.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "island_a": {"type": "integer", "minimum": 0},
-                    "island_b": {"type": "integer", "minimum": 0}
+                    "island_b": {"type": "integer", "minimum": 0},
+                    "auto_resolve": {"type": "boolean", "default": true, "description": "Re-solve the merged chart and report before/after distortion (default true)."}
                 },
                 "required": ["island_a", "island_b"]
             }
         },
         {
             "name": "stitch_uv_edges",
-            "description": "Stitch two selected edges across two UV islands of the active UV set (hand stitching): `edge_a` and `edge_b` are picked edges given as [triangle, slot] or \"triangle:slot\" (slot 0 = v0-v1, 1 = v1-v2, 2 = v2-v0). The second chart is moved by a similarity transform so its edge lands on the first edge, and both charts become one island. Returns the island counts before and after, merged island index, triangles merged, whether the pair is the same 3D mesh edge, UV scale and rotation. Undoable and saved.",
+            "description": "Stitch two selected edges across two UV islands of the active UV set (hand stitching): `edge_a` and `edge_b` are picked edges given as [triangle, slot] or \"triangle:slot\" (slot 0 = v0-v1, 1 = v1-v2, 2 = v2-v0). The second chart is moved by a similarity transform so its edge lands on the first edge, and both charts become one island. After the stitch the merged chart is automatically re-solved with the LSCM unflattener (`auto_resolve`, default true) and the result reports per-island and total angle and area distortion before and after; set `auto_resolve: false` to skip it. Returns the island counts before and after, merged island index, triangles merged, whether the pair is the same 3D mesh edge, UV scale and rotation, plus the resolve report. Undoable and saved.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "auto_resolve": {"type": "boolean", "default": true, "description": "Re-solve the stitched chart and report before/after distortion (default true)."},
                     "edge_a": {"description": "First picked edge: [triangle, slot] or \"triangle:slot\".", "oneOf": [{"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2}, {"type": "string"}]},
                     "edge_b": {"description": "Second picked edge from another island: [triangle, slot] or \"triangle:slot\".", "oneOf": [{"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2}, {"type": "string"}]}
                 },
@@ -1703,10 +1715,14 @@ impl Server {
                     Some(uv_owned) => {
                         let mut uv = uv_owned.clone();
                         let mesh = gouge_mesh::extract_doc_mesh(doc, false);
+                        let mut distortion = Value::Null;
                         if uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) {
                             gouge_mesh::ensure_tri_island(&mesh, &mut uv);
+                            distortion =
+                                distortion_value(&gouge_mesh::measure_uv_distortion(&mesh, &uv));
                         }
                         let mut v = uv_stats_value(&uv);
+                        v["distortion"] = distortion;
                         v["has_uv"] = json!(true);
                         v["uv_set"] = json!(idx);
                         v["uv_set_count"] = json!(count);
@@ -2310,6 +2326,45 @@ impl Server {
                     ));
                 }
                 let per_frame_palette = gif_palette == "frame";
+                let webp_lossy = args
+                    .get("webp_lossy")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let webp_report = args
+                    .get("webp_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let webp_quality_arg = match args.get("webp_quality") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let q = v
+                            .as_u64()
+                            .ok_or_else(|| "`webp_quality` must be an integer".to_owned())?;
+                        if !(WEBP_QUALITY_MIN as u64..=WEBP_QUALITY_MAX as u64).contains(&q) {
+                            return Err(format!(
+                                "`webp_quality` must be between {} and {} (got {q})",
+                                WEBP_QUALITY_MIN, WEBP_QUALITY_MAX
+                            ));
+                        }
+                        Some(q as u8)
+                    }
+                };
+                let webp_preset_arg = match args.get("webp_preset") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let name = v
+                            .as_str()
+                            .ok_or_else(|| "`webp_preset` must be a string".to_owned())?;
+                        Some(webp_preset(name).ok_or_else(|| {
+                            format!("unknown WebP preset '{name}' (expected small, web or quality)")
+                        })?)
+                    }
+                };
+                let lossy_quality = match (webp_quality_arg, webp_preset_arg) {
+                    (Some(q), _) => q,
+                    (None, Some(p)) => p.quality(),
+                    (None, None) => WebpPreset::Web.quality(),
+                };
                 let material_name = args
                     .get("material")
                     .and_then(Value::as_str)
@@ -2415,6 +2470,48 @@ impl Server {
                 let webp_path = dir.join("turntable.webp");
                 std::fs::write(&webp_path, &webp)
                     .map_err(|e| format!("cannot write {}: {e}", webp_path.display()))?;
+                let mut lossy_value = Value::Null;
+                if webp_lossy {
+                    let rgb = rgba_frames_to_rgb(&images);
+                    let lossy =
+                        encode_webp_anim_lossy(width, height, &rgb, delay_ms, lossy_quality)?;
+                    let lossy_path = dir.join("turntable_lossy.webp");
+                    std::fs::write(&lossy_path, &lossy)
+                        .map_err(|e| format!("cannot write {}: {e}", lossy_path.display()))?;
+                    lossy_value = json!({
+                        "file": lossy_path.display().to_string(),
+                        "bytes": lossy.len(),
+                        "quality": lossy_quality,
+                        "preset": webp_preset_arg.map(|p| p.name()),
+                        "vs_gif": lossy.len() as f64 / gif.len().max(1) as f64,
+                        "vs_lossless": lossy.len() as f64 / webp.len().max(1) as f64,
+                    });
+                }
+                let mut report_value = Value::Null;
+                if webp_report {
+                    let rgb = rgba_frames_to_rgb(&images);
+                    let mut entries: Vec<Value> = Vec::new();
+                    for preset in [WebpPreset::Small, WebpPreset::Web, WebpPreset::Quality] {
+                        let q = preset.quality();
+                        let lossy = encode_webp_anim_lossy(width, height, &rgb, delay_ms, q)?;
+                        let path = dir.join(format!("turntable_lossy_{}.webp", preset.name()));
+                        std::fs::write(&path, &lossy)
+                            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                        entries.push(json!({
+                            "preset": preset.name(),
+                            "quality": q,
+                            "file": path.display().to_string(),
+                            "bytes": lossy.len(),
+                            "vs_gif": lossy.len() as f64 / gif.len().max(1) as f64,
+                            "vs_lossless": lossy.len() as f64 / webp.len().max(1) as f64,
+                        }));
+                    }
+                    report_value = json!({
+                        "gif_bytes": gif.len(),
+                        "lossless_webp_bytes": webp.len(),
+                        "presets": entries,
+                    });
+                }
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 let mut value = json!({
                     "out": out,
@@ -2434,6 +2531,8 @@ impl Server {
                     "gif_bytes": gif.len(),
                     "webp": webp_path.display().to_string(),
                     "webp_bytes": webp.len(),
+                    "webp_lossy": lossy_value,
+                    "webp_report": report_value,
                     "png_count": png_count,
                     "png_bytes": png_bytes,
                     "ms": ms,
@@ -3591,6 +3690,45 @@ impl Server {
                     .get("cross_tile")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let strong = args.get("strong").and_then(Value::as_bool).unwrap_or(false);
+                let tile_count = match args.get("tiles") {
+                    None | Some(Value::Null) => 0u32,
+                    Some(v) => {
+                        let n = v
+                            .as_u64()
+                            .ok_or_else(|| "`tiles` must be an integer".to_owned())?;
+                        if !matches!(n, 0 | 1 | 2 | 4 | 8) {
+                            return Err(format!("`tiles` {n} is not supported (use 0, 2, 4 or 8)"));
+                        }
+                        if n == 1 {
+                            0
+                        } else {
+                            n as u32
+                        }
+                    }
+                };
+                let weights = {
+                    let d = gouge_mesh::PackCostWeights::default();
+                    let w = args.get("weights");
+                    let get = |key: &str, default: f32| {
+                        w.and_then(|v| v.get(key))
+                            .and_then(Value::as_f64)
+                            .map(|v| v as f32)
+                            .unwrap_or(default)
+                    };
+                    gouge_mesh::PackCostWeights {
+                        fill: get("fill", d.fill),
+                        distortion: get("distortion", d.distortion),
+                        seam: get("seam", d.seam),
+                    }
+                };
+                let strong_opts = gouge_mesh::StrongPackOptions {
+                    margin_px,
+                    rotate_to_fit,
+                    tile_count,
+                    weights,
+                };
+                strong_opts.validate()?;
                 let (stats, coverage, undo_depth) = {
                     let doc = self.doc()?;
                     let mesh = gouge_mesh::extract_doc_mesh(doc, false);
@@ -3598,20 +3736,27 @@ impl Server {
                         .uv_layout()
                         .cloned()
                         .ok_or_else(|| "no UV layout: call unwrap_uv first".to_owned())?;
-                    let opts = gouge_mesh::UvPackOptions {
-                        margin_px,
-                        rotate_to_fit,
-                        cross_tile,
+                    let stats = if strong {
+                        gouge_mesh::strong_pack_uv(&mesh, &mut uv, &strong_opts)?
+                    } else {
+                        let opts = gouge_mesh::UvPackOptions {
+                            margin_px,
+                            rotate_to_fit,
+                            cross_tile,
+                        };
+                        gouge_mesh::repack_uv(&mesh, &mut uv, &opts)?
                     };
-                    let stats = gouge_mesh::repack_uv(&mesh, &mut uv, &opts)?;
                     let coverage = uv.coverage;
                     doc.replace_active_uv_layout(uv, "pack UV islands")?;
                     (stats, coverage, doc.undo_depth())
                 };
                 self.autosave()?;
                 Ok(json!({
+                    "packer": if strong { "strong" } else { "shelf" },
+                    "strong": strong,
                     "tiles": stats.tiles,
                     "udim_tiles": stats.tiles.iter().map(|&t| gouge_core::uv::udim_label(t)).collect::<Vec<u32>>(),
+                    "target_tiles": tile_count,
                     "islands": stats.islands,
                     "fill_ratio": stats.fill_ratio,
                     "coverage": coverage,
@@ -3619,6 +3764,8 @@ impl Server {
                     "margin_px": margin_px,
                     "rotate_to_fit": stats.rotate_to_fit,
                     "cross_tile": stats.cross_tile,
+                    "cost": stats.cost.as_ref().map(pack_cost_value),
+                    "weights": if strong { Some(json!({"fill": weights.fill, "distortion": weights.distortion, "seam": weights.seam})) } else { None },
                     "island_limit": UV_ISLAND_LIMIT,
                     "undo_depth": undo_depth
                 }))
@@ -3686,7 +3833,15 @@ impl Server {
                     .and_then(Value::as_u64)
                     .ok_or_else(|| "`island_b` (integer) is required".to_owned())?
                     as usize;
-                let (res, tiles, coverage, undo_depth) = {
+                let auto_resolve = args
+                    .get("auto_resolve")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                    && !args
+                        .get("no_resolve")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let (res, resolve, tiles, coverage, undo_depth) = {
                     let doc = self.doc()?;
                     let mesh = gouge_mesh::extract_doc_mesh(doc, false);
                     let mut uv = doc
@@ -3700,11 +3855,12 @@ impl Server {
                                 .to_owned(),
                         );
                     }
-                    let res = gouge_mesh::merge_islands(&mesh, &mut uv, a, b)?;
+                    let (res, resolve) =
+                        gouge_mesh::merge_islands_resolved(&mesh, &mut uv, a, b, auto_resolve)?;
                     let tiles = tiles_value(&uv);
                     let coverage = uv.coverage;
                     doc.replace_active_uv_layout(uv, "merge UV islands")?;
-                    (res, tiles, coverage, doc.undo_depth())
+                    (res, resolve, tiles, coverage, doc.undo_depth())
                 };
                 self.autosave()?;
                 Ok(json!({
@@ -3715,6 +3871,8 @@ impl Server {
                     "islands_before": res.islands_before,
                     "islands_after": res.islands_after,
                     "island_limit": UV_ISLAND_LIMIT,
+                    "auto_resolve": auto_resolve,
+                    "resolve": resolve.as_ref().map(resolve_value),
                     "triangles_merged": res.triangles_merged,
                     "mesh_edge": res.mesh_edge,
                     "uv_scale": res.uv_scale,
@@ -3727,7 +3885,15 @@ impl Server {
             "stitch_uv_edges" => {
                 let ea = mcp_edge(args, "edge_a")?;
                 let eb = mcp_edge(args, "edge_b")?;
-                let (res, tiles, coverage, undo_depth) = {
+                let auto_resolve = args
+                    .get("auto_resolve")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                    && !args
+                        .get("no_resolve")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let (res, resolve, tiles, coverage, undo_depth) = {
                     let doc = self.doc()?;
                     let mesh = gouge_mesh::extract_doc_mesh(doc, false);
                     let mut uv = doc
@@ -3741,11 +3907,12 @@ impl Server {
                                 .to_owned(),
                         );
                     }
-                    let res = gouge_mesh::stitch_edges(&mesh, &mut uv, ea, eb)?;
+                    let (res, resolve) =
+                        gouge_mesh::stitch_edges_resolved(&mesh, &mut uv, ea, eb, auto_resolve)?;
                     let tiles = tiles_value(&uv);
                     let coverage = uv.coverage;
                     doc.replace_active_uv_layout(uv, "stitch UV edges")?;
-                    (res, tiles, coverage, doc.undo_depth())
+                    (res, resolve, tiles, coverage, doc.undo_depth())
                 };
                 self.autosave()?;
                 Ok(json!({
@@ -3756,6 +3923,8 @@ impl Server {
                     "islands_before": res.islands_before,
                     "islands_after": res.islands_after,
                     "island_limit": UV_ISLAND_LIMIT,
+                    "auto_resolve": auto_resolve,
+                    "resolve": resolve.as_ref().map(resolve_value),
                     "triangles_merged": res.triangles_merged,
                     "mesh_edge": res.mesh_edge,
                     "uv_scale": res.uv_scale,
@@ -4054,6 +4223,14 @@ impl Server {
                 .and_then(Value::as_u64)
                 .map(|v| v as u32),
             tile_res: mcp_tile_res(args)?,
+            material: args
+                .get("material")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            mirror_reuse: args
+                .get("mirror_reuse")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
         };
         opts.validate()?;
         let uv_set_arg = args
@@ -4106,6 +4283,9 @@ impl Server {
             "format": result.format,
             "islands": result.islands,
             "uv_set": uv_set,
+            "material": opts.material.clone(),
+            "mirror_reuse": opts.mirror_reuse,
+            "mirror": &result.mirror,
             "is_udim": uv.is_udim(),
             "tiles": tiles_value(uv),
             "select_only": opts.select_only,
@@ -4236,6 +4416,10 @@ impl Server {
             exr_compression,
             exr_tiles,
             tile_res,
+            material: args
+                .get("material")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         };
         let high_mesh_path = args
             .get("high_mesh")
@@ -4350,6 +4534,7 @@ impl Server {
             "envelope": ((envelope as f64) * 10000.0).round() / 10000.0,
             "high": high_label,
             "uv_set": uv_set,
+            "material": opts.material.clone(),
             "select_only": opts.select_only,
             "ao_cone": opts.ao_cone,
             "ao_samples": opts.ao_samples,
@@ -4633,6 +4818,70 @@ fn parse_points_text(text: &str) -> Result<Vec<glam::Vec3>, String> {
         return Err("no points given".to_owned());
     }
     Ok(pts)
+}
+
+/// Convert RGBA8 frames to RGB8 frames for the lossy WebP (VP8) encoder.
+fn rgba_frames_to_rgb(frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    frames
+        .iter()
+        .map(|f| {
+            let mut rgb = Vec::with_capacity(f.len() / 4 * 3);
+            for px in f.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            rgb
+        })
+        .collect()
+}
+
+fn distortion_value(r: &gouge_mesh::UvDistortionReport) -> Value {
+    json!({
+        "islands": r.islands.iter().map(|i| json!({
+            "island": i.island,
+            "triangles": i.triangles,
+            "angle_mean": i.angle_mean,
+            "angle_max": i.angle_max,
+            "area_mean": i.area_mean,
+            "area_max": i.area_max
+        })).collect::<Vec<_>>(),
+        "total_angle_mean": r.total_angle_mean,
+        "total_angle_max": r.total_angle_max,
+        "total_area_mean": r.total_area_mean,
+        "total_area_max": r.total_area_max,
+        "world_area": r.world_area,
+        "uv_area": r.uv_area
+    })
+}
+
+fn resolve_value(r: &gouge_mesh::ResolveStats) -> Value {
+    json!({
+        "island": r.island,
+        "triangles": r.triangles,
+        "angle_before": r.angle_before,
+        "angle_after": r.angle_after,
+        "area_before": r.area_before,
+        "area_after": r.area_after,
+        "total_angle_before": r.total_angle_before,
+        "total_angle_after": r.total_angle_after,
+        "total_area_before": r.total_area_before,
+        "total_area_after": r.total_area_after,
+        "uv_scale": r.uv_scale,
+        "uv_rotation_deg": r.uv_rotation_deg,
+        "solved": r.solved
+    })
+}
+
+fn pack_cost_value(c: &PackCost) -> Value {
+    json!({
+        "fill_ratio": c.fill_ratio,
+        "distortion": c.distortion,
+        "seam_length": c.seam_length,
+        "seam_ratio": c.seam_ratio,
+        "total": c.total,
+        "weight_fill": c.weight_fill,
+        "weight_distortion": c.weight_distortion,
+        "weight_seam": c.weight_seam
+    })
 }
 
 fn tool_points(args: &Value, key: &str, text_key: &str) -> Result<Vec<glam::Vec3>, String> {

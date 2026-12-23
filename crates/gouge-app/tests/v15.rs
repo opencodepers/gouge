@@ -498,6 +498,7 @@ fn v15_screenshot_deform_shell_and_thickness() {
         exr_compression: None,
         exr_tiles: None,
         tile_res: Vec::new(),
+        ..Default::default()
     };
     screenshot::run(&base).expect("deform screenshot");
     let png = std::fs::read(&out).expect("deform screenshot written");

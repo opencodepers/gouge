@@ -23,11 +23,13 @@
 //! Uncovered pixels are filled by `padding` passes of 4-neighbour dilation (average of covered
 //! neighbours) so mip maps do not bleed background colour.
 
+use crate::mirror::detect_mirror_pairs;
 use crate::Mesh;
 use glam::{Vec2, Vec3};
 use gouge_core::bake::{
     AoDenoiseMode, BakeFile, BakeFormat, CageBakeOptions, CageMode, FieldSampler, MapCoverage,
-    NormalSpace, UvBakeOptions, UvBakeResult, MAX_CAGE_MARGIN, MIN_CAGE_MARGIN, UV_MAP_NAMES,
+    MirrorReuseStats, NormalSpace, UvBakeOptions, UvBakeResult, MAX_CAGE_MARGIN, MIN_CAGE_MARGIN,
+    UV_MAP_NAMES,
 };
 use gouge_core::imageio::{
     encode_exr_f32_with, encode_exr_rgb, encode_png_gray16, encode_png_gray8, encode_png_rgb16,
@@ -39,7 +41,7 @@ use gouge_core::uv::udim_label;
 use gouge_core::volume::Volume;
 use gouge_core::UvLayout;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 const AXES: [Vec3; 6] = [
@@ -98,6 +100,14 @@ struct Tri {
     /// Per-vertex smoothed bitangent axis.
     bt: [Vec3; 3],
     valid: bool,
+    /// Mesh triangle index (for mirrored-island reuse, v1.10.0).
+    tri: usize,
+    /// UV island index of the triangle (for mirrored-island reuse, v1.10.0).
+    island: usize,
+    /// Mirrored-island reuse source (v1.10.0): local UVs of the source triangle corners
+    /// ordered to match this triangle's corners, and `true` when the UVs are mirrored in U
+    /// (`false` = mirrored in V).
+    mirror: Option<([Vec2; 3], bool)>,
 }
 
 impl Tri {
@@ -302,6 +312,9 @@ fn build_tris(mesh: &Mesh, uv: &UvLayout) -> Vec<Tri> {
             t: tans,
             bt: bitans,
             valid: raw.valid,
+            tri: t,
+            island: uv.triangle_island(t).unwrap_or(0),
+            mirror: None,
         });
     }
     out
@@ -994,17 +1007,73 @@ fn uv_tiles(tris: &[Tri]) -> Vec<u32> {
     seen.into_iter().collect()
 }
 
-/// File name of one map file, with the UDIM suffix when the layout uses tiles.
-fn map_file_name(name: &str, format: BakeFormat, tile: Option<u32>) -> String {
-    let suffix = match tile {
-        Some(t) => format!("_{}", udim_label(t)),
-        None => String::new(),
+/// File name of one map file: `{name}` with the UDIM suffix when the layout uses tiles,
+/// and `{name}_{material}_{udim}` when per-material naming is on (v1.10.0; a single-tile
+/// layout uses `_1001` so the name keeps the material and tile fields).
+fn map_file_name(
+    name: &str,
+    format: BakeFormat,
+    tile: Option<u32>,
+    material: Option<&str>,
+) -> String {
+    let base = match material {
+        Some(m) => format!("{name}_{}", gouge_core::bake::material_slug(m)),
+        None => name.to_owned(),
+    };
+    let suffix = match (tile, material.is_some()) {
+        (Some(t), _) => format!("_{}", udim_label(t)),
+        (None, true) => "_1001".to_owned(),
+        (None, false) => String::new(),
     };
     match format {
-        BakeFormat::Png8 => format!("{name}{suffix}.png"),
-        BakeFormat::Png16 => format!("{name}{suffix}_16.png"),
-        BakeFormat::Exr | BakeFormat::Exr32 => format!("{name}{suffix}.exr"),
+        BakeFormat::Png8 => format!("{base}{suffix}.png"),
+        BakeFormat::Png16 => format!("{base}{suffix}_16.png"),
+        BakeFormat::Exr | BakeFormat::Exr32 => format!("{base}{suffix}.exr"),
     }
+}
+
+/// Bilinear sample of a baked scalar/vector buffer at a tile-local UV point (v1.10.0, used by
+/// mirrored-island reuse). Only covered (non-NaN) neighbours contribute; returns `None` when
+/// no neighbour is covered.
+fn sample_buffer(buf: &[f32], res: u32, ch: usize, uv: Vec2, out: &mut [f32; 3]) -> bool {
+    let r = res as usize;
+    let r_f = res as f32;
+    let fx = uv.x * r_f - 0.5;
+    let fy = (1.0 - uv.y) * r_f - 0.5;
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let mut acc = [0.0f32; 3];
+    let mut wsum = 0.0f32;
+    for (dy, wy) in [(0i32, 1.0 - ty), (1, ty)] {
+        for (dx, wx) in [(0i32, 1.0 - tx), (1, tx)] {
+            let x = x0 + dx;
+            let y = y0 + dy;
+            if x < 0 || y < 0 || x >= r as i32 || y >= r as i32 {
+                continue;
+            }
+            let w = wx * wy;
+            if w <= 0.0 {
+                continue;
+            }
+            let idx = (y as usize * r + x as usize) * ch;
+            if buf[idx].is_nan() {
+                continue;
+            }
+            for c in 0..ch {
+                acc[c] += buf[idx + c] * w;
+            }
+            wsum += w;
+        }
+    }
+    if wsum <= 1e-8 {
+        return false;
+    }
+    for c in 0..ch {
+        out[c] = acc[c] / wsum;
+    }
+    true
 }
 
 /// Bake the selected maps from `vol` into the UV layout `uv` of `mesh`.
@@ -1063,6 +1132,46 @@ pub fn bake_uv_maps(
     let mut map_coverage: Vec<MapCoverage> = Vec::with_capacity(enabled.len() * tiles.len());
     // Covered texels and total texels per enabled map (summed over its tiles).
     let mut map_totals: Vec<(u64, u64)> = vec![(0, 0); enabled.len()];
+    // Mirrored-island reuse (v1.10.0): pairs whose islands share one tile use the same tile
+    // buffer. Source islands are shaded normally; target islands copy the mirrored texels.
+    let detected = if opts.mirror_reuse {
+        detect_mirror_pairs(mesh, uv)
+    } else {
+        Vec::new()
+    };
+    let pairs: Vec<&crate::mirror::MirrorPair> = detected.iter().filter(|p| p.same_tile).collect();
+    let mut mirror = MirrorReuseStats {
+        enabled: opts.mirror_reuse,
+        ..Default::default()
+    };
+    mirror.pairs = pairs.len();
+    mirror.reused_islands = pairs.iter().map(|p| p.target_island).collect();
+    mirror.reused_triangles = pairs.iter().map(|p| p.triangles).sum();
+    mirror.pair_info = pairs
+        .iter()
+        .map(|p| {
+            format!(
+                "{}->{} mirror {} uv {}",
+                p.source_island,
+                p.target_island,
+                p.axis.name(),
+                p.uv_flip.name()
+            )
+        })
+        .collect();
+    let target_islands: std::collections::HashSet<usize> =
+        pairs.iter().map(|p| p.target_island).collect();
+    // target triangle -> (source triangle, source corner for each target corner, flip_u)
+    let mut target_map: std::collections::HashMap<usize, (usize, [usize; 3], bool)> =
+        std::collections::HashMap::new();
+    let mut obj_axis_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for p in &pairs {
+        let flip_u = p.uv_flip == crate::mirror::UvMirror::U;
+        for &(tt, st, src_for_tgt) in &p.tri_map {
+            target_map.insert(tt, (st, src_for_tgt, flip_u));
+            obj_axis_of.insert(tt, p.axis.index());
+        }
+    }
 
     for (ei, &mi) in enabled.iter().enumerate() {
         let name = UV_MAP_NAMES[mi];
@@ -1071,8 +1180,16 @@ pub fn bake_uv_maps(
         for &tile in &tiles {
             let res = opts.res_for_tile(name, tile.unwrap_or(0));
             let subset = tile_subset(&tris, tile);
+            let (source_subset, mut target_subset): (Vec<Tri>, Vec<Tri>) =
+                if target_islands.is_empty() {
+                    (subset, Vec::new())
+                } else {
+                    subset
+                        .into_iter()
+                        .partition(|tr| !target_islands.contains(&tr.island))
+                };
             let mut buf = rasterize_rows(
-                &subset,
+                &source_subset,
                 res,
                 ch,
                 Some(vol),
@@ -1086,6 +1203,62 @@ pub fn bake_uv_maps(
                     shade(kind, opts, s, tri, b, p, n_mesh, px)
                 },
             );
+            if !target_subset.is_empty() {
+                let cu = (tile.unwrap_or(0) % 10) as f32;
+                let cv = (tile.unwrap_or(0) / 10) as f32;
+                for tr in target_subset.iter_mut() {
+                    if let Some(&(st, src_for_tgt, flip_u)) = target_map.get(&tr.tri) {
+                        let mut suv = [Vec2::ZERO; 3];
+                        for k in 0..3 {
+                            let g = uv.uvs[st * 3 + src_for_tgt[k]];
+                            suv[k] = Vec2::new(g[0] - cu, g[1] - cv);
+                        }
+                        tr.mirror = Some((suv, flip_u));
+                    }
+                }
+                let src = &buf;
+                let reused = AtomicU64::new(0);
+                let tgt = rasterize_rows(
+                    &target_subset,
+                    res,
+                    ch,
+                    None,
+                    &done,
+                    total_rows,
+                    progress,
+                    |tri, b, _sampler, px| {
+                        let Some((suv, flip_u)) = tri.mirror else {
+                            return 0;
+                        };
+                        let p = suv[0] * b[0] + suv[1] * b[1] + suv[2] * b[2];
+                        if !sample_buffer(src, res, ch, p, px) {
+                            return 0;
+                        }
+                        // Tangent-space normals flip X for a U mirror and Y for a V mirror;
+                        // object-space normals flip the mirrored world axis.
+                        if kind == MapKind::Normal {
+                            if opts.normal_space == NormalSpace::Object {
+                                if let Some(&axis) = obj_axis_of.get(&tri.tri) {
+                                    px[axis] = 1.0 - px[axis];
+                                }
+                            } else if flip_u {
+                                px[0] = 1.0 - px[0];
+                            } else {
+                                px[1] = 1.0 - px[1];
+                            }
+                        }
+                        reused.fetch_add(1, Ordering::Relaxed);
+                        ch
+                    },
+                );
+                for i in 0..(res as usize * res as usize) {
+                    let idx = i * ch;
+                    if !tgt[idx].is_nan() {
+                        buf[idx..idx + ch].copy_from_slice(&tgt[idx..idx + ch]);
+                    }
+                }
+                mirror.reused_texels += reused.load(Ordering::Relaxed);
+            }
             let covered = buf.iter().step_by(ch).filter(|v| !v.is_nan()).count();
             let pixels = res as usize * res as usize;
             map_totals[ei].0 += covered as u64;
@@ -1103,7 +1276,7 @@ pub fn bake_uv_maps(
             }
             pad_buffer(&mut buf, res, ch, opts.padding);
             let data = encode_map(kind, res, &buf, opts.format, opts.exr_options())?;
-            let file_name = map_file_name(name, opts.format, tile);
+            let file_name = map_file_name(name, opts.format, tile, opts.material.as_deref());
             files.push(BakeFile {
                 map: name.to_owned(),
                 file_name,
@@ -1135,6 +1308,7 @@ pub fn bake_uv_maps(
         coverage,
         map_coverage,
         islands: uv.islands.len(),
+        mirror,
         ms,
     })
 }
@@ -2096,7 +2270,7 @@ pub fn bake_cage_maps(
             }
             pad_buffer(&mut buf, res, ch, opts.padding);
             let data = encode_map(kind, res, &buf, opts.format, opts.exr_options())?;
-            let file_name = map_file_name(name, opts.format, tile);
+            let file_name = map_file_name(name, opts.format, tile, opts.material.as_deref());
             files.push(BakeFile {
                 map: name.to_owned(),
                 file_name,
@@ -2127,6 +2301,7 @@ pub fn bake_cage_maps(
         coverage,
         map_coverage,
         islands: uv.islands.len(),
+        mirror: MirrorReuseStats::default(),
         ms,
     })
 }

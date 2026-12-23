@@ -787,6 +787,7 @@ fn v19_screenshot_new_panels_both_themes() {
         exr_compression: None,
         exr_tiles: None,
         tile_res: Vec::new(),
+        ..Default::default()
     };
 
     // UV tab: charts count / limit, two-island Merge, Stitch pick, cross-tile packing.

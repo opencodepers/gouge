@@ -371,6 +371,15 @@ pub struct UvBakeOptions {
     /// Per-tile resolution overrides `(tile, resolution)` for multi-tile bakes (v1.9.0).
     /// Tiles not listed use `res_for(map)`. Resolutions apply to every map of that tile.
     pub tile_res: Vec<(u32, u32)>,
+    /// Per-material file naming (v1.10.0): when `Some(material)` every file is named
+    /// `{map}_{material}_{udim}.*` (e.g. `normal_clay_1001.png`); `None` keeps the v1.9.0
+    /// names (`normal_1001.png`, or `normal.png` for a single-tile layout). The material
+    /// name is sanitised with [`material_slug`].
+    pub material: Option<String>,
+    /// Mirrored-island bake reuse (v1.10.0, UV bake only): detect mirrored UV island pairs,
+    /// shade one island of each pair and fill the other from its buffer. Default true; no
+    /// effect when the layout has no mirrored pair.
+    pub mirror_reuse: bool,
 }
 
 impl Default for UvBakeOptions {
@@ -406,6 +415,8 @@ impl Default for UvBakeOptions {
             exr_compression: ExrCompression::None,
             exr_tiles: None,
             tile_res: Vec::new(),
+            material: None,
+            mirror_reuse: true,
         }
     }
 }
@@ -790,6 +801,8 @@ pub struct CageBakeOptions {
     pub exr_tiles: Option<u32>,
     /// Per-tile resolution overrides `(tile, resolution)` (v1.9.0).
     pub tile_res: Vec<(u32, u32)>,
+    /// Per-material file naming (v1.10.0), same meaning as in [`UvBakeOptions::material`].
+    pub material: Option<String>,
 }
 
 impl Default for CageBakeOptions {
@@ -820,6 +833,7 @@ impl Default for CageBakeOptions {
             exr_compression: ExrCompression::None,
             exr_tiles: None,
             tile_res: Vec::new(),
+            material: None,
             vertex_margin: None,
             cage_mesh: None,
         }
@@ -978,6 +992,23 @@ pub struct MapCoverage {
     pub coverage: f32,
 }
 
+/// Mirrored-island bake reuse statistics (v1.10.0).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct MirrorReuseStats {
+    /// True when mirror reuse was enabled for this bake.
+    pub enabled: bool,
+    /// Number of mirrored island pairs found.
+    pub pairs: usize,
+    /// Target islands filled from their mirrored source instead of being shaded.
+    pub reused_islands: Vec<usize>,
+    /// Triangles of the reused islands.
+    pub reused_triangles: usize,
+    /// Target texels filled from the source buffer (summed over all maps and tiles).
+    pub reused_texels: u64,
+    /// World mirror axis and UV flip of every pair, as `[source, target, axis, flip]` names.
+    pub pair_info: Vec<String>,
+}
+
 /// Result of one UV-space bake.
 #[derive(Clone, Debug, Serialize)]
 pub struct UvBakeResult {
@@ -994,8 +1025,36 @@ pub struct UvBakeResult {
     /// layout spans tiles.
     pub map_coverage: Vec<MapCoverage>,
     pub islands: usize,
+    /// Mirrored-island bake reuse summary (v1.10.0).
+    pub mirror: MirrorReuseStats,
     /// Wall time of the bake in milliseconds (excluding file writes).
     pub ms: f64,
+}
+
+/// Make a material name safe for a file name (v1.10.0): lower-case ASCII letters, digits,
+/// `_` and `-` are kept, spaces and other characters become `_`, runs of `_` collapse, and
+/// an empty result falls back to `material`. Example: `"Clay Paint"` -> `"clay_paint"`.
+pub fn material_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_us = false;
+    for c in name.trim().chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+            out.push(c);
+            last_us = false;
+        } else if !last_us && !out.is_empty() {
+            out.push('_');
+            last_us = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "material".to_owned()
+    } else {
+        out
+    }
 }
 
 /// Write baked map files into `out_dir`, creating the directory when needed. Returns the

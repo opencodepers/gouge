@@ -9,24 +9,26 @@ use eframe::egui::{
     TextureOptions, Ui, Vec2,
 };
 use glam::Vec3;
-use gouge_core::bake::{AoDenoiseMode, AoQualityPreset, CageMode};
+use gouge_core::bake::{AoDenoiseMode, AoQualityPreset, CageMode, MirrorReuseStats};
 use gouge_core::brush::{BrushKind, CURVE_MAX_POINTS};
 use gouge_core::doc::{RemeshOptions, SculptDoc, StrokeSession};
 use gouge_core::select::SelectMode;
 use gouge_core::uv::{parse_udim, udim_label, UV_ISLAND_LIMIT};
 use gouge_core::{
-    bake_maps, build_shape, encode_gif_with, encode_webp_anim, load_doc, sample_curve, save_doc,
-    voxelize_mesh, write_bake_files, BakeFormat, BakeOptions, BakeView, BrushParams,
-    CageBakeOptions, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind, DynamicTopology,
-    ExrCompression, Falloff, FalloffCurve, NormalSpace, ShellSource, SplineCurve, ThicknessReport,
-    UvBakeOptions, UvLayout, UvOptions, SHAPE_NAMES, UV_MAP_NAMES,
+    bake_maps, build_shape, encode_gif_with, encode_webp_anim, encode_webp_anim_lossy, load_doc,
+    sample_curve, save_doc, voxelize_mesh, write_bake_files, BakeFormat, BakeOptions, BakeView,
+    BrushParams, CageBakeOptions, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind,
+    DynamicTopology, ExrCompression, Falloff, FalloffCurve, NormalSpace, ShellSource, SplineCurve,
+    ThicknessReport, UvBakeOptions, UvLayout, UvOptions, WebpPreset, SHAPE_NAMES, UV_MAP_NAMES,
+    WEBP_QUALITY_MAX, WEBP_QUALITY_MIN,
 };
 use gouge_mesh::{
     auto_cage, bake_cage_maps, bake_uv_maps, cage_inflate, cage_push, cage_smooth, cage_wire,
     edit_island, ensure_tri_island, export_mask_map, extract_doc_mesh, import_mask_map,
-    merge_islands, pick_seam_edge, pick_seam_edge_in_view, repack_uv, seam_segments,
-    selection_colors, set_island_tile, stitch_edges, unwrap_mesh_with_seams, write_obj_uv,
-    CageHigh, IslandEdit, Mesh, UvPackOptions,
+    measure_uv_distortion, merge_islands_resolved, pick_seam_edge, pick_seam_edge_in_view,
+    repack_uv, seam_segments, selection_colors, set_island_tile, stitch_edges_resolved,
+    strong_pack_uv, unwrap_mesh_with_seams, write_obj_uv, CageHigh, IslandEdit, Mesh, PackCost,
+    ResolveStats, StrongPackOptions, UvDistortionReport, UvPackOptions,
 };
 use gouge_render::{
     render_orbit_frames, render_turntable_frames, turntable_axis_valid, Camera, LineSeg, Material,
@@ -341,10 +343,23 @@ struct TurntableDone {
     result: Result<TurntableSummary, String>,
 }
 
+/// Byte sizes of the animated turntable encoders from one run (v1.10.0): GIF, lossless WebP
+/// and lossy VP8 WebP at the Small (50), Web (75) and Quality (90) presets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebpBytesReport {
+    pub gif: u64,
+    pub lossless: u64,
+    pub lossy_small: u64,
+    pub lossy_web: u64,
+    pub lossy_quality: u64,
+}
+
 struct TurntableSummary {
     files: Vec<(String, u64)>,
     gif_bytes: u64,
     webp_bytes: u64,
+    webp_report: WebpBytesReport,
+    lossy_bytes: Option<u64>,
     status: String,
     dir: String,
 }
@@ -358,6 +373,8 @@ struct BakeSummary {
     color_only: bool,
     /// Per-map coverage from UV and cage bakes: (map, UDIM tile index, coverage 0..1).
     coverage: Vec<(String, u32, f32)>,
+    /// Mirrored-island reuse summary of a UV bake (v1.10.0).
+    mirror: Option<MirrorReuseStats>,
 }
 
 /// Result of one background map bake.
@@ -656,6 +673,41 @@ pub struct EditorApp {
     exr_compression: ExrCompression,
     exr_tiles: Option<u32>,
     tile_res: Vec<(u32, u32)>,
+    // ---- v1.10: lossy WebP, distortion re-solve, strong packer, mirror reuse, material names
+    tt_webp_lossy: bool,
+    tt_webp_quality: u8,
+    turntable_webp: Option<WebpBytesReport>,
+    uv_auto_resolve: bool,
+    uv_resolve: Option<ResolveStats>,
+    uv_resolve_kind: String,
+    uv_revert_snapshot: Option<UvLayout>,
+    uv_pack_strong: bool,
+    uv_pack_tiles: u32,
+    uv_pack_cost: Option<PackCost>,
+    bake_material_on: bool,
+    bake_material_name: String,
+    bake_mirror_reuse: bool,
+    bake_mirror: Option<MirrorReuseStats>,
+}
+
+/// Status suffix describing the auto re-solve after a merge or stitch (v1.10.0).
+fn resolve_note(auto: bool, r: Option<&ResolveStats>) -> String {
+    match (auto, r) {
+        (true, Some(st)) => format!(
+            "; auto re-solve island {}: angle {:.3} -> {:.3}, area {:.3} -> {:.3} (total {:.3}/{:.3} -> {:.3}/{:.3})",
+            st.island,
+            st.angle_before,
+            st.angle_after,
+            st.area_before,
+            st.area_after,
+            st.total_angle_before,
+            st.total_area_before,
+            st.total_angle_after,
+            st.total_area_after
+        ),
+        (true, None) => "; auto re-solve skipped (solver kept the merged layout)".to_owned(),
+        (false, _) => String::new(),
+    }
 }
 
 impl Default for EditorApp {
@@ -881,6 +933,20 @@ impl EditorApp {
             exr_compression: ExrCompression::None,
             exr_tiles: None,
             tile_res: Vec::new(),
+            tt_webp_lossy: false,
+            tt_webp_quality: 75,
+            turntable_webp: None,
+            uv_auto_resolve: true,
+            uv_resolve: None,
+            uv_resolve_kind: String::new(),
+            uv_revert_snapshot: None,
+            uv_pack_strong: false,
+            uv_pack_tiles: 0,
+            uv_pack_cost: None,
+            bake_material_on: false,
+            bake_material_name: "material".to_owned(),
+            bake_mirror_reuse: true,
+            bake_mirror: None,
         }
     }
 
@@ -932,6 +998,7 @@ impl EditorApp {
                 self.bake_files = sum.files.clone();
                 self.bake_last_ms = Some(sum.ms);
                 self.bake_coverage = sum.coverage.clone();
+                self.bake_mirror = sum.mirror;
                 self.bake_status = sum.status;
                 self.bake_status_kind = StatusKind::Good;
                 if sum.color_only {
@@ -1356,6 +1423,143 @@ impl EditorApp {
         self.uv_cross_tile
     }
 
+    // ------------------------------------------------------ v1.10 distortion, strong pack, WebP
+
+    /// Set the v1.10 UV options: auto re-solve after merge/stitch, the cost-based strong packer
+    /// and its tile count (0 = the used tiles / single tile, or 2, 4 or 8 tiles).
+    pub fn set_uv_v110_options(
+        &mut self,
+        auto_resolve: bool,
+        strong_pack: bool,
+        pack_tiles: u32,
+    ) -> Result<(), String> {
+        if !matches!(pack_tiles, 0 | 2 | 4 | 8) {
+            return Err(format!(
+                "strong packer tile count {pack_tiles} is outside 0, 2, 4, 8"
+            ));
+        }
+        self.uv_auto_resolve = auto_resolve;
+        self.uv_pack_strong = strong_pack;
+        self.uv_pack_tiles = pack_tiles;
+        Ok(())
+    }
+
+    /// Set island A (the selected island) and island B for Merge (tests and screenshots).
+    pub fn set_uv_merge_pair(&mut self, a: usize, b: usize) -> Result<(), String> {
+        if a == b {
+            return Err(format!("merge needs two different islands (both are {a})"));
+        }
+        self.uv_selected_island = a;
+        self.uv_island_b = b;
+        Ok(())
+    }
+
+    /// True when a merge or stitch can be reverted to the layout before the auto re-solve.
+    pub fn uv_can_revert(&self) -> bool {
+        self.uv_revert_snapshot.is_some()
+    }
+
+    /// Revert the last merge or stitch with its auto re-solve: the UV layout returns to the
+    /// snapshot taken before the merge/stitch (undoable as one UV edit).
+    pub fn uv_revert_resolve(&mut self) -> bool {
+        let Some(snapshot) = self.uv_revert_snapshot.clone() else {
+            self.set_uv_edit_status(
+                StatusKind::Warn,
+                "Nothing to revert: merge or stitch first (with Auto re-solve on).",
+            );
+            return false;
+        };
+        let kind = if self.uv_resolve_kind.is_empty() {
+            "re-solve".to_owned()
+        } else {
+            self.uv_resolve_kind.clone()
+        };
+        let ok = self.finish_uv_edit(
+            snapshot,
+            "revert UV re-solve",
+            format!("Reverted the {kind} and its auto re-solve: UV layout restored to before the merge/stitch."),
+        );
+        if ok {
+            self.uv_revert_snapshot = None;
+            self.uv_resolve = None;
+            self.uv_resolve_kind.clear();
+            self.uv_fill_ratio = None;
+            self.uv_pack_cost = None;
+        }
+        ok
+    }
+
+    /// Before/after numbers of the last auto re-solve (merge or stitch).
+    pub fn uv_resolve_stats(&self) -> Option<&ResolveStats> {
+        self.uv_resolve.as_ref()
+    }
+
+    /// Angle and area distortion of every island and of the whole active UV layout (v1.10.0).
+    pub fn current_uv_distortion(&self) -> Option<UvDistortionReport> {
+        let doc = self.doc.as_ref()?;
+        let uv = doc.uv_layout()?;
+        let fallback;
+        let mesh = match &self.mesh {
+            Some(m) => m,
+            None => {
+                fallback = extract_doc_mesh(doc, false);
+                &fallback
+            }
+        };
+        Some(measure_uv_distortion(mesh, uv))
+    }
+
+    /// Cost breakdown of the last strong pack (`None` for the v1.9 shelf packer).
+    pub fn uv_pack_cost(&self) -> Option<&PackCost> {
+        self.uv_pack_cost.as_ref()
+    }
+
+    /// Set the v1.10 turntable options: write the lossy VP8 WebP next to the lossless one
+    /// (lossless stays the default) and its quality (50 to 95).
+    pub fn set_turntable_v110_options(&mut self, lossy: bool, quality: u8) -> Result<(), String> {
+        if !(WEBP_QUALITY_MIN..=WEBP_QUALITY_MAX).contains(&quality) {
+            return Err(format!(
+                "lossy WebP quality {quality} is outside {WEBP_QUALITY_MIN}..={WEBP_QUALITY_MAX}"
+            ));
+        }
+        self.tt_webp_lossy = lossy;
+        self.tt_webp_quality = quality;
+        Ok(())
+    }
+
+    /// Byte sizes of the last turntable run: GIF, lossless WebP and lossy WebP at the Small,
+    /// Web and Quality presets.
+    pub fn turntable_webp_report(&self) -> Option<WebpBytesReport> {
+        self.turntable_webp
+    }
+
+    /// Set the v1.10 bake options: per-material file names (`Some`) and mirrored-island reuse.
+    pub fn set_bake_v110_options(&mut self, material: Option<&str>, mirror_reuse: bool) {
+        self.bake_material_on = material.is_some();
+        if let Some(m) = material {
+            self.bake_material_name = m.to_owned();
+        }
+        self.bake_mirror_reuse = mirror_reuse;
+    }
+
+    /// Mirrored-island reuse summary of the last UV bake.
+    pub fn bake_mirror_stats(&self) -> Option<&MirrorReuseStats> {
+        self.bake_mirror.as_ref()
+    }
+
+    fn bake_material_name_opt(&self) -> Option<String> {
+        if self.bake_material_on {
+            let t = self.bake_material_name.trim();
+            Some(if t.is_empty() {
+                "material".to_owned()
+            } else {
+                t.to_owned()
+            })
+        } else {
+            None
+        }
+    }
+
     /// Turn the stitch edge pick tool on or off. With it on, two clicks on mesh edges in the
     /// viewport pick the two edges to stitch; the tool turns itself off after the second pick.
     pub fn set_stitch_pick(&mut self, on: bool) {
@@ -1447,15 +1651,17 @@ impl EditorApp {
             );
             return false;
         }
-        match merge_islands(&mesh, &mut uv, a, b) {
-            Ok(res) => {
+        let before = uv.clone();
+        let auto = self.uv_auto_resolve;
+        match merge_islands_resolved(&mesh, &mut uv, a, b, auto) {
+            Ok((res, resolve)) => {
                 self.uv_selected_island = res.island;
                 self.uv_island_b = if res.islands_after > 1 {
                     (res.island + 1) % res.islands_after
                 } else {
                     0
                 };
-                let status = format!(
+                let mut status = format!(
                     "Merged islands {a} and {b}: {} -> {} charts ({} triangles, UV scale {:.3}, rotation {:+.1} deg)",
                     res.islands_before,
                     res.islands_after,
@@ -1463,7 +1669,12 @@ impl EditorApp {
                     res.uv_scale,
                     res.uv_rotation_deg
                 );
+                status.push_str(&resolve_note(auto, resolve.as_ref()));
+                self.uv_resolve = resolve;
+                self.uv_resolve_kind = "merge".to_owned();
+                self.uv_revert_snapshot = if auto { Some(before) } else { None };
                 self.uv_fill_ratio = None;
+                self.uv_pack_cost = None;
                 self.finish_uv_edit(uv, "merge UV islands", status)
             }
             Err(e) => {
@@ -1490,11 +1701,13 @@ impl EditorApp {
             return false;
         }
         let (edge_a, edge_b) = (self.stitch_picks[0], self.stitch_picks[1]);
-        match stitch_edges(&mesh, &mut uv, edge_a, edge_b) {
-            Ok(res) => {
+        let before = uv.clone();
+        let auto = self.uv_auto_resolve;
+        match stitch_edges_resolved(&mesh, &mut uv, edge_a, edge_b, auto) {
+            Ok((res, resolve)) => {
                 self.stitch_picks.clear();
                 self.uv_selected_island = res.island;
-                let status = format!(
+                let mut status = format!(
                     "Stitched edges: {} -> {} charts ({} triangles, UV scale {:.3}, rotation {:+.1} deg)",
                     res.islands_before,
                     res.islands_after,
@@ -1502,7 +1715,12 @@ impl EditorApp {
                     res.uv_scale,
                     res.uv_rotation_deg
                 );
+                status.push_str(&resolve_note(auto, resolve.as_ref()));
+                self.uv_resolve = resolve;
+                self.uv_resolve_kind = "stitch".to_owned();
+                self.uv_revert_snapshot = if auto { Some(before) } else { None };
                 self.uv_fill_ratio = None;
+                self.uv_pack_cost = None;
                 self.finish_uv_edit(uv, "stitch UV edges", status)
             }
             Err(e) => {
@@ -2130,34 +2348,77 @@ impl EditorApp {
         let Some((mesh, mut uv)) = self.uv_edit_begin() else {
             return false;
         };
+        let strong = self.uv_pack_strong;
         let opts = UvPackOptions {
             margin_px: self.uv_pack_margin,
             rotate_to_fit: self.uv_pack_rotate,
             cross_tile: self.uv_cross_tile,
         };
-        match repack_uv(&mesh, &mut uv, &opts) {
+        let result = if strong {
+            let sopts = StrongPackOptions {
+                margin_px: self.uv_pack_margin,
+                rotate_to_fit: self.uv_pack_rotate,
+                tile_count: self.uv_pack_tiles,
+                ..StrongPackOptions::default()
+            };
+            strong_pack_uv(&mesh, &mut uv, &sopts)
+        } else {
+            repack_uv(&mesh, &mut uv, &opts)
+        };
+        match result {
             Ok(st) => {
                 self.uv_fill_ratio = Some(st.fill_ratio);
+                self.uv_pack_cost = st.cost;
                 let coverage = uv.coverage * 100.0;
-                let status = format!(
-                    "Packed {} island(s) into {} tile(s) at {:.1} px margin ({}): fill {:.1}%, coverage {:.1}%{}",
-                    st.islands,
-                    st.tiles.len(),
-                    self.uv_pack_margin,
-                    if st.rotate_to_fit {
-                        "rotate to fit"
+                let rot_note = if st.rotate_to_fit {
+                    "rotate to fit"
+                } else {
+                    "no rotation"
+                };
+                let status = match &st.cost {
+                    Some(c) => format!(
+                        "Strong packed {} island(s) into {} tile(s) at {:.1} px margin ({}): fill {:.1}%, cost {:.3} (distortion {:.3}, seam {:.3} / {:.1}%, seam len {:.2}), coverage {:.1}%, tiles {}",
+                        st.islands,
+                        st.tiles.len(),
+                        self.uv_pack_margin,
+                        rot_note,
+                        st.fill_ratio * 100.0,
+                        c.total,
+                        c.distortion,
+                        c.seam_ratio,
+                        c.seam_ratio * 100.0,
+                        c.seam_length,
+                        coverage,
+                        st.tiles
+                            .iter()
+                            .map(|t| udim_label(*t).to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                    None => format!(
+                        "Packed {} island(s) into {} tile(s) at {:.1} px margin ({}): fill {:.1}%, coverage {:.1}%{}",
+                        st.islands,
+                        st.tiles.len(),
+                        self.uv_pack_margin,
+                        rot_note,
+                        st.fill_ratio * 100.0,
+                        coverage,
+                        if st.cross_tile {
+                            ", cross-tile"
+                        } else {
+                            ""
+                        }
+                    ),
+                };
+                self.finish_uv_edit(
+                    uv,
+                    if strong {
+                        "strong pack UV islands"
                     } else {
-                        "no rotation"
+                        "pack UV islands"
                     },
-                    st.fill_ratio * 100.0,
-                    coverage,
-                    if st.cross_tile {
-                        ", cross-tile"
-                    } else {
-                        ""
-                    }
-                );
-                self.finish_uv_edit(uv, "pack UV islands", status)
+                    status,
+                )
             }
             Err(e) => {
                 self.set_uv_edit_status(StatusKind::Error, e);
@@ -2926,6 +3187,17 @@ impl EditorApp {
                 return;
             }
         }
+        let lossy = self.tt_webp_lossy;
+        let quality = self.tt_webp_quality;
+        if !(WEBP_QUALITY_MIN..=WEBP_QUALITY_MAX).contains(&quality) {
+            let msg = format!(
+                "Lossy WebP quality {quality} is outside {WEBP_QUALITY_MIN}..={WEBP_QUALITY_MAX}."
+            );
+            self.turntable_status = msg.clone();
+            self.turntable_status_kind = StatusKind::Warn;
+            self.set_status(StatusKind::Warn, msg);
+            return;
+        }
         let material = self.material;
         let light = theme::mode() == theme::ThemeMode::Light;
         let snapshot = doc.clone();
@@ -3010,20 +3282,73 @@ impl EditorApp {
                         .map_err(|e| format!("cannot write {}: {e}", webp_path.display()))?;
                     let webp_bytes = webp.len() as u64;
                     files.push(("turntable.webp".to_owned(), webp_bytes));
+                    // v1.10.0: lossy VP8 WebP at all three presets in this same run, so the
+                    // GIF / lossless / lossy byte comparison needs no extra render. Frames are
+                    // RGBA; the lossy VP8 path takes RGB.
+                    let rgb_frames: Vec<Vec<u8>> = images
+                        .iter()
+                        .map(|f| {
+                            let mut rgb = Vec::with_capacity(f.len() / 4 * 3);
+                            for px in f.as_chunks::<4>().0 {
+                                rgb.extend_from_slice(&px[..3]);
+                            }
+                            rgb
+                        })
+                        .collect();
+                    let lossy_small =
+                        encode_webp_anim_lossy(res, res, &rgb_frames, 40, WebpPreset::Small.quality())?;
+                    let lossy_web =
+                        encode_webp_anim_lossy(res, res, &rgb_frames, 40, WebpPreset::Web.quality())?;
+                    let lossy_quality = encode_webp_anim_lossy(
+                        res,
+                        res,
+                        &rgb_frames,
+                        40,
+                        WebpPreset::Quality.quality(),
+                    )?;
+                    let webp_report = WebpBytesReport {
+                        gif: gif_bytes,
+                        lossless: webp_bytes,
+                        lossy_small: lossy_small.len() as u64,
+                        lossy_web: lossy_web.len() as u64,
+                        lossy_quality: lossy_quality.len() as u64,
+                    };
+                    let mut lossy_bytes = None;
+                    if lossy {
+                        let encoded = match quality {
+                            q if q == WebpPreset::Small.quality() => lossy_small,
+                            q if q == WebpPreset::Web.quality() => lossy_web,
+                            q if q == WebpPreset::Quality.quality() => lossy_quality,
+                            q => encode_webp_anim_lossy(res, res, &rgb_frames, 40, q)?,
+                        };
+                        let lossy_path = dir.join("turntable_lossy.webp");
+                        std::fs::write(&lossy_path, &encoded)
+                            .map_err(|e| format!("cannot write {}: {e}", lossy_path.display()))?;
+                        files.push(("turntable_lossy.webp".to_owned(), encoded.len() as u64));
+                        lossy_bytes = Some(encoded.len() as u64);
+                    }
                     let ms = t.elapsed().as_secs_f64() * 1000.0;
                     let path_note = if path == "orbit" {
                         "orbit path".to_owned()
                     } else {
                         format!("around {axis}")
                     };
-                    let status = format!(
-                        "Exported {frames} frames at {res} x {res} ({path_note}, {} GIF) to turntable.gif and turntable.webp in {ms:.0} ms.",
-                        if per_frame { "per-frame" } else { "global" }
-                    );
+                    let status = match lossy_bytes {
+                        Some(_) => format!(
+                            "Exported {frames} frames at {res} x {res} ({path_note}, {} GIF) to turntable.gif, turntable.webp and turntable_lossy.webp (q{quality}) in {ms:.0} ms.",
+                            if per_frame { "per-frame" } else { "global" }
+                        ),
+                        None => format!(
+                            "Exported {frames} frames at {res} x {res} ({path_note}, {} GIF) to turntable.gif and turntable.webp in {ms:.0} ms.",
+                            if per_frame { "per-frame" } else { "global" }
+                        ),
+                    };
                     Ok(TurntableSummary {
                         files,
                         gif_bytes,
                         webp_bytes,
+                        webp_report,
+                        lossy_bytes,
                         status,
                         dir: dir.display().to_string(),
                     })
@@ -3043,14 +3368,21 @@ impl EditorApp {
         match done.result {
             Ok(sum) => {
                 self.turntable_files = sum.files;
+                self.turntable_webp = Some(sum.webp_report);
                 self.turntable_status = sum.status;
                 self.turntable_status_kind = StatusKind::Good;
                 self.set_status(
                     StatusKind::Good,
-                    format!(
-                        "Turntable exported to {} ({} bytes GIF, {} bytes WebP).",
-                        sum.dir, sum.gif_bytes, sum.webp_bytes
-                    ),
+                    match sum.lossy_bytes {
+                        Some(lossy) => format!(
+                            "Turntable exported to {} ({} bytes GIF, {} bytes lossless WebP, {} bytes lossy WebP at q{}).",
+                            sum.dir, sum.gif_bytes, sum.webp_bytes, lossy, self.tt_webp_quality
+                        ),
+                        None => format!(
+                            "Turntable exported to {} ({} bytes GIF, {} bytes WebP).",
+                            sum.dir, sum.gif_bytes, sum.webp_bytes
+                        ),
+                    },
                 );
             }
             Err(e) => {
@@ -3217,6 +3549,7 @@ impl EditorApp {
                 exr_compression: self.exr_compression,
                 exr_tiles: self.exr_tiles,
                 tile_res: self.tile_res.clone(),
+                material: self.bake_material_name_opt(),
                 ..CageBakeOptions::default()
             };
             if let Err(e) = opts.validate() {
@@ -3296,6 +3629,7 @@ impl EditorApp {
                                 .iter()
                                 .map(|c| (c.map.clone(), c.tile, c.coverage))
                                 .collect(),
+                            mirror: None,
                         })
                     })();
                     let _ = tx.send(BakeDone { result });
@@ -3340,6 +3674,8 @@ impl EditorApp {
                 exr_compression: self.exr_compression,
                 exr_tiles: self.exr_tiles,
                 tile_res: self.tile_res.clone(),
+                material: self.bake_material_name_opt(),
+                mirror_reuse: self.bake_mirror_reuse,
             };
             if let Err(e) = opts.validate() {
                 self.bake_running = false;
@@ -3395,6 +3731,7 @@ impl EditorApp {
                             status,
                             dir: dir.display().to_string(),
                             color_only: false,
+                            mirror: Some(res.mirror),
                             coverage: res
                                 .map_coverage
                                 .iter()
@@ -3459,6 +3796,7 @@ impl EditorApp {
                         status,
                         dir: dir.display().to_string(),
                         color_only: false,
+                        mirror: None,
                         coverage: Vec::new(),
                     })
                 });
@@ -3548,6 +3886,7 @@ impl EditorApp {
                         ms: res.ms,
                         dir: out_dir.display().to_string(),
                         color_only: true,
+                        mirror: None,
                         coverage: Vec::new(),
                     })
                 })();
@@ -7564,14 +7903,13 @@ impl EditorApp {
                         self.ui_blockout(ui);
                     }
                     InspectorTab::Export => {
-                    // Compact vertical rhythm so Turntable, Bake and the v1.9 controls stay
+                    // Compact vertical rhythm so Turntable, Bake and the v1.10 controls stay
                     // inside the 900 px fold.
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     // ---- Turntable (top row so both Bake and Turntable stay inside the fold)
                     self.ui_turntable(ui);
-                    ui.add_space(8.0);
+                    ui.add_space(2.0);
                     ui.separator();
-                    ui.add_space(4.0);
                     // ---- Bake maps
                     self.ui_bake(ui);
                     ui.add_space(10.0);
@@ -9479,7 +9817,6 @@ impl EditorApp {
     /// Bake panel entry: mode row (field resample or cage high-to-low) and the active mode.
     fn ui_bake(&mut self, ui: &mut Ui) {
         theme::section_label(ui, "Bake maps");
-        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Mode").size(12.0).color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -9501,7 +9838,7 @@ impl EditorApp {
                 }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(1.0);
         if self.bake_mode == BakeMode::Cage {
             self.ui_bake_cage(ui);
         } else {
@@ -9966,6 +10303,28 @@ impl EditorApp {
             }
         });
         ui.horizontal(|ui| {
+            let r = ui
+                .checkbox(
+                    &mut self.bake_material_on,
+                    RichText::new("Material names").size(12.0).color(theme::text()),
+                )
+                .on_hover_text(
+                    "Per-material output names: normal_<material>_<tile>.png (single-tile layouts use normal_<material>_1001.png); off keeps normal_1001.png style names",
+                );
+            self.control_rects.insert("bake_material_on", r.rect);
+            let r = ui
+                .add_enabled(
+                    self.bake_material_on,
+                    egui::TextEdit::singleline(&mut self.bake_material_name)
+                        .desired_width(110.0)
+                        .font(egui::TextStyle::Monospace),
+                )
+                .on_hover_text(
+                    "Material name for the baked file names: lower-case, spaces become _ (for example Skin -> normal_skin_1001.png)",
+                );
+            self.control_rects.insert("bake_material_name", r.rect);
+        });
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Folder").size(12.0).color(theme::muted()));
             ui.add(
                 egui::TextEdit::singleline(&mut self.bake_dir)
@@ -10002,11 +10361,11 @@ impl EditorApp {
         let can_bake = self.doc.is_some() && !self.bake_running && any_map && has_high && has_uv;
         self.bake_action_row(ui, can_bake);
         self.bake_result_rows(ui);
-        ui.label(
-            RichText::new("Cage high-to-low: normal, AO and curvature are transferred from the top multires level down to the active level's mesh and active UV set. Cage ray marches one ray inward from low point + normal * envelope; Offset shell and Cage mesh cast inside a cone from the offset shell or the edited cage mesh, with the fallback and painted per-vertex bake margins. AO denoise: Blur or edge-preserving Bilateral; EXR 32: none, ZIP or ZIPS with optional tiles. Default AO is 32 samples (measured gain of 64 over 32 was small).")
-                .size(11.0)
-                .color(theme::faint()),
-        );
+        let cage_help = "Cage high-to-low: normal, AO and curvature are transferred from the top multires level down to the active level's mesh and active UV set. Cage ray marches one ray inward from low point + normal * envelope; Offset shell and Cage mesh cast inside a cone from the offset shell or the edited cage mesh, with the fallback and painted per-vertex bake margins. AO denoise: Blur or edge-preserving Bilateral; EXR 32: none, ZIP or ZIPS with optional tiles. Default AO is 32 samples (measured gain of 64 over 32 was small).";
+        ui.add(
+            egui::Label::new(RichText::new(cage_help).size(11.0).color(theme::faint())).truncate(),
+        )
+        .on_hover_text(cage_help);
     }
 
     /// Shared Bake button, progress, status and file list for both bake modes.
@@ -10069,12 +10428,40 @@ impl EditorApp {
                 theme::kv_row(ui, name, &value);
             }
         }
+        if let Some(m) = &self.bake_mirror {
+            if m.enabled {
+                let r = ui
+                    .scope(|ui| {
+                        theme::kv_row(
+                            ui,
+                            "Mirror",
+                            &format!(
+                                "{} pair · {} tris · {} tex",
+                                m.pairs, m.reused_triangles, m.reused_texels
+                            ),
+                        );
+                    })
+                    .response
+                    .on_hover_text(format!(
+                        "Mirrored-island bake reuse: {} pair(s), reused islands {:?}, {} triangles, {} texels copied from the source islands.\n{}",
+                        m.pairs,
+                        m.reused_islands,
+                        m.reused_triangles,
+                        m.reused_texels,
+                        if m.pair_info.is_empty() {
+                            "no mirrored island pairs in this layout".to_owned()
+                        } else {
+                            m.pair_info.join("\n")
+                        }
+                    ));
+                self.control_rects.insert("bake_mirror_report", r.rect);
+            }
+        }
     }
 
     /// Turntable export row in the Export tab: frames, axis, resolution and export.
     fn ui_turntable(&mut self, ui: &mut Ui) {
         theme::section_label(ui, "Turntable");
-        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Frames").size(12.0).color(theme::muted()));
             let r = ui
@@ -10152,6 +10539,31 @@ impl EditorApp {
                 }
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("WebP").size(12.0).color(theme::muted()));
+            let r = ui
+                .checkbox(
+                    &mut self.tt_webp_lossy,
+                    RichText::new("Lossy").size(12.0).color(theme::text()),
+                )
+                .on_hover_text(
+                    "Also write turntable_lossy.webp: an animated VP8 lossy WebP next to the lossless turntable.webp (lossless stays the default)",
+                );
+            self.control_rects.insert("tt_webp_lossy", r.rect);
+            ui.spacing_mut().slider_width = 62.0;
+            let r = ui
+                .add(
+                    egui::Slider::new(
+                        &mut self.tt_webp_quality,
+                        WEBP_QUALITY_MIN..=WEBP_QUALITY_MAX,
+                    )
+                    .show_value(true),
+                )
+                .on_hover_text(
+                    "Lossy VP8 quality from 50 to 95: higher keeps more detail and makes a larger file",
+                );
+            self.control_rects.insert("tt_webp_quality", r.rect);
+        });
         if self.turntable_path == "orbit" {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("End").size(12.0).color(theme::muted()));
@@ -10209,6 +10621,34 @@ impl EditorApp {
                     self.turntable_res = res;
                 }
             }
+            ui.add_space(2.0);
+            for (preset, label, key, tip) in [
+                (
+                    WebpPreset::Small,
+                    "Small",
+                    "tt_webp_small",
+                    "Lossy WebP preset for the Lossy toggle: Small = quality 50 (smallest lossy file)",
+                ),
+                (
+                    WebpPreset::Web,
+                    "Web",
+                    "tt_webp_web",
+                    "Lossy WebP preset for the Lossy toggle: Web = quality 75 (balanced)",
+                ),
+                (
+                    WebpPreset::Quality,
+                    "Quality",
+                    "tt_webp_quality_preset",
+                    "Lossy WebP preset for the Lossy toggle: Quality = quality 90 (closest to lossless, largest lossy file)",
+                ),
+            ] {
+                let selected = self.tt_webp_quality == preset.quality();
+                let r = compact_segment_button(ui, label, selected).on_hover_text(tip);
+                self.control_rects.insert(key, r.rect);
+                if r.clicked() {
+                    self.tt_webp_quality = preset.quality();
+                }
+            }
         });
         ui.horizontal(|ui| {
             let can = self.doc.is_some() && !self.turntable_running;
@@ -10257,15 +10697,80 @@ impl EditorApp {
                 .find(|(n, _)| n.ends_with(".webp"))
                 .map(|(_, b)| *b)
                 .unwrap_or(0);
-            theme::kv_row(
-                ui,
-                "Files",
-                &format!(
-                    "{pngs} PNG · GIF {:.1} KB · WebP {:.1} KB",
-                    gif as f64 / 1024.0,
-                    webp as f64 / 1024.0
-                ),
-            );
+            let r = ui
+                .scope(|ui| {
+                    theme::kv_row(
+                        ui,
+                        "Files",
+                        &format!(
+                            "{pngs} PNG · GIF {:.1} KB · WebP {:.1} KB",
+                            gif as f64 / 1024.0,
+                            webp as f64 / 1024.0
+                        ),
+                    );
+                })
+                .response;
+            self.control_rects.insert("tt_files", r.rect);
+        }
+        if let Some(rep) = self.turntable_webp {
+            let gif = rep.gif.max(1) as f64;
+            let r = ui
+                .scope(|ui| {
+                    theme::kv_row(ui, "GIF", &format!("{:.1} KB", rep.gif as f64 / 1024.0));
+                })
+                .response;
+            self.control_rects.insert("tt_report_gif", r.rect);
+            let r = ui
+                .scope(|ui| {
+                    theme::kv_row(
+                        ui,
+                        "Lossless",
+                        &format!(
+                            "{:.1} KB · {:.2}x GIF",
+                            rep.lossless as f64 / 1024.0,
+                            rep.lossless as f64 / gif
+                        ),
+                    );
+                })
+                .response
+                .on_hover_text("Animated lossless WebP (turntable.webp): the default WebP export");
+            self.control_rects.insert("tt_report_lossless", r.rect);
+            let r = ui
+                .scope(|ui| {
+                    theme::kv_row(
+                        ui,
+                        "Lossy",
+                        &format!(
+                            "50 {:.1} · 75 {:.1} · 90 {:.1} KB",
+                            rep.lossy_small as f64 / 1024.0,
+                            rep.lossy_web as f64 / 1024.0,
+                            rep.lossy_quality as f64 / 1024.0
+                        ),
+                    );
+                })
+                .response
+                .on_hover_text(
+                    "Animated lossy VP8 WebP bytes at quality 50 (Small), 75 (Web) and 90 (Quality), encoded from the same rendered frames",
+                );
+            self.control_rects.insert("tt_report_lossy", r.rect);
+            let r = ui
+                .scope(|ui| {
+                    theme::kv_row(
+                        ui,
+                        "vs GIF",
+                        &format!(
+                            "50 {:.2}x · 75 {:.2}x · 90 {:.2}x",
+                            rep.lossy_small as f64 / gif,
+                            rep.lossy_web as f64 / gif,
+                            rep.lossy_quality as f64 / gif
+                        ),
+                    );
+                })
+                .response
+                .on_hover_text(
+                    "Lossy WebP size divided by the GIF size at each preset (below 1.00x = smaller than GIF)",
+                );
+            self.control_rects.insert("tt_report_ratio", r.rect);
         }
     }
 
@@ -10435,9 +10940,40 @@ impl EditorApp {
                     }
                 });
             });
+            ui.horizontal(|ui| {
+                let r = ui
+                    .checkbox(
+                        &mut self.bake_material_on,
+                        RichText::new("Material names").size(12.0).color(theme::text()),
+                    )
+                    .on_hover_text(
+                        "Per-material output names: normal_<material>_<tile>.png (single-tile layouts use normal_<material>_1001.png); off keeps normal_1001.png style names",
+                    );
+                self.control_rects.insert("bake_material_on", r.rect);
+                let r = ui
+                    .add_enabled(
+                        self.bake_material_on,
+                        egui::TextEdit::singleline(&mut self.bake_material_name)
+                            .desired_width(66.0)
+                            .font(egui::TextStyle::Monospace),
+                    )
+                    .on_hover_text(
+                        "Material name for the baked file names: lower-case, spaces become _ (for example Skin -> normal_skin_1001.png)",
+                    );
+                self.control_rects.insert("bake_material_name", r.rect);
+                let r = ui
+                    .checkbox(
+                        &mut self.bake_mirror_reuse,
+                        RichText::new("Mirror").size(12.0).color(theme::text()),
+                    )
+                    .on_hover_text(
+                        "Reuse mirrored islands: detect mirrored UV islands, bake the source island once and copy its texels onto the mirror; tangent normals flip X for a U mirror and Y for a V mirror, object normals flip the mirrored world axis, all other maps copy (lossless for colour, AO, cavity, curvature and thickness)",
+                    );
+                self.control_rects.insert("bake_mirror_reuse", r.rect);
+            });
         } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("View").size(12.0).color(theme::muted()));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
                 for view in [
                     BakeView::Front,
                     BakeView::Back,
@@ -10454,7 +10990,10 @@ impl EditorApp {
                         BakeView::Top => "Top",
                         BakeView::Bottom => "Bottom",
                     };
-                    if segment_button(ui, label, self.bake_view == view).clicked() {
+                    if compact_segment_button(ui, label, self.bake_view == view)
+                        .on_hover_text(format!("Bake from the {label} orthographic view"))
+                        .clicked()
+                    {
                         self.bake_view = view;
                     }
                 }
@@ -10540,13 +11079,14 @@ impl EditorApp {
                 })
                 .collect();
             if !enabled.is_empty() {
-                ui.label(
-                    RichText::new("Per-map resolution (0 = default)")
-                        .size(12.0)
-                        .color(theme::muted()),
-                );
                 let mut map_res = self.bake_map_res;
                 ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Per-map res (0 = default)")
+                            .size(11.5)
+                            .color(theme::muted()),
+                    )
+                    .on_hover_text("Per-map resolution override; 0 uses the bake resolution");
                     for name in &enabled {
                         let i = UV_MAP_NAMES.iter().position(|m| m == name).unwrap_or(0);
                         let label = match *name {
@@ -10598,7 +11138,6 @@ impl EditorApp {
                 }
             }
         });
-        ui.add_space(2.0);
         let any_map = self.bake_normal
             || self.bake_ao
             || self.bake_cavity
@@ -10611,20 +11150,20 @@ impl EditorApp {
         let can_bake = self.doc.is_some() && !self.bake_running && any_map && (!uv || has_uv);
         self.bake_action_row(ui, can_bake);
         self.bake_result_rows(ui);
-        ui.label(
-            RichText::new(if uv {
-                "Field resample through the active UV set: normal (tangent or object, smoothed vertex tangents), AO, cavity, curvature, thickness, colour, plus AO wide and curvature wide. PNG 8/16-bit or EXR."
-            } else {
-                "Normal, AO and cavity PNG maps from the active level in one orthographic view. World-space normals; AO and cavity are 8-bit grey."
-            })
-            .size(11.0)
-            .color(theme::faint()),
-        );
+        let field_help = if uv {
+            "Field resample through the active UV set: normal (tangent or object, smoothed vertex tangents), AO, cavity, curvature, thickness, colour, plus AO wide and curvature wide. PNG 8/16-bit or EXR."
+        } else {
+            "Normal, AO and cavity PNG maps from the active level in one orthographic view. World-space normals; AO and cavity are 8-bit grey."
+        };
+        ui.add(
+            egui::Label::new(RichText::new(field_help).size(11.0).color(theme::faint())).truncate(),
+        )
+        .on_hover_text(field_help);
     }
 
     fn ui_uv(&mut self, ui: &mut Ui) {
         // Compact vertical rhythm so every UV control stays inside the 900 px fold.
-        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().item_spacing.y = 1.0;
         // ---- UV sets card (v1.7.0): several sets per subtool, one active set for export/bake.
         theme::section_label(ui, "UV sets");
         ui.add_space(2.0);
@@ -10690,11 +11229,6 @@ impl EditorApp {
                 }
             });
         });
-        ui.label(
-            RichText::new("The active set is used by Export OBJ + UVs, mapping and baking.")
-                .size(10.5)
-                .color(theme::faint()),
-        );
         ui.add_space(3.0);
         ui.separator();
         ui.add_space(2.0);
@@ -10735,11 +11269,13 @@ impl EditorApp {
             }
         });
         if let Some(info) = self.doc.as_ref().map(|d| d.seams_info()) {
-            theme::kv_row(
-                ui,
-                "Seams",
-                &format!("{} seg  ·  {:.2} u", info.segments, info.total_length),
-            );
+            if info.segments > 0 {
+                theme::kv_row(
+                    ui,
+                    "Seams",
+                    &format!("{} seg  ·  {:.2} u", info.segments, info.total_length),
+                );
+            }
         }
         ui.add_space(3.0);
         ui.separator();
@@ -10749,30 +11285,24 @@ impl EditorApp {
         theme::section_label(ui, "UV unwrap");
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Seam angle").size(12.0).color(theme::muted()));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::DragValue::new(&mut self.uv_angle)
-                        .range(15.0..=170.0)
-                        .speed(1.0)
-                        .suffix(" deg")
-                        .max_decimals(0),
-                )
-                .on_hover_text("Edges with a dihedral angle above this become seams");
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Padding").size(12.0).color(theme::muted()));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::DragValue::new(&mut self.uv_padding)
-                        .range(0.0..=32.0)
-                        .speed(0.5)
-                        .suffix(" px")
-                        .max_decimals(1),
-                )
-                .on_hover_text("Gap between islands in atlas pixels");
-            });
+            ui.label(RichText::new("Angle").size(12.0).color(theme::muted()));
+            ui.add(
+                egui::DragValue::new(&mut self.uv_angle)
+                    .range(15.0..=170.0)
+                    .speed(1.0)
+                    .suffix(" deg")
+                    .max_decimals(0),
+            )
+            .on_hover_text("Edges with a dihedral angle above this become seams");
+            ui.label(RichText::new("Pad").size(12.0).color(theme::muted()));
+            ui.add(
+                egui::DragValue::new(&mut self.uv_padding)
+                    .range(0.0..=32.0)
+                    .speed(0.5)
+                    .suffix(" px")
+                    .max_decimals(1),
+            )
+            .on_hover_text("Gap between islands in atlas pixels");
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Atlas").size(12.0).color(theme::muted()));
@@ -10834,7 +11364,21 @@ impl EditorApp {
                 StatusKind::Warn | StatusKind::Error => theme::danger(),
                 StatusKind::Info => theme::muted(),
             };
-            ui.label(RichText::new(&self.unwrap_status).size(11.0).color(color));
+            let w = (ui.available_width() - 8.0).max(60.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, 16.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(w);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&self.unwrap_status).size(11.0).color(color),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&self.unwrap_status);
+                },
+            );
         }
         // ---- Hand UV editing (v1.8): island select, move/rotate/scale with snapping.
         let layout_now = self.uv_layout().cloned();
@@ -11086,6 +11630,46 @@ impl EditorApp {
             }
         });
         ui.horizontal(|ui| {
+            ui.label(RichText::new("Packer").size(12.0).color(theme::muted()));
+            let r = compact_segment_button(ui, "Shelf", !self.uv_pack_strong)
+                .on_hover_text(
+                    "Shelf packer (v1.9.0): per-tile shelf rows, cross-tile when Cross is on",
+                );
+            self.control_rects.insert("uv_pack_shelf", r.rect);
+            if r.clicked() {
+                self.uv_pack_strong = false;
+            }
+            let r = compact_segment_button(ui, "Strong", self.uv_pack_strong)
+                .on_hover_text(
+                    "Strong packer: MaxRects over five island orderings and a binary-search scale, choosing the best cost on fill, distortion and seam length; supports 1, 2, 4 and 8 tiles",
+                );
+            self.control_rects.insert("uv_pack_strong", r.rect);
+            if r.clicked() {
+                self.uv_pack_strong = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Tiles").size(12.0).color(theme::muted()));
+            for (tiles, label, key) in [
+                (0u32, "1", "uv_pack_tiles_1"),
+                (2, "2", "uv_pack_tiles_2"),
+                (4, "4", "uv_pack_tiles_4"),
+                (8, "8", "uv_pack_tiles_8"),
+            ] {
+                let r = compact_segment_button(ui, label, self.uv_pack_tiles == tiles)
+                    .on_hover_text(match tiles {
+                        0 => "Strong packer: keep the single tile (or the used tile rectangle)",
+                        2 => "Strong packer: fit the islands into 2 UDIM tiles (2 x 1)",
+                        4 => "Strong packer: fit the islands into 4 UDIM tiles (2 x 2)",
+                        _ => "Strong packer: fit the islands into 8 UDIM tiles (4 x 2)",
+                    });
+                self.control_rects.insert(key, r.rect);
+                if r.clicked() {
+                    self.uv_pack_tiles = tiles;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Fill").size(12.0).color(theme::muted()));
             ui.label(
                 RichText::new(match (self.uv_fill_ratio, layout_now.as_ref()) {
@@ -11102,6 +11686,215 @@ impl EditorApp {
                 .family(FontFamily::Monospace),
             );
         });
+        if let Some(c) = self.uv_pack_cost {
+            let r = ui
+                .label(
+                    RichText::new(format!(
+                        "Cost {:.3} · fill {:.2} · dist {:.3}",
+                        c.total,
+                        c.fill_ratio,
+                        c.distortion
+                    ))
+                    .size(10.5)
+                    .color(theme::text())
+                    .family(FontFamily::Monospace),
+                )
+                .on_hover_text(format!(
+                    "Strong pack cost: {:.3} total = {:.2} x (1 - fill {:.3}) + {:.2} x distortion {:.3} + {:.2} x seam ratio {:.1}% (seam length {:.2} UV units on tile borders)",
+                    c.total,
+                    c.weight_fill,
+                    c.fill_ratio,
+                    c.weight_distortion,
+                    c.distortion,
+                    c.weight_seam,
+                    c.seam_ratio * 100.0,
+                    c.seam_length
+                ));
+            self.control_rects.insert("uv_pack_cost", r.rect);
+            let r = ui
+                .label(
+                    RichText::new(format!(
+                        "seam {:.2} u · {:.1}% · w {:.2}/{:.2}/{:.2}",
+                        c.seam_length,
+                        c.seam_ratio * 100.0,
+                        c.weight_fill,
+                        c.weight_distortion,
+                        c.weight_seam
+                    ))
+                    .size(10.5)
+                    .color(theme::muted())
+                    .family(FontFamily::Monospace),
+                )
+                .on_hover_text("Seam length (UV units along tile borders), seam ratio and the fill / distortion / seam weights");
+            self.control_rects.insert("uv_pack_cost_seam", r.rect);
+        }
+        ui.add_space(2.0);
+
+        // ---- Distortion (v1.10.0): per-island and total angle / area distortion, auto re-solve.
+        theme::section_label(ui, "Distortion");
+        ui.add_space(2.0);
+        let dist = if has_uv {
+            self.current_uv_distortion()
+        } else {
+            None
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Auto").size(12.0).color(theme::muted()));
+            let r = ui
+                .checkbox(
+                    &mut self.uv_auto_resolve,
+                    RichText::new("Re-solve").size(12.0).color(theme::text()),
+                )
+                .on_hover_text(
+                    "Auto re-solve after Merge or Join (stitch): re-solve the merged chart with LSCM and show before/after numbers; Revert restores the layout from before the merge",
+                );
+            self.control_rects.insert("uv_auto_resolve_2", r.rect);
+            if let Some(d) = &dist {
+                let r = ui
+                    .label(
+                        RichText::new(format!(
+                            "A {:.3} · Ar {:.3}",
+                            d.total_angle_mean, d.total_area_mean
+                        ))
+                        .size(11.0)
+                        .color(theme::text())
+                        .family(FontFamily::Monospace),
+                    )
+                    .on_hover_text(format!(
+                        "Total distortion over {} island(s): angle mean {:.3} (max {:.3}), area mean {:.3} (max {:.3}); world area {:.2}, UV area {:.4}",
+                        d.islands.len(),
+                        d.total_angle_mean,
+                        d.total_angle_max,
+                        d.total_area_mean,
+                        d.total_area_max,
+                        d.world_area,
+                        d.uv_area
+                    ));
+                self.control_rects.insert("uv_distortion_total", r.rect);
+            } else {
+                ui.label(
+                    RichText::new("no UV layout")
+                        .size(11.0)
+                        .color(theme::faint()),
+                );
+            }
+        });
+        if let Some(d) = &dist {
+            let shown = d.islands.len().min(4);
+            let mut parts: Vec<String> = d.islands[..shown]
+                .iter()
+                .map(|i| format!("{}: {:.2}/{:.2}", i.island, i.angle_mean, i.area_mean))
+                .collect();
+            if d.islands.len() > shown {
+                parts.push(format!("+{}", d.islands.len() - shown));
+            }
+            let full = d
+                .islands
+                .iter()
+                .map(|i| {
+                    format!(
+                        "island {}: {} tris, angle mean {:.4} max {:.4}, area mean {:.4} max {:.4}",
+                        i.island, i.triangles, i.angle_mean, i.angle_max, i.area_mean, i.area_max
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let w = (ui.available_width() - 8.0).max(120.0);
+            let r = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(w, 16.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("island A/Ar: {}", parts.join("  ")))
+                                    .size(10.5)
+                                    .color(theme::muted())
+                                    .family(FontFamily::Monospace),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(format!(
+                            "Angle/area distortion per island (first {shown} shown, full list here)\n{full}"
+                        ))
+                    },
+                )
+                .inner;
+            self.control_rects.insert("uv_distortion_islands", r.rect);
+        }
+        if let Some(st) = self.uv_resolve.clone() {
+            let kind = if self.uv_resolve_kind.is_empty() {
+                "re-solve".to_owned()
+            } else {
+                self.uv_resolve_kind.clone()
+            };
+            let solved_note = if st.solved { "" } else { " (kept old)" };
+            ui.horizontal(|ui| {
+                let r = ui
+                    .label(
+                        RichText::new(format!(
+                            "i{} A {:.3}->{:.3} Ar {:.3}->{:.3}{}",
+                            st.island,
+                            st.angle_before,
+                            st.angle_after,
+                            st.area_before,
+                            st.area_after,
+                            solved_note
+                        ))
+                        .size(10.5)
+                        .color(theme::text())
+                        .family(FontFamily::Monospace),
+                    )
+                    .on_hover_text(format!(
+                        "Auto re-solve after {kind}: island {} ({} triangles), angle mean {:.4} -> {:.4}, area mean {:.4} -> {:.4}, fit scale {:.3}, rotation {:+.1} deg",
+                        st.island,
+                        st.triangles,
+                        st.angle_before,
+                        st.angle_after,
+                        st.area_before,
+                        st.area_after,
+                        st.uv_scale,
+                        st.uv_rotation_deg
+                    ));
+                self.control_rects.insert("uv_resolve_island", r.rect);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = ui
+                        .add_enabled(
+                            self.uv_revert_snapshot.is_some(),
+                            egui::Button::new(RichText::new("Revert").size(11.5)),
+                        )
+                        .on_hover_text(
+                            "Revert the merge/stitch and its auto re-solve: restore the UV layout from before the merge (undoable)",
+                        );
+                    self.control_rects.insert("uv_revert", r.rect);
+                    if r.clicked() {
+                        self.uv_revert_resolve();
+                    }
+                });
+            });
+            let r = ui
+                .label(
+                    RichText::new(format!(
+                        "Total A {:.3}->{:.3} · Ar {:.3}->{:.3}",
+                        st.total_angle_before,
+                        st.total_angle_after,
+                        st.total_area_before,
+                        st.total_area_after
+                    ))
+                    .size(10.5)
+                    .color(theme::muted())
+                    .family(FontFamily::Monospace),
+                )
+                .on_hover_text(format!(
+                    "Layout totals before -> after the auto re-solve after {kind}: angle mean {:.4} -> {:.4}, area mean {:.4} -> {:.4}",
+                    st.total_angle_before,
+                    st.total_angle_after,
+                    st.total_area_before,
+                    st.total_area_after
+                ));
+            self.control_rects.insert("uv_resolve_total", r.rect);
+        }
         ui.add_space(2.0);
 
         // ---- UDIM tiles: active tile selector and per-island tile assignment.

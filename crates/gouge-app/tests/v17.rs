@@ -622,6 +622,7 @@ fn v17_screenshot_new_panels_both_themes() {
         exr_compression: None,
         exr_tiles: None,
         tile_res: Vec::new(),
+        ..Default::default()
     };
 
     // UV tab: painted seams along a stroke and a second UV set, both themes.

@@ -23,6 +23,7 @@ pub mod threads;
 pub mod uv;
 pub mod volume;
 pub mod voxelize;
+pub mod vp8;
 pub mod webp;
 
 pub use bake::{
@@ -69,7 +70,11 @@ pub use shell::{
 pub use uv::{UvIsland, UvLayout, UvOptions};
 pub use volume::{Block, BlockSnapshot, Volume, VolumeStats, BAND, BLOCK, BLOCK_POINTS};
 pub use voxelize::voxelize_mesh;
-pub use webp::encode_webp_anim;
+pub use vp8::encode_vp8_keyframe;
+pub use webp::{
+    encode_webp_anim, encode_webp_anim_lossy, webp_preset, WebpPreset, WEBP_QUALITY_MAX,
+    WEBP_QUALITY_MIN,
+};
 
 /// Crate version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

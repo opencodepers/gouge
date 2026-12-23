@@ -921,7 +921,7 @@ fn flatten_chart(geo: &Geo, tris: &[u32], iterations: u32) -> Chart {
 }
 
 /// Per-triangle angular distortion `s1/s2 - 1` from the singular values of the 3D->UV map.
-fn tri_distortion(p: [Vec3; 3], uv: [Vec2; 3]) -> f32 {
+pub(crate) fn tri_distortion(p: [Vec3; 3], uv: [Vec2; 3]) -> f32 {
     let e1 = p[1] - p[0];
     let e2 = p[2] - p[0];
     let len = e1.length();
@@ -962,6 +962,39 @@ fn tri_distortion(p: [Vec3; 3], uv: [Vec2; 3]) -> f32 {
     }
     let ratio = if s2 > 1e-12 * s1 { s1 / s2 } else { 1.0e6 };
     ratio - 1.0
+}
+
+/// Re-solve a set of mesh triangles as one UV chart with the unwrapper's LSCM solver
+/// (v1.10.0). The triangles are flattened in world units (the scale is set by an edge
+/// length in 3D, so area is roughly preserved); returns the UVs of the triangle corners in
+/// `tris` order (`tris.len() * 3` entries). Returns `None` when the chart cannot be
+/// flattened (degenerate geometry, closed or non-disk chart).
+pub fn reflatten_triangles(mesh: &Mesh, tris: &[usize]) -> Option<Vec<[f32; 2]>> {
+    if tris.is_empty() {
+        return None;
+    }
+    let geo = Geo::new(mesh);
+    let trs: Vec<u32> = tris.iter().map(|&t| t as u32).collect();
+    if trs.iter().any(|&t| t as usize >= geo.tri_count()) {
+        return None;
+    }
+    // The same 64-iteration LSCM budget the unwrapper uses by default.
+    let chart = flatten_chart(&geo, &trs, 64);
+    if chart.fallback || chart.local.len() != trs.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tris.len() * 3);
+    for t in 0..trs.len() {
+        let [a, b, c] = chart.local[t];
+        for lv in [a, b, c] {
+            let uv = *chart.uv.get(lv as usize)?;
+            if !uv[0].is_finite() || !uv[1].is_finite() {
+                return None;
+            }
+            out.push(uv);
+        }
+    }
+    Some(out)
 }
 
 /// Convex hull (monotone chain) of 2D points, counter-clockwise, without repeated endpoint.

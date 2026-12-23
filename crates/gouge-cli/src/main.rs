@@ -8,17 +8,20 @@ use gouge_core::doc::{DynamicTopology, RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::imageio::ExrCompression;
 use gouge_core::uv::{parse_udim, udim_label, MAX_UDIM_TILES, UV_ISLAND_LIMIT};
 use gouge_core::{
-    bake_maps, build_shape, encode_gif_with, encode_webp_anim, image_blockout, load_blockout_image,
-    load_doc, prompt_blockout, provider_blockout, save_doc, voxelize_mesh, write_bake_files,
-    BakeFormat, BakeOptions, BakeView, BlockoutInfo, BrushParams, CageBakeOptions, ClipMode,
-    CurveEdit, CurvePoint, DeformAxis, DeformerKind, Falloff, FalloffCurve, NormalSpace,
-    SelectMode, ShellOptions, ShellSource, SplineCurve, ThicknessOptions, UvBakeOptions, UvLayout,
-    UvOptions, Volume, CAGE_MAP_NAMES, CURVE_DEFAULT_SAMPLES, SHAPE_NAMES, UV_MAP_NAMES,
+    bake_maps, build_shape, encode_gif_with, encode_webp_anim, encode_webp_anim_lossy,
+    image_blockout, load_blockout_image, load_doc, prompt_blockout, provider_blockout, save_doc,
+    voxelize_mesh, webp_preset, write_bake_files, BakeFormat, BakeOptions, BakeView, BlockoutInfo,
+    BrushParams, CageBakeOptions, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind,
+    Falloff, FalloffCurve, NormalSpace, SelectMode, ShellOptions, ShellSource, SplineCurve,
+    ThicknessOptions, UvBakeOptions, UvLayout, UvOptions, Volume, WebpPreset, CAGE_MAP_NAMES,
+    CURVE_DEFAULT_SAMPLES, SHAPE_NAMES, UV_MAP_NAMES, WEBP_QUALITY_MAX, WEBP_QUALITY_MIN,
 };
 use gouge_mesh::{
-    auto_cage, cage_inflate, cage_push, cage_smooth, edit_island, ensure_tri_island, merge_islands,
-    pick_seam_edge, pick_seam_edge_in_view, repack_uv, set_island_tile, stitch_edges, CageHigh,
-    IslandEdit, Mesh, RetopoOptions, UvPackOptions,
+    auto_cage, cage_inflate, cage_push, cage_smooth, edit_island, ensure_tri_island,
+    measure_uv_distortion, merge_islands_resolved, pick_seam_edge, pick_seam_edge_in_view,
+    repack_uv, set_island_tile, stitch_edges_resolved, strong_pack_uv, CageHigh, IslandEdit, Mesh,
+    PackCost, PackCostWeights, ResolveStats, RetopoOptions, StrongPackOptions, UvDistortionReport,
+    UvPackOptions,
 };
 use gouge_render::{
     render_orbit_frames, render_turntable_frames, turntable_axis_valid, Camera, LineSeg, Material,
@@ -95,6 +98,8 @@ enum Commands {
     UvMerge(UvMergeArgs),
     /// Stitch two selected edges across two UV islands into one chart
     UvStitch(UvStitchArgs),
+    /// Report per-island and total angle and area distortion of a saved UV set
+    UvResolve(UvResolveArgs),
     /// Paint, erase, clear or report the per-vertex bake margins of the active subtool
     Margin(MarginArgs),
     /// Edit, reset or report the editable cage mesh of the active subtool
@@ -600,6 +605,12 @@ struct UvArgs {
     /// Cross-tile pack (use with --pack): pack all islands across the whole used tile grid so islands may span tile borders
     #[arg(long)]
     cross_tile: bool,
+    /// Pack with the strong cross-tile packer (use with --pack): cost on fill, distortion and seam length, best of several strategies
+    #[arg(long)]
+    strong: bool,
+    /// Target tiles for --strong: 2, 4 or 8 UDIM tiles, or 0 for the tiles the layout already uses
+    #[arg(long, value_name = "N")]
+    tiles: Option<u32>,
     /// Assign a UV island to a UDIM tile: use with --tile ISLAND --udim N (1001 to 1100)
     #[arg(long = "tile", value_name = "ISLAND")]
     tile_island: Option<usize>,
@@ -624,6 +635,9 @@ struct UvMergeArgs {
     /// Second UV island of the pair to merge
     #[arg(long, value_name = "ISLAND")]
     island_b: usize,
+    /// Skip the automatic distortion re-solve of the merged chart
+    #[arg(long)]
+    no_resolve: bool,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -639,6 +653,21 @@ struct UvStitchArgs {
     /// Second picked edge as TRI:SLOT, from another island
     #[arg(long, value_name = "TRI:SLOT")]
     edge_b: String,
+    /// Skip the automatic distortion re-solve of the stitched chart
+    #[arg(long)]
+    no_resolve: bool,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct UvResolveArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// UV set to report (default: the active set)
+    #[arg(long, value_name = "N")]
+    set: Option<usize>,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -1324,6 +1353,18 @@ struct TurntableArgs {
     /// GIF palette: global (one palette for all frames) or frame (a 256 colour palette per frame)
     #[arg(long, default_value = "global")]
     gif_palette: String,
+    /// Also write an animated lossy (VP8) WebP next to the lossless one as turntable_lossy.webp
+    #[arg(long)]
+    webp_lossy: bool,
+    /// Lossy WebP quality, 50 to 95 (with --webp-lossy or --webp-report; default 75)
+    #[arg(long, value_name = "Q")]
+    webp_quality: Option<u8>,
+    /// Lossy WebP preset: small (50), web (75) or quality (90)
+    #[arg(long, value_name = "NAME")]
+    webp_preset: Option<String>,
+    /// Encode GIF, lossless WebP and lossy WebP at the Small, Web and Quality presets in one run and report the bytes
+    #[arg(long)]
+    webp_report: bool,
     /// Material: clay, stone, terracotta or graphite
     #[arg(long, default_value = "clay")]
     material: String,
@@ -1461,6 +1502,12 @@ struct BakeArgs {
     /// Laplacian radius of the wide curvature map in voxels of the active level
     #[arg(long, default_value_t = 16.0)]
     curvature_wide_radius: f32,
+    /// Per-material output naming (UV and cage space): {map}_{material}_{udim}.{ext} (single-tile layouts use _1001)
+    #[arg(long, value_name = "NAME")]
+    material: Option<String>,
+    /// UV space: shade every mirrored island pair directly instead of baking one side and reusing it
+    #[arg(long)]
+    no_mirror_reuse: bool,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -2893,6 +2940,8 @@ fn cmd_bake_uv(
         exr_compression,
         exr_tiles: args.exr_tiles,
         tile_res: tile_res.clone(),
+        material: args.material.clone(),
+        mirror_reuse: !args.no_mirror_reuse,
     };
     opts.validate()?;
     let is_udim = uv.is_udim();
@@ -2945,6 +2994,9 @@ fn cmd_bake_uv(
                     .collect::<Vec<_>>(),
                 "is_udim": is_udim,
                 "tiles": tiles,
+                "material": opts.material.clone(),
+                "mirror_reuse": opts.mirror_reuse,
+                "mirror": &result.mirror,
                 "map_coverage": result.map_coverage,
                 "files": files,
                 "coverage": result.coverage,
@@ -2981,6 +3033,31 @@ fn cmd_bake_uv(
                     .map(|t| format!("{t} px"))
                     .unwrap_or_else(|| "scanlines".to_owned())
             );
+        }
+        if let Some(m) = &opts.material {
+            println!(
+                "  material: {} (file names use '{}')",
+                m,
+                gouge_core::bake::material_slug(m)
+            );
+        }
+        if result.mirror.enabled {
+            if result.mirror.pairs > 0 {
+                println!(
+                    "  mirror reuse: {} pair(s), {} island(s), {} triangle(s), {} texel(s) reused",
+                    result.mirror.pairs,
+                    result.mirror.reused_islands.len(),
+                    result.mirror.reused_triangles,
+                    result.mirror.reused_texels
+                );
+                for info in &result.mirror.pair_info {
+                    println!("    {info}");
+                }
+            } else {
+                println!("  mirror reuse: on, no mirrored island pairs");
+            }
+        } else {
+            println!("  mirror reuse: off");
         }
         for (f, p) in result.files.iter().zip(paths.iter()) {
             println!(
@@ -3068,6 +3145,7 @@ fn cmd_bake_cage(
         exr_compression,
         exr_tiles: args.exr_tiles,
         tile_res: tile_res.clone(),
+        material: args.material.clone(),
     };
     for name in maps_text.split(',') {
         let name = name.trim();
@@ -3195,6 +3273,7 @@ fn cmd_bake_cage(
                 "high": high_label,
                 "high_level": high_level,
                 "uv_set": uv_set,
+                "material": opts.material.clone(),
                 "normal_space": result.normal_space,
                 "format": result.format,
                 "islands": result.islands,
@@ -3893,6 +3972,81 @@ fn cmd_uv(args: UvArgs) -> Result<(), String> {
             save_after(doc, &args.path)
         };
         if args.pack {
+            if args.tiles.is_some() && !args.strong {
+                return Err("--tiles is only valid with --strong".to_owned());
+            }
+            if args.strong {
+                let tile_count = match args.tiles.unwrap_or(0) {
+                    0 | 1 => 0,
+                    n @ (2 | 4 | 8) => n,
+                    other => {
+                        return Err(format!(
+                            "--tiles {other} is not supported (use 0, 2, 4 or 8)"
+                        ))
+                    }
+                };
+                let opts = StrongPackOptions {
+                    margin_px: args.margin_px,
+                    rotate_to_fit: !args.no_rotate,
+                    tile_count,
+                    weights: PackCostWeights::default(),
+                };
+                opts.validate()?;
+                let stats = strong_pack_uv(&mesh, &mut uv, &opts)?;
+                let tiles: Vec<u32> = stats.tiles.iter().map(|&t| udim_label(t)).collect();
+                let coverage = uv.coverage;
+                let active_tile = uv.active_tile;
+                let cost = stats.cost;
+                let bytes = finish(&mut doc, uv, "pack UV islands")?;
+                let v = json!({
+                    "path": args.path.display().to_string(),
+                    "action": "pack",
+                    "packer": "strong",
+                    "strong": true,
+                    "tiles": tiles,
+                    "target_tiles": tile_count,
+                    "islands": stats.islands,
+                    "fill_ratio": stats.fill_ratio,
+                    "coverage": coverage,
+                    "atlas_size": stats.atlas_size,
+                    "margin_px": opts.margin_px,
+                    "rotate_to_fit": stats.rotate_to_fit,
+                    "cross_tile": stats.cross_tile,
+                    "cost": cost.as_ref().map(pack_cost_value),
+                    "island_limit": UV_ISLAND_LIMIT,
+                    "active_tile": active_tile,
+                    "active_udim": udim_label(active_tile),
+                    "undo_depth": doc.undo_depth(),
+                    "saved": true,
+                    "saved_bytes": bytes
+                });
+                return json_out(&v, args.json, || {
+                    println!(
+                        "packed {} island(s) into {} tile(s) with the strong packer (target {}), margin {:.1} px, rotate-to-fit {}: fill ratio {:.1}% (coverage {:.1}%); saved {}",
+                        stats.islands,
+                        tiles.len(),
+                        tile_count,
+                        opts.margin_px,
+                        if stats.rotate_to_fit { "on" } else { "off" },
+                        stats.fill_ratio * 100.0,
+                        coverage * 100.0,
+                        args.path.display()
+                    );
+                    if let Some(c) = &cost {
+                        println!(
+                            "  cost: total {:.4} = fill {:.2} x (1 - {:.4}) + distortion {:.2} x {:.4} + seam {:.2} x {:.4} (seam length {:.3})",
+                            c.total,
+                            c.weight_fill,
+                            c.fill_ratio,
+                            c.weight_distortion,
+                            c.distortion,
+                            c.weight_seam,
+                            c.seam_ratio,
+                            c.seam_length
+                        );
+                    }
+                });
+            }
             let opts = UvPackOptions {
                 margin_px: args.margin_px,
                 rotate_to_fit: !args.no_rotate,
@@ -3907,6 +4061,8 @@ fn cmd_uv(args: UvArgs) -> Result<(), String> {
             let v = json!({
                 "path": args.path.display().to_string(),
                 "action": "pack",
+                "packer": "shelf",
+                "strong": false,
                 "tiles": tiles,
                 "islands": stats.islands,
                 "fill_ratio": stats.fill_ratio,
@@ -3915,6 +4071,7 @@ fn cmd_uv(args: UvArgs) -> Result<(), String> {
                 "margin_px": opts.margin_px,
                 "rotate_to_fit": stats.rotate_to_fit,
                 "cross_tile": stats.cross_tile,
+                "cost": Value::Null,
                 "island_limit": UV_ISLAND_LIMIT,
                 "active_tile": active_tile,
                 "active_udim": udim_label(active_tile),
@@ -4089,7 +4246,9 @@ fn cmd_uv_merge(args: UvMergeArgs) -> Result<(), String> {
             "UV islands cannot be matched to the mesh: run `gouge unwrap` again".to_owned(),
         );
     }
-    let res = merge_islands(&mesh, &mut uv, args.island_a, args.island_b)?;
+    let auto_resolve = !args.no_resolve;
+    let (res, resolve) =
+        merge_islands_resolved(&mesh, &mut uv, args.island_a, args.island_b, auto_resolve)?;
     doc.replace_active_uv_layout(uv, "merge UV islands")?;
     let bytes = save_after(&doc, &args.path)?;
     let undo_depth = doc.undo_depth();
@@ -4106,6 +4265,8 @@ fn cmd_uv_merge(args: UvMergeArgs) -> Result<(), String> {
         "mesh_edge": res.mesh_edge,
         "uv_scale": res.uv_scale,
         "uv_rotation_deg": res.uv_rotation_deg,
+        "auto_resolve": auto_resolve,
+        "resolve": resolve.as_ref().map(resolve_value),
         "undo_depth": undo_depth,
         "saved": true,
         "saved_bytes": bytes
@@ -4124,7 +4285,34 @@ fn cmd_uv_merge(args: UvMergeArgs) -> Result<(), String> {
             res.uv_rotation_deg,
             args.path.display()
         );
+        print_resolve_text(&resolve, auto_resolve);
     })
+}
+
+/// Print the automatic distortion re-solve summary after a merge or stitch.
+fn print_resolve_text(resolve: &Option<ResolveStats>, auto_resolve: bool) {
+    if !auto_resolve {
+        println!("  re-solve: skipped (--no-resolve)");
+        return;
+    }
+    match resolve {
+        Some(r) => println!(
+            "  re-solve island {} ({} tri(s)): angle distortion {:.4} -> {:.4}, area distortion {:.4} -> {:.4}; total angle {:.4} -> {:.4}, total area {:.4} -> {:.4}; UV scale {:.3}, rotation {:.1} deg",
+            r.island,
+            r.triangles,
+            r.angle_before,
+            r.angle_after,
+            r.area_before,
+            r.area_after,
+            r.total_angle_before,
+            r.total_angle_after,
+            r.total_area_before,
+            r.total_area_after,
+            r.uv_scale,
+            r.uv_rotation_deg
+        ),
+        None => println!("  re-solve: solver failed, layout unchanged"),
+    }
 }
 
 fn cmd_uv_stitch(args: UvStitchArgs) -> Result<(), String> {
@@ -4138,7 +4326,8 @@ fn cmd_uv_stitch(args: UvStitchArgs) -> Result<(), String> {
     }
     let edge_a = parse_edge_spec(&args.edge_a)?;
     let edge_b = parse_edge_spec(&args.edge_b)?;
-    let res = stitch_edges(&mesh, &mut uv, edge_a, edge_b)?;
+    let auto_resolve = !args.no_resolve;
+    let (res, resolve) = stitch_edges_resolved(&mesh, &mut uv, edge_a, edge_b, auto_resolve)?;
     doc.replace_active_uv_layout(uv, "stitch UV edges")?;
     let bytes = save_after(&doc, &args.path)?;
     let undo_depth = doc.undo_depth();
@@ -4155,6 +4344,8 @@ fn cmd_uv_stitch(args: UvStitchArgs) -> Result<(), String> {
         "mesh_edge": res.mesh_edge,
         "uv_scale": res.uv_scale,
         "uv_rotation_deg": res.uv_rotation_deg,
+        "auto_resolve": auto_resolve,
+        "resolve": resolve.as_ref().map(resolve_value),
         "undo_depth": undo_depth,
         "saved": true,
         "saved_bytes": bytes
@@ -4175,6 +4366,59 @@ fn cmd_uv_stitch(args: UvStitchArgs) -> Result<(), String> {
             res.uv_rotation_deg,
             args.path.display()
         );
+        print_resolve_text(&resolve, auto_resolve);
+    })
+}
+
+fn cmd_uv_resolve(args: UvResolveArgs) -> Result<(), String> {
+    let doc = load_doc(&args.path)?;
+    let (uv, mesh) = match args.set {
+        Some(i) => {
+            let uv = doc.uv_layout_at(i).cloned().ok_or_else(|| {
+                format!(
+                    "UV set {i} does not exist (the subtool has {} set(s))",
+                    doc.uv_set_count()
+                )
+            })?;
+            (uv, gouge_mesh::extract_doc_mesh(&doc, false))
+        }
+        None => active_uv_for_edit(&doc)?,
+    };
+    if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) {
+        return Err(format!(
+            "UV layout is out of date for this mesh ({} triangles; the layout was built for {}): run `gouge unwrap` again",
+            mesh.triangle_count(),
+            uv.triangles
+        ));
+    }
+    let uv_set = args.set.unwrap_or_else(|| doc.active_uv_set());
+    let report = measure_uv_distortion(&mesh, &uv);
+    let v = json!({
+        "path": args.path.display().to_string(),
+        "action": "uv-resolve",
+        "uv_set": uv_set,
+        "islands": uv.islands.len(),
+        "island_limit": UV_ISLAND_LIMIT,
+        "island_limit_exceeded": uv.islands.len() > UV_ISLAND_LIMIT,
+        "distortion": distortion_value(&report)
+    });
+    json_out(&v, args.json, || {
+        println!(
+            "UV distortion of set {} ({} island(s), limit {}): total angle mean {:.4} (max {:.4}), total area mean {:.4} (max {:.4})",
+            uv_set,
+            uv.islands.len(),
+            UV_ISLAND_LIMIT,
+            report.total_angle_mean,
+            report.total_angle_max,
+            report.total_area_mean,
+            report.total_area_max
+        );
+        for i in &report.islands {
+            println!(
+                "  island {}: {} tri(s), angle distortion mean {:.4} (max {:.4}), area distortion mean {:.4} (max {:.4})",
+                i.island, i.triangles, i.angle_mean, i.angle_max, i.area_mean, i.area_max
+            );
+        }
     })
 }
 
@@ -5861,6 +6105,51 @@ fn run_turntable(doc: &SculptDoc, args: &TurntableArgs) -> Result<Value, String>
     let webp_path = args.out.join("turntable.webp");
     std::fs::write(&webp_path, &webp)
         .map_err(|e| format!("cannot write {}: {e}", webp_path.display()))?;
+    let (lossy_q, lossy_preset) =
+        webp_quality_option(args.webp_quality, args.webp_preset.as_deref())?;
+    let mut lossy_value: Option<Value> = None;
+    if args.webp_lossy {
+        let rgb = rgba_frames_to_rgb(&frames);
+        let lossy = encode_webp_anim_lossy(width, height, &rgb, delay_ms, lossy_q)?;
+        let lossy_path = args.out.join("turntable_lossy.webp");
+        std::fs::write(&lossy_path, &lossy)
+            .map_err(|e| format!("cannot write {}: {e}", lossy_path.display()))?;
+        lossy_value = Some(json!({
+            "file": lossy_path.display().to_string(),
+            "bytes": lossy.len(),
+            "quality": lossy_q,
+            "preset": lossy_preset.map(|p| p.name()),
+            "vs_gif": lossy.len() as f64 / gif.len().max(1) as f64,
+            "vs_lossless": lossy.len() as f64 / webp.len().max(1) as f64,
+        }));
+    }
+    let mut report_value: Option<Value> = None;
+    if args.webp_report {
+        let rgb = rgba_frames_to_rgb(&frames);
+        let mut entries: Vec<Value> = Vec::new();
+        for preset in [WebpPreset::Small, WebpPreset::Web, WebpPreset::Quality] {
+            let q = preset.quality();
+            let lossy = encode_webp_anim_lossy(width, height, &rgb, delay_ms, q)?;
+            let path = args
+                .out
+                .join(format!("turntable_lossy_{}.webp", preset.name()));
+            std::fs::write(&path, &lossy)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            entries.push(json!({
+                "preset": preset.name(),
+                "quality": q,
+                "file": path.display().to_string(),
+                "bytes": lossy.len(),
+                "vs_gif": lossy.len() as f64 / gif.len().max(1) as f64,
+                "vs_lossless": lossy.len() as f64 / webp.len().max(1) as f64,
+            }));
+        }
+        report_value = Some(json!({
+            "gif_bytes": gif.len(),
+            "lossless_webp_bytes": webp.len(),
+            "presets": entries,
+        }));
+    }
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let adapter = renderer.adapter_description();
     Ok(json!({
@@ -5884,6 +6173,8 @@ fn run_turntable(doc: &SculptDoc, args: &TurntableArgs) -> Result<Value, String>
         "gif_bytes": gif.len(),
         "webp": webp_path.display().to_string(),
         "webp_bytes": webp.len(),
+        "webp_lossy": lossy_value,
+        "webp_report": report_value,
         "png_count": frames.len(),
         "png_bytes": png_bytes,
         "triangles": mesh.triangle_count(),
@@ -5928,6 +6219,37 @@ fn cmd_turntable(args: TurntableArgs) -> Result<(), String> {
             out["webp"].as_str().unwrap_or(""),
             out["webp_bytes"]
         );
+        if let Some(entry) = out.get("webp_lossy").filter(|v| !v.is_null()) {
+            println!(
+                "  lossy WebP: {} ({} bytes, quality {}, {})",
+                entry["file"].as_str().unwrap_or(""),
+                entry["bytes"],
+                entry["quality"],
+                entry["preset"]
+                    .as_str()
+                    .map(|p| format!("preset {p}"))
+                    .unwrap_or_else(|| "custom".to_owned())
+            );
+        }
+        if let Some(report) = out.get("webp_report").filter(|v| !v.is_null()) {
+            println!(
+                "  WebP report: GIF {} bytes, lossless WebP {} bytes",
+                report["gif_bytes"], report["lossless_webp_bytes"]
+            );
+            if let Some(presets) = report["presets"].as_array() {
+                for entry in presets {
+                    println!(
+                        "    {:<7} q{}: {} bytes ({:.2}x GIF, {:.2}x lossless) -> {}",
+                        entry["preset"].as_str().unwrap_or(""),
+                        entry["quality"],
+                        entry["bytes"],
+                        entry["vs_gif"].as_f64().unwrap_or(0.0),
+                        entry["vs_lossless"].as_f64().unwrap_or(0.0),
+                        entry["file"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
         if out["path"] == "orbit" {
             println!(
                 "  orbit: start {} deg, end {} deg, elevation {} deg, radius {}",
@@ -7230,21 +7552,16 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         );
                     }
                     "pack" => {
-                        let opts = UvPackOptions {
-                            margin_px: step
-                                .get("margin_px")
-                                .or_else(|| step.get("margin"))
-                                .and_then(Value::as_f64)
-                                .unwrap_or(2.0) as f32,
-                            rotate_to_fit: step
-                                .get("rotate_to_fit")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(true),
-                            cross_tile: step
-                                .get("cross_tile")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        };
+                        let margin_px = step
+                            .get("margin_px")
+                            .or_else(|| step.get("margin"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(2.0) as f32;
+                        let rotate_to_fit = step
+                            .get("rotate_to_fit")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let strong = step.get("strong").and_then(Value::as_bool).unwrap_or(false);
                         let (mut uv, mesh) = active_uv_for_edit(d).map_err(step_no)?;
                         let ok = ensure_tri_island(&mesh, &mut uv);
                         if !ok || !gouge_mesh::tri_island_valid(&uv) {
@@ -7253,19 +7570,84 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                     .to_owned(),
                             ));
                         }
-                        opts.validate(uv.atlas_size).map_err(step_no)?;
-                        let stats = repack_uv(&mesh, &mut uv, &opts).map_err(step_no)?;
-                        let tiles: Vec<u32> =
-                            stats.tiles.iter().map(|&t| udim_label(t)).collect();
-                        d.replace_active_uv_layout(uv, "pack UV islands")
-                            .map_err(step_no)?;
-                        if let Some(p) = &path {
-                            save_doc(d, p).map_err(step_no)?;
+                        if strong {
+                            let tile_count = step.get("tiles").and_then(Value::as_u64).unwrap_or(0)
+                                as u32;
+                            let tile_count = match tile_count {
+                                0 | 1 => 0,
+                                n @ (2 | 4 | 8) => n,
+                                other => {
+                                    return Err(step_no(format!(
+                                        "tiles {other} is not supported (use 0, 2, 4 or 8)"
+                                    )))
+                                }
+                            };
+                            let w = step.get("weights");
+                            let weight = |key: &str, default: f32| {
+                                w.and_then(|v| v.get(key))
+                                    .and_then(Value::as_f64)
+                                    .map(|v| v as f32)
+                                    .unwrap_or(default)
+                            };
+                            let dflt = PackCostWeights::default();
+                            let opts = StrongPackOptions {
+                                margin_px,
+                                rotate_to_fit,
+                                tile_count,
+                                weights: PackCostWeights {
+                                    fill: weight("fill", dflt.fill),
+                                    distortion: weight("distortion", dflt.distortion),
+                                    seam: weight("seam", dflt.seam),
+                                },
+                            };
+                            opts.validate().map_err(step_no)?;
+                            let stats = strong_pack_uv(&mesh, &mut uv, &opts).map_err(step_no)?;
+                            let tiles: Vec<u32> =
+                                stats.tiles.iter().map(|&t| udim_label(t)).collect();
+                            d.replace_active_uv_layout(uv, "pack UV islands")
+                                .map_err(step_no)?;
+                            if let Some(p) = &path {
+                                save_doc(d, p).map_err(step_no)?;
+                            }
+                            let cost = stats.cost;
+                            let (total, distortion, seam_ratio, seam_length, fill_ratio) = cost
+                                .map(|c| {
+                                    (
+                                        c.total,
+                                        c.distortion,
+                                        c.seam_ratio,
+                                        c.seam_length,
+                                        c.fill_ratio,
+                                    )
+                                })
+                                .unwrap_or((-1.0, -1.0, -1.0, -1.0, stats.fill_ratio));
+                            println!(
+                                "[{index}] uv pack packer=strong islands={} tiles={:?} target_tiles={} fill_ratio={:.3} cost_fill_ratio={:.4} margin_px={:.1} rotate_to_fit={} cost_total={:.4} distortion={:.4} seam_ratio={:.4} seam_length={:.3}",
+                                stats.islands, tiles, tile_count, stats.fill_ratio, fill_ratio, opts.margin_px, stats.rotate_to_fit, total, distortion, seam_ratio, seam_length
+                            );
+                        } else {
+                            let opts = UvPackOptions {
+                                margin_px,
+                                rotate_to_fit,
+                                cross_tile: step
+                                    .get("cross_tile")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            };
+                            opts.validate(uv.atlas_size).map_err(step_no)?;
+                            let stats = repack_uv(&mesh, &mut uv, &opts).map_err(step_no)?;
+                            let tiles: Vec<u32> =
+                                stats.tiles.iter().map(|&t| udim_label(t)).collect();
+                            d.replace_active_uv_layout(uv, "pack UV islands")
+                                .map_err(step_no)?;
+                            if let Some(p) = &path {
+                                save_doc(d, p).map_err(step_no)?;
+                            }
+                            println!(
+                                "[{index}] uv pack islands={} tiles={:?} fill_ratio={:.3} margin_px={:.1} rotate_to_fit={} cross_tile={}",
+                                stats.islands, tiles, stats.fill_ratio, opts.margin_px, stats.rotate_to_fit, stats.cross_tile
+                            );
                         }
-                        println!(
-                            "[{index}] uv pack islands={} tiles={:?} fill_ratio={:.3} margin_px={:.1} rotate_to_fit={} cross_tile={}",
-                            stats.islands, tiles, stats.fill_ratio, opts.margin_px, stats.rotate_to_fit, stats.cross_tile
-                        );
                     }
                     "merge" => {
                         let a = step
@@ -7288,13 +7670,24 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                     .to_owned(),
                             ));
                         }
-                        let res = merge_islands(&mesh, &mut uv, a, b).map_err(step_no)?;
+                        let auto_resolve = step
+                            .get("auto_resolve")
+                            .or_else(|| step.get("resolve"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true)
+                            && !step
+                                .get("no_resolve")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                        let (res, resolve) =
+                            merge_islands_resolved(&mesh, &mut uv, a, b, auto_resolve)
+                                .map_err(step_no)?;
                         d.replace_active_uv_layout(uv, "merge UV islands")
                             .map_err(step_no)?;
                         if let Some(p) = &path {
                             save_doc(d, p).map_err(step_no)?;
                         }
-                        println!(
+                        print!(
                             "[{index}] uv merge islands={}->{} island={} triangles={} mesh_edge={} uv_scale={:.3} uv_rotation_deg={:.1} limit={}",
                             res.islands_before,
                             res.islands_after,
@@ -7305,6 +7698,13 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                             res.uv_rotation_deg,
                             UV_ISLAND_LIMIT
                         );
+                        match &resolve {
+                            Some(r) => println!(
+                                " auto_resolve={} solved={} angle_before={:.4} angle_after={:.4} area_before={:.4} area_after={:.4} total_angle_before={:.4} total_angle_after={:.4} total_area_before={:.4} total_area_after={:.4}",
+                                auto_resolve, r.solved, r.angle_before, r.angle_after, r.area_before, r.area_after, r.total_angle_before, r.total_angle_after, r.total_area_before, r.total_area_after
+                            ),
+                            None => println!(" auto_resolve={auto_resolve} solved=false"),
+                        }
                     }
                     "stitch" => {
                         let edge_text = |key: &str| -> Result<(usize, usize), String> {
@@ -7336,13 +7736,24 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                     .to_owned(),
                             ));
                         }
-                        let res = stitch_edges(&mesh, &mut uv, ea, eb).map_err(step_no)?;
+                        let auto_resolve = step
+                            .get("auto_resolve")
+                            .or_else(|| step.get("resolve"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true)
+                            && !step
+                                .get("no_resolve")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                        let (res, resolve) =
+                            stitch_edges_resolved(&mesh, &mut uv, ea, eb, auto_resolve)
+                                .map_err(step_no)?;
                         d.replace_active_uv_layout(uv, "stitch UV edges")
                             .map_err(step_no)?;
                         if let Some(p) = &path {
                             save_doc(d, p).map_err(step_no)?;
                         }
-                        println!(
+                        print!(
                             "[{index}] uv stitch edge_a={}:{} edge_b={}:{} islands={}->{} island={} triangles={} mesh_edge={} uv_scale={:.3} uv_rotation_deg={:.1} limit={}",
                             ea.0, ea.1, eb.0, eb.1,
                             res.islands_before,
@@ -7354,6 +7765,13 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                             res.uv_rotation_deg,
                             UV_ISLAND_LIMIT
                         );
+                        match &resolve {
+                            Some(r) => println!(
+                                " auto_resolve={} solved={} angle_before={:.4} angle_after={:.4} area_before={:.4} area_after={:.4} total_angle_before={:.4} total_angle_after={:.4} total_area_before={:.4} total_area_after={:.4}",
+                                auto_resolve, r.solved, r.angle_before, r.angle_after, r.area_before, r.area_after, r.total_angle_before, r.total_angle_after, r.total_area_before, r.total_area_after
+                            ),
+                            None => println!(" auto_resolve={auto_resolve} solved=false"),
+                        }
                     }
                     "tile" => {
                         let island = step
@@ -8493,6 +8911,19 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                 .and_then(Value::as_u64)
                                 .map(|v| v as u32),
                             tile_res: step_tile_res(step).map_err(step_no)?,
+                            material: step
+                                .get("material")
+                                .or_else(|| step.get("material_name"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            mirror_reuse: step
+                                .get("mirror_reuse")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true)
+                                && !step
+                                    .get("no_mirror_reuse")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
                         };
                         opts.validate().map_err(step_no)?;
                         let uv = d.uv_layout_at(uv_set).ok_or_else(|| {
@@ -8518,6 +8949,15 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                             result.ms,
                             dir.display(),
                             paths.len()
+                        );
+                        println!(
+                            "[{index}] bake material={} mirror_reuse_enabled={} mirror_pairs={} reused_islands={} reused_triangles={} reused_texels={}",
+                            opts.material.as_deref().unwrap_or(""),
+                            result.mirror.enabled,
+                            result.mirror.pairs,
+                            result.mirror.reused_islands.len(),
+                            result.mirror.reused_triangles,
+                            result.mirror.reused_texels
                         );
                         for entry in &result.map_coverage {
                             let udim = if uv.is_udim() || entry.tile != 0 {
@@ -8557,6 +8997,11 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         let maps_text =
                             step_maps_text(step, "normal,ao,curvature").map_err(step_no)?;
                         let mut opts = CageBakeOptions {
+                            material: step
+                                .get("material")
+                                .or_else(|| step.get("material_name"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
                             resolution: step.get("res").and_then(Value::as_u64).unwrap_or(1024)
                                 as u32,
                             envelope: step.get("envelope").and_then(Value::as_f64).unwrap_or(0.05)
@@ -8810,6 +9255,22 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .and_then(Value::as_str)
                         .unwrap_or("global")
                         .to_owned(),
+                    webp_lossy: step
+                        .get("webp_lossy")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    webp_quality: step
+                        .get("webp_quality")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u8),
+                    webp_preset: step
+                        .get("webp_preset")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    webp_report: step
+                        .get("webp_report")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     material: step
                         .get("material")
                         .and_then(Value::as_str)
@@ -8844,6 +9305,21 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     j["out"].as_str().unwrap_or(""),
                     j["ms"].as_f64().unwrap_or(0.0)
                 );
+                if let Some(entry) = j.get("webp_lossy").filter(|v| !v.is_null()) {
+                    println!(
+                        "[{index}] turntable webp_lossy file={} bytes={} quality={} preset={}",
+                        entry["file"].as_str().unwrap_or(""),
+                        entry["bytes"],
+                        entry["quality"],
+                        entry["preset"].as_str().unwrap_or("custom")
+                    );
+                }
+                if let Some(report) = j.get("webp_report").filter(|v| !v.is_null()) {
+                    println!(
+                        "[{index}] turntable webp_report gif_bytes={} lossless_webp_bytes={} presets={}",
+                        report["gif_bytes"], report["lossless_webp_bytes"], report["presets"]
+                    );
+                }
             }
             "note" | "echo" => {
                 if let Some(text) = step.get("text").and_then(Value::as_str) {
@@ -9552,6 +10028,97 @@ fn batch_points(value: Option<&Value>) -> Result<Vec<Vec3>, String> {
     }
 }
 
+/// Convert RGBA8 frames to RGB8 frames for the lossy WebP (VP8) encoder.
+fn rgba_frames_to_rgb(frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    frames
+        .iter()
+        .map(|f| {
+            let mut rgb = Vec::with_capacity(f.len() / 4 * 3);
+            for px in f.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            rgb
+        })
+        .collect()
+}
+
+/// Resolve the lossy WebP quality from `--webp-quality` and `--webp-preset` (default: Web, 75).
+fn webp_quality_option(
+    quality: Option<u8>,
+    preset: Option<&str>,
+) -> Result<(u8, Option<WebpPreset>), String> {
+    let parsed = match preset {
+        Some(name) => Some(webp_preset(name).ok_or_else(|| {
+            format!("unknown WebP preset '{name}' (expected small, web or quality)")
+        })?),
+        None => None,
+    };
+    let q = match (quality, parsed) {
+        (Some(q), _) => {
+            if !(WEBP_QUALITY_MIN..=WEBP_QUALITY_MAX).contains(&q) {
+                return Err(format!(
+                    "WebP quality {q} is outside {}..={}",
+                    WEBP_QUALITY_MIN, WEBP_QUALITY_MAX
+                ));
+            }
+            q
+        }
+        (None, Some(p)) => p.quality(),
+        (None, None) => WebpPreset::Web.quality(),
+    };
+    Ok((q, parsed))
+}
+
+fn distortion_value(r: &UvDistortionReport) -> Value {
+    json!({
+        "islands": r.islands.iter().map(|i| json!({
+            "island": i.island,
+            "triangles": i.triangles,
+            "angle_mean": i.angle_mean,
+            "angle_max": i.angle_max,
+            "area_mean": i.area_mean,
+            "area_max": i.area_max
+        })).collect::<Vec<_>>(),
+        "total_angle_mean": r.total_angle_mean,
+        "total_angle_max": r.total_angle_max,
+        "total_area_mean": r.total_area_mean,
+        "total_area_max": r.total_area_max,
+        "world_area": r.world_area,
+        "uv_area": r.uv_area
+    })
+}
+
+fn resolve_value(r: &ResolveStats) -> Value {
+    json!({
+        "island": r.island,
+        "triangles": r.triangles,
+        "angle_before": r.angle_before,
+        "angle_after": r.angle_after,
+        "area_before": r.area_before,
+        "area_after": r.area_after,
+        "total_angle_before": r.total_angle_before,
+        "total_angle_after": r.total_angle_after,
+        "total_area_before": r.total_area_before,
+        "total_area_after": r.total_area_after,
+        "uv_scale": r.uv_scale,
+        "uv_rotation_deg": r.uv_rotation_deg,
+        "solved": r.solved
+    })
+}
+
+fn pack_cost_value(c: &PackCost) -> Value {
+    json!({
+        "fill_ratio": c.fill_ratio,
+        "distortion": c.distortion,
+        "seam_length": c.seam_length,
+        "seam_ratio": c.seam_ratio,
+        "total": c.total,
+        "weight_fill": c.weight_fill,
+        "weight_distortion": c.weight_distortion,
+        "weight_seam": c.weight_seam
+    })
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Some(n) = cli.threads {
@@ -9590,6 +10157,7 @@ fn main() {
         Commands::Uv(a) => cmd_uv(a),
         Commands::UvMerge(a) => cmd_uv_merge(a),
         Commands::UvStitch(a) => cmd_uv_stitch(a),
+        Commands::UvResolve(a) => cmd_uv_resolve(a),
         Commands::Margin(a) => cmd_margin(a),
         Commands::Cage(a) => cmd_cage(a),
         Commands::Subtools(a) => cmd_subtools(a),

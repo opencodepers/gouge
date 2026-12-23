@@ -85,6 +85,16 @@ struct Args {
     exr_compression: Option<String>,
     exr_tiles: Option<u32>,
     tile_res: Vec<String>,
+    turntable_lossy: bool,
+    webp_quality: Option<u8>,
+    uv_merge_a: Option<usize>,
+    uv_merge_b: Option<usize>,
+    uv_no_auto_resolve: bool,
+    uv_strong_pack: bool,
+    uv_pack_tiles: Option<u32>,
+    bake_material: Option<String>,
+    bake_no_mirror_reuse: bool,
+    uv_pack_run: bool,
 }
 
 fn next_arg(items: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
@@ -183,6 +193,16 @@ fn parse_args() -> Result<Args, String> {
         exr_compression: None,
         exr_tiles: None,
         tile_res: Vec::new(),
+        turntable_lossy: false,
+        webp_quality: None,
+        uv_merge_a: None,
+        uv_merge_b: None,
+        uv_no_auto_resolve: false,
+        uv_strong_pack: false,
+        uv_pack_tiles: None,
+        bake_material: None,
+        bake_no_mirror_reuse: false,
+        uv_pack_run: false,
     };
     let mut items = std::env::args().skip(1).peekable();
     while let Some(item) = items.next() {
@@ -352,6 +372,44 @@ fn parse_args() -> Result<Args, String> {
                 )
             }
             "--tile-res" => args.tile_res.push(next_arg(&mut items, "--tile-res")?),
+            "--turntable-lossy" => args.turntable_lossy = true,
+            "--webp-quality" => {
+                args.webp_quality = Some(
+                    next_arg(&mut items, "--webp-quality")?
+                        .parse()
+                        .map_err(|_| {
+                            "--webp-quality must be an integer from 50 to 95".to_owned()
+                        })?,
+                )
+            }
+            "--uv-merge-a" => {
+                args.uv_merge_a = Some(
+                    next_arg(&mut items, "--uv-merge-a")?
+                        .parse()
+                        .map_err(|_| "--uv-merge-a must be an island index".to_owned())?,
+                )
+            }
+            "--uv-merge-b" => {
+                args.uv_merge_b = Some(
+                    next_arg(&mut items, "--uv-merge-b")?
+                        .parse()
+                        .map_err(|_| "--uv-merge-b must be an island index".to_owned())?,
+                )
+            }
+            "--uv-no-auto-resolve" => args.uv_no_auto_resolve = true,
+            "--uv-strong-pack" => args.uv_strong_pack = true,
+            "--uv-pack-tiles" => {
+                args.uv_pack_tiles = Some(
+                    next_arg(&mut items, "--uv-pack-tiles")?
+                        .parse()
+                        .map_err(|_| "--uv-pack-tiles must be 1, 2, 4 or 8".to_owned())?,
+                )
+            }
+            "--bake-material" => {
+                args.bake_material = Some(next_arg(&mut items, "--bake-material")?)
+            }
+            "--bake-no-mirror-reuse" => args.bake_no_mirror_reuse = true,
+            "--uv-pack-run" => args.uv_pack_run = true,
             "--cage-mode" => args.cage_mode = Some(next_arg(&mut items, "--cage-mode")?),
             "--bake-margin" => {
                 args.bake_margin = Some(
@@ -537,6 +595,15 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --bake-maps LIST  Comma list of UV bake maps (default: all six)\n\
   --bake-res N      Bake resolution with --bake (default 512)\n\
   --unwrap          With --screenshot, run the UV unwrap first (UV and UV-bake shots)\n\
+  --turntable-lossy With --turntable, also write the lossy VP8 WebP (turntable_lossy.webp)\n\
+  --webp-quality Q  Lossy WebP quality 50 to 95 (default 75)\n\
+  --uv-merge-a A    With --screenshot, merge island A with island B (--uv-merge-b B), auto re-solve\n\
+  --uv-no-auto-resolve  With --screenshot, turn the auto re-solve after merge/stitch off\n\
+  --uv-strong-pack  With --screenshot, use the strong cost-based packer\n\
+  --uv-pack-tiles N Strong packer tiles: 1, 2, 4 or 8\n\
+  --uv-pack-run     With --screenshot, click Pack (Shelf or Strong) before the shot\n\
+  --bake-material NAME  With --bake, per-material file names (normal_<material>_<tile>.png)\n\
+  --bake-no-mirror-reuse  With --bake, turn mirrored-island bake reuse off\n\\n\
   --theme MODE      Editor theme: dark (default) or light (Primer tokens)\n\
   --smoke-test      Open the windowed editor, hold the window for 6 seconds, then close (for CI)\n\
   --width N         Screenshot width (default 1440)\n\
@@ -632,6 +699,16 @@ fn main() -> ExitCode {
             exr_compression: args.exr_compression.clone(),
             exr_tiles: args.exr_tiles,
             tile_res: args.tile_res.clone(),
+            turntable_lossy: args.turntable_lossy,
+            webp_quality: args.webp_quality,
+            uv_merge_a: args.uv_merge_a,
+            uv_merge_b: args.uv_merge_b,
+            uv_no_auto_resolve: args.uv_no_auto_resolve,
+            uv_strong_pack: args.uv_strong_pack,
+            uv_pack_tiles: args.uv_pack_tiles,
+            bake_material: args.bake_material.clone(),
+            bake_no_mirror_reuse: args.bake_no_mirror_reuse,
+            uv_pack_run: args.uv_pack_run,
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,

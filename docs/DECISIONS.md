@@ -926,3 +926,67 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** `gouge_core::webp::encode_webp_anim` keeps the pure-Rust VP8L container and adds LZ77 backward references with lazy matching, a 256-entry hash colour cache, and the subtract-green and spatial predictor transforms on 16 x 16 tiles (the cheapest transform is chosen per tile by estimating encoded cost). No lossy VP8 path is added. Tests decode frames with Pillow and compare pixels exactly.
 
 **Consequences.** Measured WebP is 2.50x to 2.89x GIF at equal frames (12-frame 256 px spin 2.62x, per-frame GIF palette 2.50x, orbit 2.74x, 24-frame 512 px spin 2.89x), under the 3x target, but still larger than GIF and slower to encode than the v1.8 encoder.
+
+## D-117: Lossy WebP is a pure-Rust intra-only VP8 encoder; lossless stays the default
+
+**Context.** v1.9.0 WebP is lossless VP8L and still 2.50x to 2.89x GIF at equal frames. A lossy path should bring animated exports below GIF without adding a C dependency or changing existing defaults.
+
+**Decision.** `crates/gouge-core/src/vp8.rs` implements a from-scratch intra-only VP8 keyframe encoder: 16 x 16 intra DC/V/H/TM luma blocks (no B_PRED), 8 x 8 chroma DC/V/H/TM, default libvpx coefficient probabilities and no loop filter or inter-frame prediction. `webp.rs` writes animated lossy WebP (VP8 chunks with per-frame duration) through `encode_webp_anim_lossy(width, height, frames, delay_ms, quality)` with `WEBP_QUALITY_MIN = 50`, `WEBP_QUALITY_MAX = 95`, `WebpPreset { Small 50, Web 75, Quality 90 }`, `webp_preset(&str)`. Lossless `encode_webp_anim` stays the default for every existing flag; lossy output is opt-in (`--webp-lossy`, `--webp-preset`, `--webp-quality`, `webp_lossy` in batch/MCP/editor) and `--webp-report` / `webp_report` encodes GIF, lossless and the three lossy presets in one run.
+
+**Consequences.** Lossy is the first format under GIF here (12-frame 256 px spin q75 39,538 B against GIF 123,641 B and lossless 323,690 B; q50 19,976 B, q90 67,316 B). Because it is intra-only without B_PRED, loop filter or inter-frame prediction it is larger than libvpx at equal quality; quality was checked by Pillow decode and MAE against the rendered frames, not by a PSNR/SSIM sweep.
+
+## D-118: UV distortion is measured per island and in total, angle and area separately
+
+**Context.** v1.9.0 merges and stitches charts but never reports or lowers their distortion, so a merged chart can silently become worse.
+
+**Decision.** `gouge_mesh::measure_uv_distortion(mesh, uv) -> UvDistortionReport` reports `IslandDistortion { island, triangles, angle_mean, angle_max, area_mean, area_max }` plus totals (`total_angle_mean`, `total_angle_max`, `total_area_mean`, `total_area_max`, `uv_area`, `world_area`). Angle and area are reported separately and never combined into one hidden score for reporting; `gouge uv-resolve`, `uv_info.distortion` (MCP) and the editor panel expose the same fields.
+
+**Consequences.** Users can see which island got worse and by how much; the 448-island limit and the existing island list stay intact.
+
+## D-119: Re-solve runs automatically after merge and stitch, accepts only a better combined island score, and keeps old signatures
+
+**Context.** Auto re-solve must help without breaking callers or leaving layouts worse than the raw merge/stitch.
+
+**Decision.** `resolve_uv_island(mesh, uv, island)` re-flattens the island with LSCM (64 iterations), fits the solved chart back onto the old UVs with an orientation-preserving similarity (Procrustes) and translates it minimally to fit the 10 x 10 grid. `merge_islands_resolved(mesh, uv, a, b, auto_resolve)` and `stitch_edges_resolved(mesh, uv, edge_a, edge_b, auto_resolve)` return `(IslandMergeResult, Option<ResolveStats>)` and run the solve by default in CLI, batch, MCP and the editor. A solve is accepted only when the island's combined angle + area distortion does not get worse (`angle_after + area_after <= angle_before + area_before + 1e-4`); on failure or a worse result the merged/stitched UVs are restored and `None` is reported. Closed or non-disk charts, where LSCM has no valid flattening, skip the solve. The v1.9.0 `merge_islands` and `stitch_edges` signatures are unchanged; `--no-resolve` / `auto_resolve: false` keeps the raw layout; the 448 limit stays.
+
+**Consequences.** On the res-24 head, merge 3+6 improves island 3 (angle 0.0177 -> 0.0174, area 0.0318 -> 0.0299); stitch 0:0 + 29:0 improves the combined island score (0.2074 -> 0.1552) while the island angle rises 0.0194 -> 0.0620 as area falls 0.1880 -> 0.0932. The combined acceptance rule is documented plainly; the editor Revert button restores the pre-merge/stitch layout as one undo step.
+
+## D-120: The strong packer is a separate function with a cost on fill, distortion and seams
+
+**Context.** v1.9.0 cross-tile packing is one shelf pass over the used tile rectangle (fill 0.4535 on the res-48 head). The stronger packer must not change shelf packing or break existing option literals.
+
+**Decision.** New `gouge_mesh::strong_pack_uv(mesh, uv, &StrongPackOptions { margin_px, rotate_to_fit, tile_count (0, 2, 4 or 8), weights: PackCostWeights { fill 1.0, distortion 0.5, seam 0.25 } })` packs with MaxRects over five island orderings, a binary-searched uniform scale and target tile layouts (2 = 2 x 1, 4 = 2 x 2, 8 = 4 x 2), picks the lowest cost, and attaches `PackCost { fill_ratio, distortion, seam_length, seam_ratio, total, weight_fill, weight_distortion, weight_seam }` to `UvPackStats.cost`. Distortion is `0.5 * (total angle mean + total area mean)`; seam length is island boundary length on the outer tile border or crossing internal tile borders. `UvPackOptions` is unchanged, the v1.9.0 shelf `repack_uv` stays the default with `cost: None`, and `tiles = 0` keeps the tiles the layout already uses.
+
+**Consequences.** Strong fill on the res-48 head is 0.6283 / 0.6275 / 0.6308 for 2 / 4 / 8 tiles against shelf 0.4921 per-tile and 0.4535 cross-tile, at 103.8 to 111.2 ms against 33.5 to 36.8 ms. The seam weight is small at 2 px margins on this mesh, so fill and distortion dominate; that is stated in the docs.
+
+## D-121: Mirrored-island bake reuse is pair-based, same-tile, UV-bake only and on by default
+
+**Context.** Symmetric meshes with mirrored UV islands bake the same texels twice.
+
+**Decision.** `detect_mirror_pairs(mesh, uv)` matches island pairs with equal triangle counts whose 3D vertices mirror across X, Y or Z and whose UVs mirror across U or V (`u_a + u_b = const` with equal v, or `v_a + v_b = const` with equal u) in the same single tile, and returns `MirrorPair { source_island, target_island, axis, uv_flip, triangles, same_tile, tri_map }`. `UvBakeOptions.mirror_reuse` defaults to true. The source island is shaded normally; target texels sample the source buffer bilinearly at the mirrored barycentric point. Tangent-space normals flip X for a U mirror and Y for a V mirror; object-space normals flip the mirrored world axis; other maps are copied. `UvBakeResult.mirror` reports `MirrorReuseStats { enabled, pairs, reused_islands, reused_triangles, reused_texels, pair_info }`. Cage bakes report empty stats and `--no-mirror-reuse` / `mirror_reuse: false` restores the direct bake.
+
+**Consequences.** On the mirrored two-island example at 256 px normal + AO, bake time drops from 97.49 ms to 56.33 ms (-42.22%) for 11,704 reused texels, with interior MAE 0.00274 on the normal map and 0.00557 on AO (0..1 units). Only exact mirrored pairs in one tile qualify; auto-unwrapped demo shapes usually have none.
+
+## D-122: Per-material bake names are opt-in and always carry the UDIM suffix
+
+**Context.** Pipelines want `normal_steel_plate_1001.png` style names, while v1.9.0 names must not change for users who do not ask for it.
+
+**Decision.** `gouge_core::bake::material_slug(name)` lowercases, keeps ASCII letters, digits and `-`, collapses other character runs to `_`, trims trailing `_` and falls back to `material`. `UvBakeOptions.material` and `CageBakeOptions.material` (`Option<String>`) switch naming to `{map}_{slug}_{udim}.{ext}`; a single-tile layout still gets `_1001` so the name has both material and tile fields, PNG16 is `{map}_{slug}_{udim}_16.png` and EXR `{map}_{slug}_{udim}.exr`. `None` keeps the v1.9.0 names (`normal.png`, `normal_1001.png`). Exposed as `bake --material`, batch `material` / `material_name`, MCP `bake_maps.material` and the editor Material names toggle and field.
+
+**Consequences.** Maps are byte-identical with and without the flag; only names change. Non-ASCII material names collapse to `material` (or their surviving digits and hyphens).
+
+## D-123: `.gouge` stays format version 12 in v1.10.0
+
+**Context.** v1.10.0 adds re-solve UV edits, bake reuse and material names. None of them needs new persisted state: a re-solve writes ordinary island UVs into the existing v12 UV layout, and mirror reuse and material naming are bake options.
+
+**Decision.** `FORMAT_VERSION` stays 12 and the header and payload are unchanged. No new fields are added to the saved file.
+
+**Consequences.** v1.9.0 and v1.10.0 read and write the same format; older builds that reject v12 still reject files saved by v1.10.0; no migration or version bump is needed and the format documentation in SPEC.md is unchanged apart from notes that v1.10.0 adds no fields.
+
+## D-124: Release defaults and the unverified list stay explicit
+
+**Context.** v1.10.0 adds opt-in behaviour (lossy WebP, strong packer, material names) next to changed defaults (auto re-solve after merge/stitch, mirror reuse on).
+
+**Decision.** Lossless WebP remains the default for existing flags; the v1.9.0 shelf packer remains the default; material naming stays opt-in; auto re-solve is on by default with `--no-resolve` / `auto_resolve: false` control and rollback; mirror reuse is on by default with `--no-mirror-reuse` / `mirror_reuse: false`. Every measured number comes from `scripts/bench-v110.sh` on the named VM with release binaries and 3 runs (median); the docs state what was not verified: live windowed interaction, native file dialogs on a real desktop, hardware GPU timings and the macOS/Windows binaries on real machines.
+
+**Consequences.** No existing script changes behaviour except that `uv-merge` and `uv-stitch` may re-solve their merged chart when that improves the combined island score and report the numbers; callers that need the exact v1.9.0 layout pass `--no-resolve`.

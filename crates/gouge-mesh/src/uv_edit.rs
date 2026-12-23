@@ -8,7 +8,7 @@
 //! its primary `tile` (lowest tile index) and every tile it touches in `tiles`; the
 //! triangle-to-island map lives in `UvLayout::tri_island`.
 
-use crate::uv::best_bbox_rotation;
+use crate::uv::{best_bbox_rotation, reflatten_triangles, tri_distortion};
 use crate::Mesh;
 use glam::{Vec2, Vec3};
 use gouge_core::uv::{udim_cell, MAX_PADDING, MAX_UDIM_TILES, UDIM_GRID};
@@ -88,6 +88,9 @@ pub struct UvPackStats {
     pub rotate_to_fit: bool,
     /// True when the pack ran across the whole used tile grid (v1.9.0).
     pub cross_tile: bool,
+    /// Cost of the packing when the strong cost-based packer ran (v1.10.0); `None` for the
+    /// v1.9.0 shelf packer.
+    pub cost: Option<crate::pack::PackCost>,
 }
 
 /// A picked mesh edge for a seam.
@@ -225,7 +228,7 @@ pub fn island_triangles(uv: &UvLayout, island: usize) -> Vec<usize> {
         .collect()
 }
 
-fn recompute_coverage(uv: &mut UvLayout) {
+pub(crate) fn recompute_coverage(uv: &mut UvLayout) {
     let tiles = uv.tiles_used();
     if tiles.is_empty() {
         uv.coverage = 0.0;
@@ -265,7 +268,7 @@ fn bbox_tiles(lo: Vec2, hi: Vec2) -> Vec<u32> {
 
 /// Recompute the measurements of one island (bbox, UV area, texel density, tiles) from the
 /// global UVs of its triangles.
-fn refresh_island(uv: &mut UvLayout, island: usize) {
+pub(crate) fn refresh_island(uv: &mut UvLayout, island: usize) {
     if island >= uv.islands.len() || uv.tri_island.len() != uv.triangles {
         return;
     }
@@ -523,6 +526,7 @@ pub fn repack_uv(
         atlas_size: uv.atlas_size,
         rotate_to_fit: opts.rotate_to_fit,
         cross_tile: opts.cross_tile,
+        cost: None,
     })
 }
 
@@ -862,16 +866,17 @@ pub fn stitch_edges(
     }
     // Merge island B into island A and compact the island list.
     let ib_u = ib as u32;
-    let ia_u = ia as u32;
+    // Island B's triangles join the merged island, whose index shifts down when B was below A.
+    let merged = if ib < ia { ia - 1 } else { ia };
+    let merged_u = merged as u32;
     for t in uv.tri_island.iter_mut() {
         if *t == ib_u {
-            *t = ia_u;
+            *t = merged_u;
         } else if *t > ib_u {
             *t -= 1;
         }
     }
     uv.islands.remove(ib);
-    let merged = if ib < ia { ia - 1 } else { ia };
     for (i, isl) in uv.islands.iter_mut().enumerate() {
         isl.index = i;
     }
@@ -1068,4 +1073,414 @@ pub fn pick_seam_edge_in_view(mesh: &Mesh, view: &str, u: f32, v: f32) -> Option
     let span = ((Vec3::from_array(hi) - Vec3::from_array(lo)).length() * 2.0).max(1e-3);
     let origin = centre + right * ((u - 0.5) * span) + up * ((0.5 - v) * span) + to_cam * span;
     pick_seam_edge(mesh, origin.to_array(), (-to_cam).to_array())
+}
+
+// ---------------------------------------------------------------------------------------
+// v1.10.0: distortion measurement and chart re-solve
+// ---------------------------------------------------------------------------------------
+
+/// Angle and area distortion of one UV island (v1.10.0).
+///
+/// * `angle_mean` / `angle_max`: per-triangle quasi-conformal distortion `s1 / s2 - 1` from
+///   the singular values of the 3D to UV map, averaged weighted by world area, and its
+///   maximum over the island's triangles.
+/// * `area_mean` / `area_max`: per-triangle area distortion `|r / r_island - 1|` where `r` is
+///   the texel-density ratio `UV area / world area` of the triangle and `r_island` the
+///   island's own ratio, averaged by world area and its maximum. 0 means every triangle of
+///   the island has the same texel density.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IslandDistortion {
+    pub island: usize,
+    pub triangles: usize,
+    pub angle_mean: f32,
+    pub angle_max: f32,
+    pub area_mean: f32,
+    pub area_max: f32,
+}
+
+/// Distortion of a whole UV layout (v1.10.0): one entry per island plus totals. Totals are
+/// world-area weighted means and maximums over all triangles; the total area distortion is
+/// measured against the layout-wide texel-density ratio, so islands with different density
+/// add to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UvDistortionReport {
+    pub islands: Vec<IslandDistortion>,
+    pub total_angle_mean: f32,
+    pub total_angle_max: f32,
+    pub total_area_mean: f32,
+    pub total_area_max: f32,
+    /// Sum of the island world areas.
+    pub world_area: f32,
+    /// Sum of the island UV areas (tile units squared).
+    pub uv_area: f32,
+}
+
+fn triangle_world_uv_area(mesh: &Mesh, uv: &UvLayout, t: usize) -> (f32, f32) {
+    let i0 = mesh.indices[t * 3] as usize;
+    let i1 = mesh.indices[t * 3 + 1] as usize;
+    let i2 = mesh.indices[t * 3 + 2] as usize;
+    let p = [
+        Vec3::from_array(mesh.positions[i0]),
+        Vec3::from_array(mesh.positions[i1]),
+        Vec3::from_array(mesh.positions[i2]),
+    ];
+    let wa = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).length();
+    let a = Vec2::from_array(uv.uvs[t * 3]);
+    let b = Vec2::from_array(uv.uvs[t * 3 + 1]);
+    let c = Vec2::from_array(uv.uvs[t * 3 + 2]);
+    let ua = 0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs();
+    (wa, ua)
+}
+
+/// Measure angle and area distortion of every island and of the whole layout (v1.10.0).
+/// `uv` must match `mesh` (same vertex and triangle counts) and have a valid triangle-to-
+/// island map; otherwise the report is empty.
+pub fn measure_uv_distortion(mesh: &Mesh, uv: &UvLayout) -> UvDistortionReport {
+    let empty = UvDistortionReport {
+        islands: Vec::new(),
+        total_angle_mean: 0.0,
+        total_angle_max: 0.0,
+        total_area_mean: 0.0,
+        total_area_max: 0.0,
+        world_area: 0.0,
+        uv_area: 0.0,
+    };
+    if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) || !tri_island_valid(uv) {
+        return empty;
+    }
+    let ntri = mesh.triangle_count();
+    let mut wa = vec![0.0f32; ntri];
+    let mut ua = vec![0.0f32; ntri];
+    let mut ang = vec![0.0f32; ntri];
+    for t in 0..ntri {
+        let (w, u) = triangle_world_uv_area(mesh, uv, t);
+        wa[t] = w;
+        ua[t] = u;
+        let p = [
+            Vec3::from_array(mesh.positions[mesh.indices[t * 3] as usize]),
+            Vec3::from_array(mesh.positions[mesh.indices[t * 3 + 1] as usize]),
+            Vec3::from_array(mesh.positions[mesh.indices[t * 3 + 2] as usize]),
+        ];
+        let uvv = [
+            Vec2::from_array(uv.uvs[t * 3]),
+            Vec2::from_array(uv.uvs[t * 3 + 1]),
+            Vec2::from_array(uv.uvs[t * 3 + 2]),
+        ];
+        ang[t] = tri_distortion(p, uvv).clamp(0.0, 1.0e6);
+    }
+    let total_wa: f64 = wa.iter().map(|&v| v as f64).sum();
+    let total_ua: f64 = ua.iter().map(|&v| v as f64).sum();
+    let global_ratio = if total_wa > 1e-30 {
+        total_ua / total_wa
+    } else {
+        0.0
+    };
+    let mut islands = Vec::with_capacity(uv.islands.len());
+    for isl in 0..uv.islands.len() {
+        let tris = island_triangles(uv, isl);
+        let mut iw = 0.0f64;
+        let mut iu = 0.0f64;
+        for &t in &tris {
+            iw += wa[t] as f64;
+            iu += ua[t] as f64;
+        }
+        let iratio = if iw > 1e-30 { iu / iw } else { 0.0 };
+        let mut am = 0.0f64;
+        let mut amax = 0.0f32;
+        let mut dm = 0.0f64;
+        let mut dmax = 0.0f32;
+        for &t in &tris {
+            let w = wa[t] as f64;
+            am += ang[t] as f64 * w;
+            amax = amax.max(ang[t]);
+            let da = if iratio > 1e-30 && wa[t] > 1e-12 {
+                ((ua[t] as f64 / wa[t] as f64) / iratio - 1.0).abs() as f32
+            } else {
+                0.0
+            };
+            dm += da as f64 * w;
+            dmax = dmax.max(da);
+        }
+        islands.push(IslandDistortion {
+            island: isl,
+            triangles: tris.len(),
+            angle_mean: if iw > 1e-30 { (am / iw) as f32 } else { 0.0 },
+            angle_max: amax,
+            area_mean: if iw > 1e-30 { (dm / iw) as f32 } else { 0.0 },
+            area_max: dmax,
+        });
+    }
+    let mut tam = 0.0f64;
+    let mut tamax = 0.0f32;
+    let mut tdm = 0.0f64;
+    let mut tdmax = 0.0f32;
+    for t in 0..ntri {
+        let w = wa[t] as f64;
+        tam += ang[t] as f64 * w;
+        tamax = tamax.max(ang[t]);
+        let da = if global_ratio > 1e-30 && wa[t] > 1e-12 {
+            ((ua[t] as f64 / wa[t] as f64) / global_ratio - 1.0).abs() as f32
+        } else {
+            0.0
+        };
+        tdm += da as f64 * w;
+        tdmax = tdmax.max(da);
+    }
+    UvDistortionReport {
+        islands,
+        total_angle_mean: if total_wa > 1e-30 {
+            (tam / total_wa) as f32
+        } else {
+            0.0
+        },
+        total_angle_max: tamax,
+        total_area_mean: if total_wa > 1e-30 {
+            (tdm / total_wa) as f32
+        } else {
+            0.0
+        },
+        total_area_max: tdmax,
+        world_area: total_wa as f32,
+        uv_area: total_ua as f32,
+    }
+}
+
+/// Result of re-solving one UV island with LSCM (v1.10.0). Before/after numbers are the
+/// island's own angle and area distortion plus the layout totals; the transform is the
+/// similarity (rotation and uniform scale) fitted to the old island so texel density and
+/// placement stay close to the old chart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolveStats {
+    pub island: usize,
+    pub triangles: usize,
+    pub angle_before: f32,
+    pub angle_after: f32,
+    pub area_before: f32,
+    pub area_after: f32,
+    pub total_angle_before: f32,
+    pub total_angle_after: f32,
+    pub total_area_before: f32,
+    pub total_area_after: f32,
+    pub uv_scale: f32,
+    pub uv_rotation_deg: f32,
+    /// True when the solver result was kept (it can fail and leave the layout unchanged).
+    pub solved: bool,
+}
+
+/// Re-solve one UV island (v1.10.0) with the unwrapper's LSCM solver: the island's
+/// triangles are flattened again in world units, a similarity transform (rotation, uniform
+/// scale, translation; no reflection) is fitted to the old island UVs and the new UVs are
+/// written back when they stay inside the 10 x 10 tile grid. Bounds, tiles, texel density
+/// and coverage are refreshed. Returns before/after distortion numbers; on solver failure
+/// returns `Err` and leaves the layout unchanged. Undo is the caller's job (one entry via
+/// `replace_active_uv_layout` in the editor).
+pub fn resolve_uv_island(
+    mesh: &Mesh,
+    uv: &mut UvLayout,
+    island: usize,
+) -> Result<ResolveStats, String> {
+    if island >= uv.islands.len() {
+        return Err(format!(
+            "UV island index out of range (the layout has {} island(s))",
+            uv.islands.len()
+        ));
+    }
+    if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) || !tri_island_valid(uv) {
+        return Err(
+            "the UV layout has no valid triangle-to-island map: unwrap or repack first".to_owned(),
+        );
+    }
+    let before = measure_uv_distortion(mesh, uv);
+    let bi = &before.islands[island];
+    let tris = island_triangles(uv, island);
+    let n = tris.len();
+    if n == 0 {
+        return Err(format!("UV island {island} has no triangles"));
+    }
+    let mut old = Vec::with_capacity(n * 3);
+    let mut oc = Vec2::ZERO;
+    for &t in &tris {
+        for k in 0..3 {
+            let p = Vec2::from_array(uv.uvs[t * 3 + k]);
+            old.push(p);
+            oc += p;
+        }
+    }
+    let count = (n * 3) as f32;
+    oc /= count;
+    let Some(flat) = reflatten_triangles(mesh, &tris) else {
+        return Err(format!(
+            "cannot re-solve UV island {island}: the LSCM solver cannot flatten this chart (closed or degenerate chart)"
+        ));
+    };
+    if flat.len() != count as usize {
+        return Err(format!(
+            "cannot re-solve UV island {island}: solver returned no UVs"
+        ));
+    }
+    // Similarity (Procrustes, orientation preserving) from the solver chart to the old UVs.
+    let mut fc = Vec2::ZERO;
+    for p in &flat {
+        fc += Vec2::from_array(*p);
+    }
+    fc /= count;
+    let (mut a, mut b, mut norm) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..flat.len() {
+        let f = Vec2::from_array(flat[i]) - fc;
+        let o = old[i] - oc;
+        a += f.x as f64 * o.x as f64 + f.y as f64 * o.y as f64;
+        b += f.x as f64 * o.y as f64 - f.y as f64 * o.x as f64;
+        norm += f.x as f64 * f.x as f64 + f.y as f64 * f.y as f64;
+    }
+    let (scale, rot) = if norm > 1e-24 {
+        let det = (a * a + b * b).sqrt();
+        if det <= 1e-30 {
+            return Err(format!(
+                "cannot re-solve UV island {island}: degenerate chart transform"
+            ));
+        }
+        ((det / norm) as f32, b.atan2(a) as f32)
+    } else {
+        return Err(format!(
+            "cannot re-solve UV island {island}: solver chart has zero area"
+        ));
+    };
+    let (s, c) = rot.sin_cos();
+    let max_uv = UDIM_GRID as f32;
+    let mut placed: Vec<Vec2> = Vec::with_capacity(flat.len());
+    for &p in &flat {
+        let f = Vec2::from_array(p) - fc;
+        placed.push(oc + Vec2::new((f.x * c - f.y * s) * scale, (f.x * s + f.y * c) * scale));
+    }
+    // Keep the solved chart inside the tile grid: translate it by the smallest offset that
+    // fits; only fail when the chart itself is larger than the grid.
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for q in &placed {
+        min_x = min_x.min(q.x);
+        min_y = min_y.min(q.y);
+        max_x = max_x.max(q.x);
+        max_y = max_y.max(q.y);
+    }
+    if max_x - min_x > max_uv || max_y - min_y > max_uv {
+        return Err(format!(
+            "re-solving UV island {island} would leave the {UDIM_GRID} x {UDIM_GRID} tile grid"
+        ));
+    }
+    let shift_x = if min_x < 0.0 {
+        -min_x
+    } else if max_x > max_uv {
+        max_uv - max_x
+    } else {
+        0.0
+    };
+    let shift_y = if min_y < 0.0 {
+        -min_y
+    } else if max_y > max_uv {
+        max_uv - max_y
+    } else {
+        0.0
+    };
+    let next: Vec<[f32; 2]> = placed
+        .iter()
+        .map(|q| {
+            [
+                (q.x + shift_x).clamp(0.0, max_uv),
+                (q.y + shift_y).clamp(0.0, max_uv),
+            ]
+        })
+        .collect();
+    for (i, &t) in tris.iter().enumerate() {
+        for k in 0..3 {
+            uv.uvs[t * 3 + k] = next[i * 3 + k];
+        }
+    }
+    refresh_island(uv, island);
+    recompute_coverage(uv);
+    let after = measure_uv_distortion(mesh, uv);
+    let ai = &after.islands[island];
+    Ok(ResolveStats {
+        island,
+        triangles: n,
+        angle_before: bi.angle_mean,
+        angle_after: ai.angle_mean,
+        area_before: bi.area_mean,
+        area_after: ai.area_mean,
+        total_angle_before: before.total_angle_mean,
+        total_angle_after: after.total_angle_mean,
+        total_area_before: before.total_area_mean,
+        total_area_after: after.total_area_mean,
+        uv_scale: scale,
+        uv_rotation_deg: rot.to_degrees(),
+        solved: true,
+    })
+}
+
+/// Stitch two picked edges and then (when `auto_resolve` is true) re-solve the merged chart
+/// with LSCM (v1.10.0). Returns the stitch result and the resolve numbers (`None` when the
+/// solve failed; the stitch itself is kept either way, and the reason is in the error
+/// string of the `Err` variant only when the stitch failed).
+pub fn stitch_edges_resolved(
+    mesh: &Mesh,
+    uv: &mut UvLayout,
+    edge_a: (usize, usize),
+    edge_b: (usize, usize),
+    auto_resolve: bool,
+) -> Result<(IslandMergeResult, Option<ResolveStats>), String> {
+    let res = stitch_edges(mesh, uv, edge_a, edge_b)?;
+    let resolve = if auto_resolve {
+        auto_resolve_island(mesh, uv, res.island)
+    } else {
+        None
+    };
+    Ok((res, resolve))
+}
+
+/// Merge two islands that share a 3D mesh edge and then (when `auto_resolve` is true)
+/// re-solve the merged chart with LSCM (v1.10.0). See [`stitch_edges_resolved`].
+pub fn merge_islands_resolved(
+    mesh: &Mesh,
+    uv: &mut UvLayout,
+    a: usize,
+    b: usize,
+    auto_resolve: bool,
+) -> Result<(IslandMergeResult, Option<ResolveStats>), String> {
+    let res = merge_islands(mesh, uv, a, b)?;
+    let resolve = if auto_resolve {
+        auto_resolve_island(mesh, uv, res.island)
+    } else {
+        None
+    };
+    Ok((res, resolve))
+}
+
+/// Try to re-solve one island, but keep the merged/stitched layout when the solver cannot
+/// help: a solve that fails or makes the island's combined angle + area distortion worse is
+/// rolled back and `None` is returned.
+fn auto_resolve_island(mesh: &Mesh, uv: &mut UvLayout, island: usize) -> Option<ResolveStats> {
+    let tris = island_triangles(uv, island);
+    if tris.is_empty() {
+        return None;
+    }
+    let snapshot: Vec<[f32; 2]> = tris
+        .iter()
+        .flat_map(|&t| [uv.uvs[t * 3], uv.uvs[t * 3 + 1], uv.uvs[t * 3 + 2]])
+        .collect();
+    match resolve_uv_island(mesh, uv, island) {
+        Ok(stats)
+            if (stats.angle_after + stats.area_after)
+                <= (stats.angle_before + stats.area_before) + 1e-4 =>
+        {
+            Some(stats)
+        }
+        _ => {
+            for (i, &t) in tris.iter().enumerate() {
+                uv.uvs[t * 3] = snapshot[i * 3];
+                uv.uvs[t * 3 + 1] = snapshot[i * 3 + 1];
+                uv.uvs[t * 3 + 2] = snapshot[i * 3 + 2];
+            }
+            refresh_island(uv, island);
+            recompute_coverage(uv);
+            None
+        }
+    }
 }

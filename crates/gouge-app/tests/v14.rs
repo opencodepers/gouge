@@ -714,6 +714,7 @@ fn screenshot_smoke_with_surface_curve_dynamic_topology_and_preview() {
         exr_compression: None,
         exr_tiles: None,
         tile_res: Vec::new(),
+        ..Default::default()
     };
     screenshot::run(&opts).expect("screenshot with curve and preview");
     let png = std::fs::read(&out).expect("screenshot written");

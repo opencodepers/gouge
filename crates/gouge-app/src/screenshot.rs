@@ -156,6 +156,119 @@ pub struct ScreenshotOptions {
     pub exr_tiles: Option<u32>,
     /// Per-tile resolution overrides "UDIM:RES" (for example "1002:512").
     pub tile_res: Vec<String>,
+    /// v1.10: also write the lossy VP8 WebP next to the lossless one (`--turntable-lossy`).
+    pub turntable_lossy: bool,
+    /// v1.10: lossy WebP quality 50 to 95 (`--webp-quality`).
+    pub webp_quality: Option<u8>,
+    /// v1.10: merge islands A and B (with auto re-solve) before the screenshot.
+    pub uv_merge_a: Option<usize>,
+    /// v1.10: island B of the scripted merge.
+    pub uv_merge_b: Option<usize>,
+    /// v1.10: turn the auto re-solve after merge/stitch off (`--uv-no-auto-resolve`).
+    pub uv_no_auto_resolve: bool,
+    /// v1.10: use the strong cost-based packer (`--uv-strong-pack`).
+    pub uv_strong_pack: bool,
+    /// v1.10: strong packer tiles 1 / 2 / 4 / 8 (`--uv-pack-tiles`).
+    pub uv_pack_tiles: Option<u32>,
+    /// v1.10: per-material bake file names (`--bake-material NAME`).
+    pub bake_material: Option<String>,
+    /// v1.10: turn mirrored-island bake reuse off (`--bake-no-mirror-reuse`).
+    pub bake_no_mirror_reuse: bool,
+    /// v1.10: run Pack (with the selected Shelf/Strong packer and tiles) before the screenshot.
+    pub uv_pack_run: bool,
+}
+
+impl Default for ScreenshotOptions {
+    fn default() -> Self {
+        Self {
+            out: PathBuf::new(),
+            width: 1440,
+            height: 900,
+            open: None,
+            demo: None,
+            social_card: false,
+            view: None,
+            tab: None,
+            curve: false,
+            bake: None,
+            theme: "dark".to_owned(),
+            unwrap: false,
+            bake_space: "world".to_owned(),
+            bake_format: "png".to_owned(),
+            bake_maps: None,
+            bake_res: None,
+            preview: false,
+            cavity: None,
+            curvature: None,
+            surface_curve: None,
+            curve_closed: false,
+            dyn_topo: false,
+            dyn_min_radius: None,
+            export_mask: None,
+            import_mask: None,
+            deform: Vec::new(),
+            shell: None,
+            thickness_check: false,
+            thin_min: None,
+            mark_thin: false,
+            brush: None,
+            clip_mode: None,
+            no_shell_copy: false,
+            rays: None,
+            cone_deg: None,
+            cage_envelope: None,
+            cage_preview: false,
+            bake_select: false,
+            bake_wide: false,
+            lasso: None,
+            lasso_feather: None,
+            seams: None,
+            uv_new_set: false,
+            turntable: false,
+            uv_island: None,
+            uv_snap: None,
+            uv_pack_margin: None,
+            uv_no_pack_rotate: false,
+            uv_tile: None,
+            uv_pick_edge: false,
+            cage_mode: None,
+            bake_margin: None,
+            cage_rays: None,
+            cage_cone: None,
+            ao_cone: false,
+            ao_samples: None,
+            ao_cone_deg: None,
+            ao_denoise: None,
+            turntable_orbit: false,
+            turntable_end: None,
+            turntable_elevation: None,
+            turntable_radius: None,
+            gif_per_frame: false,
+            uv_island_b: None,
+            uv_cross_tile: false,
+            uv_stitch_pick: false,
+            margin_brush: None,
+            margin_value: None,
+            margin_radius: None,
+            margin_points: None,
+            cage_mesh_push: false,
+            cage_mesh_op: None,
+            ao_denoise_mode: None,
+            exr_compression: None,
+            exr_tiles: None,
+            tile_res: Vec::new(),
+            turntable_lossy: false,
+            webp_quality: None,
+            uv_merge_a: None,
+            uv_merge_b: None,
+            uv_no_auto_resolve: false,
+            uv_strong_pack: false,
+            uv_pack_tiles: None,
+            bake_material: None,
+            bake_no_mirror_reuse: false,
+            uv_pack_run: false,
+        }
+    }
 }
 
 /// Parse "x,y,z;x,y,z" into world points.
@@ -376,6 +489,31 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                 opts.uv_stitch_pick,
             )?;
         }
+        if opts.uv_no_auto_resolve || opts.uv_strong_pack || opts.uv_pack_tiles.is_some() {
+            let tiles = match opts.uv_pack_tiles.unwrap_or(1) {
+                1 => 0,
+                2 => 2,
+                4 => 4,
+                8 => 8,
+                other => return Err(format!("--uv-pack-tiles expects 1, 2, 4 or 8, got {other}")),
+            };
+            app.set_uv_v110_options(!opts.uv_no_auto_resolve, opts.uv_strong_pack, tiles)?;
+        }
+        if opts.uv_merge_a.is_some() || opts.uv_merge_b.is_some() {
+            app.set_uv_merge_pair(opts.uv_merge_a.unwrap_or(0), opts.uv_merge_b.unwrap_or(1))?;
+            if !app.do_merge_islands() {
+                return Err(format!(
+                    "merge before screenshot failed: {}",
+                    app.unwrap_status()
+                ));
+            }
+        }
+        if opts.uv_pack_run && !app.do_pack_uv() {
+            return Err(format!(
+                "pack before screenshot failed: {}",
+                app.unwrap_status()
+            ));
+        }
         if let Some(tool) = &opts.margin_brush {
             app.set_margin_brush(
                 tool,
@@ -509,6 +647,9 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                 ));
             }
         }
+        if opts.bake_material.is_some() || opts.bake_no_mirror_reuse {
+            app.set_bake_v110_options(opts.bake_material.as_deref(), !opts.bake_no_mirror_reuse);
+        }
         if let Some(dir) = &opts.bake {
             app.set_bake_dir(&dir.display().to_string());
             let res = opts.bake_res.unwrap_or(512);
@@ -593,6 +734,7 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                 },
             )?;
             app.set_turntable_options(4, "y", 128)?;
+            app.set_turntable_v110_options(opts.turntable_lossy, opts.webp_quality.unwrap_or(75))?;
             app.do_turntable();
             app.wait_for_turntable();
             if app.turntable_status().contains("failed") {

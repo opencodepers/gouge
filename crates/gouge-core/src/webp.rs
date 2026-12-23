@@ -806,6 +806,127 @@ fn encode_vp8l(width: u32, height: u32, frame: &[u8], alpha_used: bool) -> Vec<u
     bw.finish()
 }
 
+/// Quality range accepted by the lossy WebP path (presets and the quality slider).
+pub const WEBP_QUALITY_MIN: u8 = 50;
+/// Upper end of the lossy WebP quality range.
+pub const WEBP_QUALITY_MAX: u8 = 95;
+
+/// Named lossy WebP quality presets (v1.10.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebpPreset {
+    /// Small files: quality 50.
+    Small,
+    /// Balanced web export: quality 75.
+    Web,
+    /// Higher quality: quality 90.
+    Quality,
+}
+
+impl WebpPreset {
+    /// VP8 quality value of the preset (50, 75 or 90).
+    pub fn quality(self) -> u8 {
+        match self {
+            WebpPreset::Small => 50,
+            WebpPreset::Web => 75,
+            WebpPreset::Quality => 90,
+        }
+    }
+
+    /// Lower-case preset name (`small`, `web`, `quality`).
+    pub fn name(self) -> &'static str {
+        match self {
+            WebpPreset::Small => "small",
+            WebpPreset::Web => "web",
+            WebpPreset::Quality => "quality",
+        }
+    }
+}
+
+/// Parse a preset name (`small`, `web` or `quality`, case-insensitive).
+pub fn webp_preset(name: &str) -> Option<WebpPreset> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "small" => Some(WebpPreset::Small),
+        "web" => Some(WebpPreset::Web),
+        "quality" => Some(WebpPreset::Quality),
+        _ => None,
+    }
+}
+
+/// Encode an animated lossy WebP (v1.10.0): every frame is an independent VP8 keyframe
+/// (intra-only, quality 0..=100, the export range is 50..=95) inside a RIFF container with
+/// `VP8X` (animation flag), `ANIM` and one `ANMF` per frame. `frames` are RGB8
+/// (`width * height * 3` bytes each). The lossless `encode_webp_anim` stays the default
+/// export path; this function is the optional lossy path.
+pub fn encode_webp_anim_lossy(
+    width: u32,
+    height: u32,
+    frames: &[Vec<u8>],
+    delay_ms: u32,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    if frames.is_empty() {
+        return Err("WebP animation needs at least one frame".to_owned());
+    }
+    if frames.len() > 720 {
+        return Err(format!(
+            "WebP animation has {} frames (at most 720)",
+            frames.len()
+        ));
+    }
+    if delay_ms > 0xFF_FFFF {
+        return Err(format!(
+            "WebP frame delay {delay_ms} ms does not fit in 24 bits"
+        ));
+    }
+    if width == 0 || height == 0 {
+        return Err("WebP frame dimensions must be positive".to_owned());
+    }
+    let want = width as usize * height as usize * 3;
+    for (i, f) in frames.iter().enumerate() {
+        if f.len() != want {
+            return Err(format!(
+                "WebP frame {i} has {} bytes, expected {want} (RGB {width} x {height})",
+                f.len()
+            ));
+        }
+    }
+    let quality = quality.clamp(0, 100);
+    let mut body: Vec<u8> = Vec::new();
+    // VP8X: animation flag 0x02, no alpha, reserved 0, canvas size - 1.
+    let mut vp8x = [0u8; 10];
+    vp8x[0] = 0x02;
+    vp8x[4..7].copy_from_slice(&u24(width - 1));
+    vp8x[7..10].copy_from_slice(&u24(height - 1));
+    push_chunk(&mut body, b"VP8X", &vp8x);
+    // ANIM: background colour and loop count 0 (loop forever).
+    let mut anim = [0u8; 6];
+    anim[4..6].copy_from_slice(&0u16.to_le_bytes());
+    push_chunk(&mut body, b"ANIM", &anim);
+    for frame in frames {
+        let vp8 = crate::vp8::encode_vp8_keyframe(width, height, frame, quality)?;
+        let mut payload = Vec::with_capacity(16 + 8 + vp8.len() + 1);
+        payload.extend_from_slice(&u24(0)); // frame X
+        payload.extend_from_slice(&u24(0)); // frame Y
+        payload.extend_from_slice(&u24(width - 1));
+        payload.extend_from_slice(&u24(height - 1));
+        payload.extend_from_slice(&u24(delay_ms));
+        payload.push(0x02); // do not blend, no disposal
+        payload.extend_from_slice(b"VP8 ");
+        payload.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&vp8);
+        if vp8.len() % 2 == 1 {
+            payload.push(0);
+        }
+        push_chunk(&mut body, b"ANMF", &payload);
+    }
+    let mut out = Vec::with_capacity(12 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
 fn u24(v: u32) -> [u8; 3] {
     [
         (v & 0xFF) as u8,

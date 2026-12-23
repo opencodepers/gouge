@@ -1071,6 +1071,79 @@ Showcase run (head res 32 painted, 24 frames around Y at 512 x 512, 12 fps): 898
 - **Turntable is a fixed-camera spin with a 256-colour GIF.** One global palette for all frames, delay in whole centiseconds (12 fps gives 8 cs), no video container.
 - **Not verified on this VM:** live windowed interaction (headless egui pointer frames and screenshots only), native file dialogs on a real desktop, hardware GPU timings and the macOS/Windows binaries. The Xvfb windowed smoke test runs in CI. All render numbers above are llvmpipe CPU/software numbers.
 
+## v1.10.0 numbers (2026-12-23)
+
+VM reported: Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X 8-Core Processor, 4 vCPUs visible, 15,988 MiB RAM, llvmpipe LLVM 20.1.2 (`llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`), 21 GB free disk. Release binaries, 3 runs per operation, medians below. Script: `scripts/bench-v110.sh all`; mirror reuse: `cargo run --release -p gouge-mesh --example bench_mirror`. All render numbers are software (llvmpipe) numbers.
+
+### Animated WebP: GIF, lossless WebP and lossy VP8 WebP at Small / Web / Quality in one run
+
+Sphere res 32 painted, 12 frames 256 px, global GIF palette, `turntable --webp-report --json` (one CLI call encodes GIF, the lossless WebP and all three lossy presets).
+
+| Run | Median CLI call | GIF | Lossless WebP | Lossy Small q50 | Lossy Web q75 | Lossy Quality q90 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Spin y, 12 frames 256 px | 577.55 ms | 123,641 B | 323,690 B (2.62x GIF) | 19,976 B (0.16x GIF, 0.06x lossless) | 39,538 B (0.32x GIF, 0.12x lossless) | 67,316 B (0.54x GIF, 0.21x lossless) |
+| Orbit 0 -> 360, elev 20, 12 frames 256 px | 520.26 ms | 125,588 B | 344,560 B (2.74x GIF) | 19,234 B (0.15x GIF) | 38,236 B (0.30x GIF) | 64,716 B (0.52x GIF) |
+
+`--webp-lossy --webp-preset web` writes `turntable.webp` (lossless, 323,690 B) and `turntable_lossy.webp` (39,538 B, q75) next to the GIF. Lossy WebP is smaller than GIF at every preset; lossless WebP is still 2.6x to 2.7x GIF and remains the default. Lossy is a from-scratch intra-only VP8 encoder (no B_PRED, no loop filter, no inter-frame prediction, default libvpx coefficient probabilities), so it is larger than libvpx would be at the same quality; it was validated by Pillow decode and MAE against the rendered frames (v1.9.0 test measurements at 64 x 48: MAE q50 8.41, q75 4.47, q90 2.76, q95 2.09 in 0..255 units), not by a PSNR/SSIM sweep.
+
+### UV distortion report and automatic re-solve after merge and stitch
+
+Head res 24, automatic unwrap: 39 islands (limit 448), 6,524 triangles, coverage 0.460. `uv-resolve` before edits: total angle 0.0304, total area 0.5422 (worst island angle 0.0490).
+
+| Operation | Median CLI call | Runs | Islands / triangles | Re-solve result |
+| --- | --- | --- | --- | --- |
+| `uv-merge` islands 3+6 (auto re-solve) | 14.01 ms | 14.01 / 13.90 / 16.82 | 39 -> 38 of limit 448, 29 triangles merged, mesh edge yes | island 3 angle 0.0177 -> 0.0174, area 0.0318 -> 0.0299; totals angle 0.0304 -> 0.0304, area 0.5421 -> 0.5421; scale 0.5202, rotation -20.75 deg |
+| `uv-stitch` edges 0:0 and 29:0 (auto re-solve) | 16.23 ms | 16.23 / 15.60 / 16.40 | 39 -> 38 of limit 448, 68 triangles merged | island 28 angle 0.0194 -> 0.0620, area 0.1880 -> 0.0932 (combined 0.2074 -> 0.1552, accepted); totals angle 0.0304 -> 0.0308, area 0.5418 -> 0.5549; scale 0.1524, rotation 132.61 deg |
+| `uv-merge` with `--no-resolve` | — | — | identical to v1.9.0 | `resolve: null`, UVs equal the v1.9.0 merge layout |
+
+The acceptance rule is the island's combined angle + area distortion (`angle_after + area_after <= angle_before + area_before + 1e-4`): on the stitch the angle rose while the area fell more, so the solver was kept. Closed or non-disk merged charts skip the solve, and many merges on the auto-unwrapped head keep the merged layout and report no re-solve.
+
+### Strong cross-tile packer against the v1.9.0 shelf packer
+
+Head res 48 (33 islands, 26,228 triangles), layout on tiles 1001 + 1002, margin 2 px, same mesh and starting layout for every run.
+
+| Packer | Median CLI call | Runs | Fill ratio | Distortion | Seam length / ratio | Total cost | Tiles |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| v1.9.0 shelf, per-tile | 36.81 ms | 39.48 / 36.81 / 32.68 | 0.4921 | — | — | — | 1001, 1002 |
+| v1.9.0 shelf, cross-tile | 33.48 ms | 33.48 / 31.61 / 37.28 | 0.4535 | — | — | — | 1001, 1002 |
+| v1.10.0 strong, tiles = 2 | 103.82 ms | 102.97 / 103.82 / 112.46 | 0.6283 | 0.1591 | 0.138 / 0.0064 | 0.4528 | 1001, 1002 |
+| v1.10.0 strong, tiles = 4 | 104.57 ms | 117.12 / 104.57 / 102.16 | 0.6275 | 0.1591 | 0.460 / 0.0151 | 0.4558 | 1001, 1002, 1011, 1012 |
+| v1.10.0 strong, tiles = 8 | 111.15 ms | 109.55 / 137.43 / 111.15 | 0.6308 | 0.1591 | 0.644 / 0.0149 | 0.4525 | 1001-1004, 1011-1014 |
+
+Weights: fill 1.0, distortion 0.5, seam 0.25; distortion = `0.5 * (total angle mean + total area mean)`; seam length = boundary length on the outer tile border or crossing internal tile borders. Strong packing lifts fill from 0.4921 to 0.6283 on the same mesh (+27.7% against shelf per-tile; +38.5% against shelf cross-tile) at about 2.8x to 3.3x the CLI time. The seam term is small at these margins; fill and distortion decide the layout, and strong packing spends 4 or 8 tiles (with slightly different fill) when asked for them.
+
+### Mirrored-island bake reuse
+
+`cargo run --release -p gouge-mesh --example bench_mirror`: two-island mirrored pair (one quad mirrored across X and in U, non-overlapping UVs), 256 x 256 px, normal + AO maps, 3 runs each, medians.
+
+| Mode | Median bake | Runs | Reused texels | Normal MAE (0..1) | AO MAE (0..1) |
+| --- | --- | --- | --- | --- | --- |
+| Direct (mirror reuse off) | 97.49 ms | — | 0 | — | — |
+| Reuse (default) | 56.33 ms | — | 11,704 (1 pair, islands [1], 2 triangles) | 0.00274 (0.70 / 255 per channel) | 0.00557 (1.42 / 255) |
+
+Saved 41.16 ms (42.22%) on this pair; quality loss is bilinear resampling error measured on island interior texels. In the showcase head scene at 512 px, `detect_mirror_pairs` found one real mirrored pair (island 37). Auto-unwrapped demo shapes (sphere, head, cube) usually have no exact UV-mirror pairs, so the editor row reads `0 pair` unless the UV layout actually mirrors.
+
+### Per-material bake output naming
+
+Head res 48, UV-space 128 px, normal + AO, two tiles.
+
+| Run | Median CLI call | Runs | Files (bytes) |
+| --- | --- | --- | --- |
+| Default (v1.9.0 names) | 138.80 ms | 139.73 / 136.91 / 138.80 | `normal_1001.png` 9,248 B, `normal_1002.png` 2,677 B, `ao_1001.png` 4,002 B, `ao_1002.png` 1,565 B |
+| `--material "Steel Plate"` | 152.17 ms | 138.64 / 152.17 / 176.46 | `normal_steel_plate_1001.png` 9,248 B, `normal_steel_plate_1002.png` 2,677 B, `ao_steel_plate_1001.png` 4,002 B, `ao_steel_plate_1002.png` 1,565 B |
+| `--no-mirror-reuse` | 147.65 ms | 136.28 / 147.65 / 156.30 | default names, same bytes; mirror pairs 0, reused texels 0 |
+
+The maps are byte-identical; only names change, and the time differences are within noise.
+
+### v1.10.0 limits relevant to these numbers
+
+- Lossy WebP is an intra-only VP8 keyframe encoder built from scratch: no B_PRED, no loop filter, no inter-frame prediction, default coefficient probabilities, no alpha. It is smaller than GIF at every preset on these runs (0.16x to 0.54x) but larger than libvpx at the same quality; it was validated by Pillow decode and MAE, not a PSNR/SSIM sweep against libvpx. Lossless remains the default.
+- Re-solve only handles disk charts with LSCM (closed charts skip), uses an orientation-preserving similarity fit and accepts on the island's combined angle + area distortion, so an individual island's angle can rise as measured on the stitch.
+- Strong packing is about 3x slower than shelf packing and the seam weight is small at 2 px margins; the v1.9.0 shelf packer stays the default.
+- Mirror reuse is pair-based, same-tile and UV-bake only; quality loss is the bilinear resampling MAE above.
+- Material slug keeps lowercase ASCII letters, digits and `-`; other character runs become `_`; single-tile names use `_1001`.
+- **Not verified on this VM:** live windowed interaction (headless egui pointer frames and screenshots only), native file dialogs on a real desktop, hardware GPU timings, and the macOS/Windows binaries on real machines.
+
 ## v1.9.0 numbers (2026-12-23)
 
 VM reported: Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X 8-Core Processor, 4 vCPUs visible, 15,988 MiB RAM, llvmpipe LLVM 20.1.2 (`llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu)`). Release binaries. Script: `scripts/bench-v19.sh`; every operation ran 3 times, medians below. All render numbers are software (llvmpipe) numbers.

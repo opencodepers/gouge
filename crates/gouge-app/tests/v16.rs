@@ -342,6 +342,7 @@ fn v16_screenshot_new_panels_both_themes() {
         exr_compression: None,
         exr_tiles: None,
         tile_res: Vec::new(),
+        ..Default::default()
     };
 
     // Sculpt tab with the clip-curve brush and its Cut row, both themes.

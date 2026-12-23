@@ -130,7 +130,7 @@ fn v19_mcp_schemas_and_tool_count() {
     let v: Value = serde_json::from_str(&out).unwrap();
     let tools = v["result"]["tools"].as_array().unwrap().clone();
     assert_eq!(tools.len(), 104, "tool count is 104");
-    assert_eq!(gouge_mcp::VERSION, "1.9.0");
+    assert_eq!(gouge_mcp::VERSION, "1.10.0");
     assert_eq!(gouge_mcp::tool_names().len(), 104);
     let def = |name: &str| {
         tools

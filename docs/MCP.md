@@ -28,7 +28,7 @@ On Windows use `gouge.exe`. If you run from source, build first (`cargo build --
 | Transport | stdio, newline-delimited JSON |
 | JSON-RPC | 2.0 |
 | Server name | `gouge` |
-| Server version | `1.8.0` |
+| Server version | `1.10.0` |
 | Default protocol version | `2025-03-26` |
 | Accepted requested versions | `2025-03-26`, `2024-11-05`; anything else gets the default |
 
@@ -37,7 +37,7 @@ Supported methods:
 - `initialize`: returns `protocolVersion`, `capabilities: {"tools": {"listChanged": false}}`, `serverInfo` and `instructions`.
 - `notifications/initialized` (and any `notifications/*` without an `id`): no response.
 - `ping`: returns `{}`.
-- `tools/list`: returns all 94 tool definitions with JSON Schema input schemas.
+- `tools/list`: returns all 104 tool definitions with JSON Schema input schemas.
 - `tools/call`: runs a tool. Tool failures are reported inside the result with `"isError": true`, not as JSON-RPC errors.
 
 JSON-RPC errors:
@@ -457,3 +457,14 @@ Protocol errors (parse error, unknown method, missing tool name) use the JSON-RP
 - `cage_info {}`: report `enabled` and `vertices` of the stored cage.
 - `bake_maps` updates: `cage_mode` adds `mesh`; `ao_samples` default 32; new `ao_preset` (`default|quality|high` = 32/64/128), `ao_denoise_mode` (`blur|bilateral`, default bilateral), `exr_compression` (`none|zip|zips`), `exr_tiles` (16..=4096) and `tile_res` (object/array/string of UDIM=RES) fields; cage bakes use the active subtool's painted margins and stored cage mesh and return `margin_source`, `painted_margins`, `cage_mesh_source`, `exr_compression`, `exr_tiles`, `tile_res`, `ao_samples`, `ao_denoise_mode` and per-tile `map_coverage`.
 - `pack_uv` gains `cross_tile` (default false); `uv_info` and `list_uv_islands` report `island_limit` (448), `island_limit_exceeded`, and per-island `tiles` and `spans_tiles`; `unwrap_uv` reports the same limit fields. MCP server version `1.9.0`.
+
+## v1.10.0 tools and parameters
+
+104 tools (same count as v1.9.0); v1.10.0 extends the parameters and results of six existing tools. Server version `1.10.0`.
+
+- `pack_uv {strong?, tiles?, weights?}`: `strong` (bool, default false) switches from the v1.9.0 shelf packer to `strong_pack_uv`; `tiles` is 0, 2, 4 or 8 (target tile layout for the strong packer; 0 = the tiles the layout already uses); `weights` is an object `{fill?, distortion?, seam?}` (defaults 1.0 / 0.5 / 0.25). Returns `packer` (`"shelf"` or `"strong"`), `strong`, `target_tiles` (for strong), `tiles`, `fill_ratio`, `cost` (null for shelf, or `{fill_ratio, distortion, seam_length, seam_ratio, total, weight_fill, weight_distortion, weight_seam}`) and `weights`.
+- `merge_uv_islands {island_a, island_b, auto_resolve?, no_resolve?}` and `stitch_uv_edges {edge_a, edge_b, auto_resolve?, no_resolve?}`: the automatic distortion re-solve runs by default (`auto_resolve` default true; `no_resolve: true` is an alias for `auto_resolve: false`). Returns the v1.9.0 fields plus `auto_resolve` and `resolve`: null, or `{island, triangles, angle_before, angle_after, area_before, area_after, total_angle_before, total_angle_after, total_area_before, total_area_after, uv_scale, uv_rotation_deg, solved}`. A solve is kept only when the island's combined angle + area distortion does not get worse; closed/non-disk charts skip it. The 448-island limit stays guarded.
+- `render_turntable {..., webp_lossy?, webp_quality?, webp_preset?, webp_report?}`: `webp_lossy` also writes `turntable_lossy.webp` next to the lossless `turntable.webp`; `webp_quality` is 50 to 95; `webp_preset` is `small` (50), `web` (75) or `quality` (90); `webp_report` encodes GIF, lossless WebP and lossy WebP at all three presets in one run (`turntable_lossy_{small,web,quality}.webp`). Returns `webp_lossy` (`{bytes, file, preset, quality, vs_gif, vs_lossless}` or null) and `webp_report` (`{gif_bytes, lossless_webp_bytes, presets[{preset, quality, bytes, file, vs_gif, vs_lossless}]}` or null). Lossless WebP remains the default.
+- `bake_maps {..., material?, mirror_reuse?}`: `material` (string) switches UV and cage file names to `{map}_{material}_{udim}.{ext}` (single-tile layouts use `_1001`; PNG16 `..._16.png`; EXR `.exr`; names are slugged with `material_slug`: lowercase ASCII letters, digits and `-`, other runs to `_`, fallback `material`). `mirror_reuse` (bool, default true) enables mirrored-island bake reuse on UV bakes: the source island is shaded once and the target samples it bilinearly at the mirrored barycentric point (tangent normals flip X for U / Y for V; object normals flip the mirrored world axis; other maps copied). UV results add `material`, `mirror_reuse` and `mirror { enabled, pairs, reused_islands, reused_triangles, reused_texels, pair_info }`; cage results add `material`. `--no-mirror-reuse` behaviour is `mirror_reuse: false`.
+- `uv_info`: adds `distortion` (per-island and total angle/area: `islands[{island, triangles, angle_mean, angle_max, area_mean, area_max}]`, `total_angle_mean`, `total_angle_max`, `total_area_mean`, `total_area_max`, `uv_area`, `world_area`; null when the layout does not match the mesh).
+

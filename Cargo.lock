@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "gouge-app"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "eframe",
  "egui",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "gouge-cli"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "clap",
  "glam",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "gouge-core"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "flate2",
  "glam",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "gouge-mcp"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "glam",
  "gouge-core",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "gouge-mesh"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "glam",
  "gouge-core",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "gouge-render"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "bytemuck",
  "glam",
