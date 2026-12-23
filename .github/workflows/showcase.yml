@@ -38,6 +38,8 @@ jobs:
         run: bash scripts/build-v17-showcase.sh
       - name: Render v1.8.0 showcase images
         run: bash scripts/build-v18-showcase.sh
+      - name: Render v1.9.0 showcase images
+        run: bash scripts/build-v19-showcase.sh
       - name: Commit fonts and showcase images
         run: |
           git config user.name "github-actions[bot]"
