@@ -726,3 +726,59 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** No new persisted document state is added. `.gouge` format version stays 9 and the payload is byte-for-byte unchanged.
 
 **Consequences.** v1.5.0 and v1.6.0 files are interchangeable; no migration code.
+
+## D-92: `.gouge` format version 10 adds selection blocks, UV sets, an active set and painted seams
+
+**Context.** v1.7.0 adds per-cell lasso selection, several UV sets per subtool, an active set that export and baking use, and manual seam segments. All of them must survive save and open, and old files must keep loading.
+
+**Decision.** `FORMAT_VERSION = 10`. Each `LevelHeader` gains `selection: Vec<[i32; 3]>`; the payload writes 729 `u8` selection weights per selection block in sorted block order after the colour blocks, like masks and groups. `SubToolHeader` gains `uv_sets: Vec<UvHeader>`, `active_uv_set: usize` and `seams: Vec<[[f32; 3]; 2]>`; the payload writes each set's quantised `u16` pairs in set order after the layer deltas. The old single `uv` field is still read for v7 to v9 files as one set 0 with active index 0. The reader accepts versions 1 to 10 and rewrites as 10; versions 1 to 9 get defaults (empty selection, one or no UV set, no seams). `active_uv_set` is clamped to the set count on load. `Entry::Uv { before, before_active, after, after_active }` and `Entry::Seams` make set edits and seam edits undoable.
+
+**Consequences.** Old files open and rewrite as v10 with no user action. v1.7.0 files cannot be opened by older Gouge builds (the version error names 1 to 10). A file without selection, seams or extra sets grows only by the new header fields (selection list empty, one set stored under `uv_sets` instead of `uv`). Deterministic output is unchanged.
+
+## D-93: Cage baking casts one ray along the low normal from a fixed envelope, with a BVH for high meshes
+
+**Context.** Normal maps from the field-resample bake only describe the active level's own smooth surface. Real sculpt users want detail from a higher level (or a separate high mesh) on a lower, UV-mapped mesh.
+
+**Decision.** `CageBakeOptions { resolution, map_res: [u32; 3], envelope (0..=2, default 0.05), normal, ao, curvature, format, ao_directions, ao_steps, ao_radius_voxels, curvature_radius_voxels, padding, select_only }` and `CAGE_MAP_NAMES = ["normal", "ao", "curvature"]`. `CageHigh::{Volume(&Volume), Mesh(&Mesh)}`. For every covered texel the ray starts at `p_low + n_low * envelope` along `-n_low` and stops after `envelope * 2 + high_diagonal`. A high level volume is sphere-traced and refined with one Newton step; a high mesh is intersected against a binary BVH and returns the first hit's geometric normal. The high normal is written in the low mesh's smoothed per-vertex tangent frame. AO and curvature are measured on the high field at the hit point; a high mesh refuses them with "a separate high mesh supports the normal map only". A missed ray leaves the texel uncovered. The field-resample bake stays as `space: "uv"`; the editor's Mode row labels the two **Field resample** and **Cage high-to-low**.
+
+**Consequences.** No edited cage mesh, no both-direction search, no normal smoothing across the high mesh; uncovered texels on deep cavities with a small envelope. Envelope, map selection and high-source range are validated up front. The cage bake shares the UV rasteriser, tangent code, padding and file writers with the UV bake, so the two modes produce the same file names and formats.
+
+## D-94: Smoothed vertex tangents keyed by vertex and UV position replace the per-triangle tangent frame
+
+**Context.** Tangent-space normal maps from v1.3.0 used the UV derivatives of each triangle, so curved surfaces showed facets in the normal map even when the mesh was smooth.
+
+**Decision.** `uvbake.rs::build_tris` accumulates per-triangle UV tangents and bitangents per `(vertex index, quantized uv)` key, weighted by triangle face length, and orthonormalises the accumulated tangent against the vertex normal. A vertex on a UV seam has one key per side, so tangents do not average across seams. `Tri` stores `t` and `bt` per corner. Tangent normals (UV and cage) interpolate the smoothed axes and bitangents across the triangle, remove the normal component against the surface normal and take the bitangent sign from the interpolated bitangent.
+
+**Consequences.** Normal maps on smooth curved surfaces are flat where the geometry is smooth and show only real detail and curvature deviation. Object-space normals are untouched. No new data is stored; the layout's UV coordinates drive the tangents as before.
+
+## D-95: Selection is a separate sparse weight grid; lasso is a planar polygon with a linear feather; selective bakes blend toward neutral
+
+**Context.** Selection was polygroups only. A soft, temporary selection should drive protection masks and selective bakes without overwriting the mask, and a lasso should work on the surface from a free 3D loop.
+
+**Decision.** `Volume.selection` is a sparse per-cell `u8` grid (0..255) parallel to masks and saved per level in format v10. `SelectMode::{Replace, Add, Subtract}`. `lasso_select(points, mode, feather)` fits a plane to the closed loop (centroid, Newell normal; at least three non-collinear points), projects cells into that plane and selects surface-band cells inside the polygon with the even-odd rule; `feather` ramps the weight linearly from the boundary inward over that many world units. Replace overwrites, add takes the maximum, subtract takes the minimum (clearing cells that reach zero). `select_all` fills the 8 x 8 x 8 surface-cube cells; `selection_to_mask` and `mask_to_selection` copy cell for cell over the same cube cells, so a round trip keeps the count. Selective bakes (`select_only` / `--select`) evaluate the map normally, then use the selection weight `w` at the sampled point: AO `1 - w * (1 - AO)`, cavity, curvature and cage curvature `0.5 + w * (map - 0.5)`. Normal, thickness and colour are not affected.
+
+**Consequences.** The selection and the mask stay independent and undoable. The lasso is a flat polygon: a loop around the whole model selects front and back. Feathers give soft transitions in selective bakes. With no selection a selective AO map is neutral 255 everywhere and curvature 128; selecting all reproduces the full bake. Selection is per level and not copied by remesh or split.
+
+## D-96: Painted seams are world-space segments on the subtool; seam-aware unwrap; several UV sets per subtool
+
+**Context.** Automatic dihedral-angle seams cannot cut a smooth surface where the user wants an island border, and one layout per subtool cannot serve both a lightmap and a tiling layout.
+
+**Decision.** `SubTool.seams: Vec<[[f32; 3]; 2]>` stores world-space segments; `seam_segments(mesh, points, radius)` picks mesh edges whose two endpoints both lie within `radius` of the polyline; `add_seams` snaps nothing itself (callers snap) and skips zero-length and duplicate segments. `unwrap_mesh_with_seams(mesh, opts, seams)` matches segments to mesh edges by quantised endpoints (1e-3, unordered pair) and adds them to the seam set before chart growth on top of the dihedral-angle seams. `SubTool.uv_sets: Vec<UvLayout>` plus `active_uv_set` replace the single layout; `uv_layout()` returns the active set and `uv_layout_at(i)` any set; `set_uv_layout`, `set_uv_layout_at`, `add_uv_set`, `activate_uv_set`, `remove_uv_set` and `clear_uv_layout` edit the list undoably. Export and baking default to the active set and accept an explicit set index. Seams draw as blue overlay lines through `SceneMesh.lines`.
+
+**Consequences.** Seams are saved in format v10 and cut islands on the next unwrap; automatic seams and topology cuts still apply, so painted seams add cuts rather than replacing the automatic ones. A painted stroke snaps to the nearest mesh edges within the radius. Older files with one `uv` read as one set. No hand island editing or UDIM; every set is tied to the mesh it was built for, and stale sets are refused by bake and export.
+
+## D-97: Turntable export renders rotated frames with the fixed camera and encodes one global-palette GIF in-house
+
+**Context.** v1.6.0 had no animation export; users asked for turntables from the CLI, batch and MCP and a row in the editor.
+
+**Decision.** `render_turntable_frames` rotates the extracted mesh around its bounds centre by `360 / frames` degrees per frame around `x`, `y` or `z` from `start_deg`, with the camera fixed and fitted to the mesh, and returns RGBA8 frames. `gouge_core::gif::encode_gif(width, height, frames, delay_cs)` builds one global 256-colour palette by median cut over the frames (sampled at most about 100,000 pixels), maps pixels to the nearest palette colour with a cache, and writes a looping GIF89a with LZW, the delay in centiseconds, disposal method 0x04 and a NETSCAPE2.0 loop block. CLI `turntable` (also batch step), MCP `render_turntable` and the editor's **Turntable** row use the same options and write `turntable_000.png` ... and `turntable.gif`.
+
+**Consequences.** No external GIF crate and no video encoder; the GIF is 256 colours with a single palette, so strong colour gradients can band and a long or large sequence costs one RGBA frame buffer per frame plus the encode pass. Rendering uses the open viewport renderer settings (material, view, floor, supersample); the editor runs it on a worker thread with its own headless renderer. Output is deterministic on the same software adapter.
+
+## D-98: Multi-scale AO and curvature are wider-radius passes of the same estimators, off by default
+
+**Context.** Single-radius AO and curvature miss large creases and read mostly fine detail; a second, wider scale was requested with its own files and parameters.
+
+**Decision.** `UV_MAP_NAMES` grows from six to eight: `ao_wide` and `curvature_wide` join the list. `UvBakeOptions` gains `map_res: [u32; 8]`, `ao_wide`, `curvature_wide`, `ao_wide_radius_voxels` (default 64), `curvature_wide_radius_voxels` (default 16) and `select_only`. `ao_wide` calls the same hemisphere AO estimator with the wider trace length; `curvature_wide` the same Laplacian curvature estimator with the wider radius. Files are written next to the others as `ao_wide.png` / `curvature_wide.png` (and `_16.png` / `.exr`). Both default off; `--maps all` and MCP `all` now mean all eight UV maps while the default map list stays the five base maps.
+
+**Consequences.** No new algorithm, only a second radius; the maps are local estimates at two scales, not a multi-bounce or global AO solve. Bake time grows with each extra map (roughly one AO pass per wide AO map). `map_res` arrays grow from 6 to 8 entries in the API; CLI `--map-res`, MCP `map_res` and the editor grid accept the new names.

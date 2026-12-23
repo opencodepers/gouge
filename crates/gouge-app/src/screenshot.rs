@@ -74,6 +74,24 @@ pub struct ScreenshotOptions {
     pub rays: Option<u8>,
     /// Cone half-angle in degrees for the thickness check (0 to 60).
     pub cone_deg: Option<f32>,
+    /// Cage envelope for `bake_space: "cage"` (default 0.05).
+    pub cage_envelope: Option<f32>,
+    /// Switch the Bake panel to cage mode and show the cage preview overlay.
+    pub cage_preview: bool,
+    /// Selective bake: only the lasso selection is shaded for AO, cavity and curvature.
+    pub bake_select: bool,
+    /// Enable the multi-scale maps `ao_wide` and `curvature_wide` in UV mode.
+    pub bake_wide: bool,
+    /// Lasso loop "x,y,z;..." applied before the screenshot (Replace mode).
+    pub lasso: Option<String>,
+    /// Feather of `lasso` in world units (default 0).
+    pub lasso_feather: Option<f32>,
+    /// Seam stroke "x,y,z;..." painted before the screenshot (radius 0.06); leaves the seam tool on.
+    pub seams: Option<String>,
+    /// Add a second UV set after the unwrap.
+    pub uv_new_set: bool,
+    /// Run a small turntable export (4 frames, 128 px) before the screenshot.
+    pub turntable: bool,
 }
 
 /// Parse "x,y,z;x,y,z" into world points.
@@ -259,6 +277,35 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
             app.do_unwrap();
             app.wait_for_unwrap();
         }
+        if opts.uv_new_set {
+            app.do_new_uv_set();
+        }
+        if let Some(text) = &opts.seams {
+            let pts = parse_curve_points(text)?;
+            app.paint_seams_path(&pts, 0.06)?;
+            app.set_seam_tool(true);
+        }
+        if let Some(text) = &opts.lasso {
+            let pts = parse_curve_points(text)?;
+            app.apply_lasso_points(
+                &pts,
+                gouge_core::select::SelectMode::Replace,
+                opts.lasso_feather.unwrap_or(0.0),
+            )?;
+        }
+        if opts.bake_select {
+            app.set_bake_select_only(true);
+        }
+        if opts.bake_wide {
+            app.set_bake_wide(true, true);
+        }
+        if opts.cage_preview {
+            app.set_bake_mode("cage");
+            app.set_cage_preview(true);
+        }
+        if let Some(env) = opts.cage_envelope {
+            app.set_cage_options(env, true, true, true)?;
+        }
         if let Some(path) = &opts.import_mask {
             if !app.do_import_mask(&path.display().to_string()) {
                 return Err(format!(
@@ -281,16 +328,30 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
         if let Some(dir) = &opts.bake {
             app.set_bake_dir(&dir.display().to_string());
             let res = opts.bake_res.unwrap_or(512);
-            if opts.bake_space.eq_ignore_ascii_case("uv") {
+            if opts.bake_space.eq_ignore_ascii_case("cage") {
                 let fmt = gouge_core::BakeFormat::parse(&opts.bake_format)
                     .ok_or_else(|| format!("unknown bake format '{}'", opts.bake_format))?;
+                app.set_bake_mode("cage");
+                app.set_uv_bake_options(res, fmt, gouge_core::NormalSpace::Tangent);
+                app.set_cage_options(opts.cage_envelope.unwrap_or(0.05), true, true, true)?;
+                app.set_bake_select_only(opts.bake_select);
+                app.set_cage_preview(opts.cage_preview);
+                app.do_bake();
+                app.wait_for_bake();
+                if let Err(e) = app.bake_error() {
+                    return Err(format!("cage bake before screenshot failed: {e}"));
+                }
+            } else if opts.bake_space.eq_ignore_ascii_case("uv") {
+                let fmt = gouge_core::BakeFormat::parse(&opts.bake_format)
+                    .ok_or_else(|| format!("unknown bake format '{}'", opts.bake_format))?;
+                app.set_bake_mode("field");
                 app.set_bake_space(BakeSpace::Uv);
                 app.set_uv_bake_options(res, fmt, gouge_core::NormalSpace::Tangent);
                 let list = opts
                     .bake_maps
                     .clone()
                     .unwrap_or_else(|| "normal,ao,cavity,curvature,thickness,color".to_owned());
-                let mut maps = [false; 6];
+                let mut maps = [false; 8];
                 for name in list.split(',') {
                     match name.trim() {
                         "normal" => maps[0] = true,
@@ -299,13 +360,22 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
                         "curvature" => maps[3] = true,
                         "thickness" => maps[4] = true,
                         "color" | "colour" => maps[5] = true,
-                        "all" => maps = [true; 6],
+                        "ao_wide" | "aowide" => maps[6] = true,
+                        "curvature_wide" | "curvwide" => maps[7] = true,
+                        "all" => maps = [true; 8],
                         "" => {}
                         other => return Err(format!("unknown bake map '{other}'")),
                     }
                 }
+                if opts.bake_wide {
+                    maps[6] = true;
+                    maps[7] = true;
+                }
                 app.set_uv_bake_maps(maps[0], maps[1], maps[2], maps[3], maps[4], maps[5]);
+                app.set_bake_wide(maps[6], maps[7]);
+                app.set_bake_select_only(opts.bake_select);
             } else {
+                app.set_bake_mode("field");
                 app.set_bake_space(BakeSpace::World);
                 app.set_bake_options(res, gouge_core::BakeView::Front);
             }
@@ -313,6 +383,23 @@ pub fn run(opts: &ScreenshotOptions) -> Result<(), String> {
             app.wait_for_bake();
             if let Err(e) = app.bake_error() {
                 return Err(format!("bake before screenshot failed: {e}"));
+            }
+        }
+        if opts.turntable {
+            let Some(dir) = &opts.bake else {
+                return Err(
+                    "turntable screenshot needs --bake DIR for the output folder".to_owned(),
+                );
+            };
+            app.set_bake_dir(&dir.display().to_string());
+            app.set_turntable_options(4, "y", 128)?;
+            app.do_turntable();
+            app.wait_for_turntable();
+            if app.turntable_status().contains("failed") {
+                return Err(format!(
+                    "turntable before screenshot failed: {}",
+                    app.turntable_status()
+                ));
             }
         }
         // Extraction runs on a worker thread; screenshots wait for the fresh mesh.

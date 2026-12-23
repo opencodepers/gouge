@@ -63,7 +63,7 @@ fn v15_hard_surface_brush_tools() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names.len(), 79, "tool count");
+    assert_eq!(names.len(), 88, "tool count");
     for tool in [
         "add_deformer",
         "set_deformer",

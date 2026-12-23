@@ -19,6 +19,7 @@ use crate::remesh::{
     carry_attributes, fill_small_holes, propagate_delta, propagate_delta_changed,
     resample_volume_opts,
 };
+use crate::select::{Lasso, SeamInfo, SelectMode, SelectStats, SelectionInfo};
 use crate::threads;
 use crate::uv::UvLayout;
 use crate::volume::{li, BCoord, Block, BlockSnapshot, Volume, BAND, BLOCK, BLOCK_POINTS};
@@ -326,8 +327,13 @@ pub struct SubTool {
     pub layers: Vec<Layer>,
     /// Selected layer index (the layer that receives recorded strokes on its level).
     pub active_layer: Option<usize>,
-    /// UV layout of this subtool's active-level mesh, saved in the project (format v7).
-    pub uv: Option<UvLayout>,
+    /// UV sets of this subtool's active-level mesh, saved in the project (format v7 as one
+    /// `uv` field; v1.7.0 stores several sets and the active index).
+    pub uv_sets: Vec<UvLayout>,
+    /// Index of the UV set that exports and baking use by default.
+    pub active_uv_set: usize,
+    /// Manually painted seam edges as world-space segments (format v10).
+    pub seams: Vec<[[f32; 3]; 2]>,
     /// Surface curves of this subtool (saved since format v8).
     pub curves: Vec<SplineCurve>,
     /// Non-destructive deformers of this subtool (saved in format v9).
@@ -402,6 +408,38 @@ pub struct DeformerBakeStats {
     pub higher_levels_kept: usize,
     /// Number of sculpt layers (active level and higher) carried through the bake.
     pub layers_resampled: usize,
+}
+
+/// Result of a seam paint or clear operation.
+#[derive(Clone, Debug, Serialize)]
+pub struct SeamStats {
+    pub action: String,
+    /// Seam segments on the active subtool after the operation.
+    pub segments: usize,
+    /// Seam segments added by this operation.
+    pub added: usize,
+    pub total_length: f32,
+}
+
+/// Summary of one UV set of the active subtool.
+#[derive(Clone, Debug, Serialize)]
+pub struct UvSetInfo {
+    pub index: usize,
+    pub active: bool,
+    pub islands: usize,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub coverage: f32,
+    pub angle_distortion: f32,
+    pub texel_density: f32,
+}
+
+/// Summary of the UV sets of the active subtool.
+#[derive(Clone, Debug, Serialize)]
+pub struct UvSetsInfo {
+    pub active: usize,
+    pub count: usize,
+    pub sets: Vec<UvSetInfo>,
 }
 
 /// Result of a mask operation.
@@ -487,12 +525,21 @@ enum Entry {
         before: Vec<Deformer>,
         after: Vec<Deformer>,
     },
-    /// UV layout of a subtool changed (unwrap or clear). Low memory: the layout is small.
+    /// UV sets of a subtool changed (unwrap, add, remove, clear or active-set unlock).
     Uv {
         label: String,
         subtool: usize,
-        before: Option<UvLayout>,
-        after: Option<UvLayout>,
+        before: Vec<UvLayout>,
+        before_active: usize,
+        after: Vec<UvLayout>,
+        after_active: usize,
+    },
+    /// Painted seam list of a subtool changed.
+    Seams {
+        label: String,
+        subtool: usize,
+        before: Vec<[[f32; 3]; 2]>,
+        after: Vec<[[f32; 3]; 2]>,
     },
     /// Curves of a subtool changed (add, edit or remove).
     Curves {
@@ -522,6 +569,7 @@ impl Entry {
             Entry::Subtools { label, .. } => label,
             Entry::Layers { label, .. } => label,
             Entry::Uv { label, .. } => label,
+            Entry::Seams { label, .. } => label,
             Entry::Curves { label, .. } => label,
             Entry::Deformers { label, .. } => label,
         }
@@ -570,13 +618,18 @@ impl Entry {
             }
             Entry::Subtools { memory, .. } => *memory,
             Entry::Uv { before, after, .. } => {
-                let size = |u: &Option<UvLayout>| {
-                    u.as_ref().map_or(0, |l| {
-                        l.uvs.len() * std::mem::size_of::<[f32; 2]>()
-                            + l.islands.len() * std::mem::size_of::<crate::uv::UvIsland>()
-                    })
+                let size = |u: &[UvLayout]| {
+                    u.iter()
+                        .map(|l| {
+                            l.uvs.len() * std::mem::size_of::<[f32; 2]>()
+                                + l.islands.len() * std::mem::size_of::<crate::uv::UvIsland>()
+                        })
+                        .sum::<usize>()
                 };
                 size(before) + size(after)
+            }
+            Entry::Seams { before, after, .. } => {
+                (before.len() + after.len()) * std::mem::size_of::<[[f32; 3]; 2]>()
             }
             Entry::Layers {
                 before_layers,
@@ -720,7 +773,9 @@ impl SculptDoc {
                 material: "clay".to_owned(),
                 layers: Vec::new(),
                 active_layer: None,
-                uv: None,
+                uv_sets: Vec::new(),
+                active_uv_set: 0,
+                seams: Vec::new(),
                 curves: Vec::new(),
                 deformers: Vec::new(),
                 layer_bases: BTreeMap::new(),
@@ -763,7 +818,9 @@ impl SculptDoc {
                 material: "clay".to_owned(),
                 layers: Vec::new(),
                 active_layer: None,
-                uv: None,
+                uv_sets: Vec::new(),
+                active_uv_set: 0,
+                seams: Vec::new(),
                 curves: Vec::new(),
                 deformers: Vec::new(),
                 layer_bases: BTreeMap::new(),
@@ -1877,9 +1934,18 @@ impl SculptDoc {
                 self.subtools[*subtool].deformers = before.clone();
             }
             Entry::Uv {
+                subtool,
+                before,
+                before_active,
+                ..
+            } => {
+                self.subtools[*subtool].uv_sets = before.clone();
+                self.subtools[*subtool].active_uv_set = *before_active;
+            }
+            Entry::Seams {
                 subtool, before, ..
             } => {
-                self.subtools[*subtool].uv = before.clone();
+                self.subtools[*subtool].seams = before.clone();
             }
             Entry::Curves {
                 subtool, before, ..
@@ -2005,8 +2071,17 @@ impl SculptDoc {
                     self.sync_active();
                 }
             }
-            Entry::Uv { subtool, after, .. } => {
-                self.subtools[*subtool].uv = after.clone();
+            Entry::Uv {
+                subtool,
+                after,
+                after_active,
+                ..
+            } => {
+                self.subtools[*subtool].uv_sets = after.clone();
+                self.subtools[*subtool].active_uv_set = *after_active;
+            }
+            Entry::Seams { subtool, after, .. } => {
+                self.subtools[*subtool].seams = after.clone();
             }
             Entry::Curves { subtool, after, .. } => {
                 self.subtools[*subtool].curves = after.clone();
@@ -2109,6 +2184,7 @@ impl SculptDoc {
                 masks: session.before_masks.clone().into_iter().collect(),
                 groups: Vec::new(),
                 colors: Vec::new(),
+                selections: Vec::new(),
             };
             self.volume.restore(&snap);
             session.before_blocks.clear();
@@ -2182,6 +2258,7 @@ impl SculptDoc {
             masks: session.before_masks.into_iter().collect(),
             groups: Vec::new(),
             colors: Vec::new(),
+            selections: Vec::new(),
         };
         let changed = before.blocks.len().max(before.masks.len());
         let dab_count = session.dabs.len();
@@ -2544,7 +2621,9 @@ impl SculptDoc {
             material: material.to_owned(),
             layers: Vec::new(),
             active_layer: None,
-            uv: None,
+            uv_sets: Vec::new(),
+            active_uv_set: 0,
+            seams: Vec::new(),
             curves: Vec::new(),
             deformers: Vec::new(),
             layer_bases: BTreeMap::new(),
@@ -2587,7 +2666,9 @@ impl SculptDoc {
             material: material.to_owned(),
             layers,
             active_layer: None,
-            uv: None,
+            uv_sets: Vec::new(),
+            active_uv_set: 0,
+            seams: Vec::new(),
             curves: Vec::new(),
             deformers: Vec::new(),
             layer_bases: BTreeMap::new(),
@@ -2616,7 +2697,9 @@ impl SculptDoc {
             material: src.material.clone(),
             layers: src.layers.clone(),
             active_layer: src.active_layer,
-            uv: src.uv.clone(),
+            uv_sets: src.uv_sets.clone(),
+            active_uv_set: src.active_uv_set,
+            seams: src.seams.clone(),
             curves: src.curves.clone(),
             deformers: src.deformers.clone(),
             layer_bases: src.layer_bases.clone(),
@@ -2808,7 +2891,9 @@ impl SculptDoc {
         self.subtools[active].active_level = kept_active;
         self.subtools[active].layers.clear();
         self.subtools[active].active_layer = None;
-        self.subtools[active].uv = None;
+        self.subtools[active].uv_sets.clear();
+        self.subtools[active].active_uv_set = 0;
+        self.subtools[active].seams.clear();
         self.subtools[active].layer_bases.clear();
         self.subtools.push(SubTool {
             name: new_name.to_owned(),
@@ -2818,7 +2903,9 @@ impl SculptDoc {
             material: material.to_owned(),
             layers: Vec::new(),
             active_layer: None,
-            uv: None,
+            uv_sets: Vec::new(),
+            active_uv_set: 0,
+            seams: Vec::new(),
             curves: Vec::new(),
             deformers: self.subtools[active].deformers.clone(),
             layer_bases: BTreeMap::new(),
@@ -3349,45 +3436,675 @@ impl SculptDoc {
         Ok(self.layers_info())
     }
 
-    // ---------------- UV layout ----------------
+    // ---------------- UV sets and seams ----------------
 
-    /// UV layout of the active subtool, if it has one.
-    pub fn uv_layout(&self) -> Option<&UvLayout> {
-        self.subtools[self.active_subtool].uv.as_ref()
+    /// Number of UV sets on the active subtool.
+    pub fn uv_set_count(&self) -> usize {
+        self.subtools[self.active_subtool].uv_sets.len()
     }
 
-    /// Store a UV layout on the active subtool. Undoable.
+    /// Every UV set of the active subtool.
+    pub fn uv_sets(&self) -> &[UvLayout] {
+        &self.subtools[self.active_subtool].uv_sets
+    }
+
+    /// Index of the active UV set (0 when there is none).
+    pub fn active_uv_set(&self) -> usize {
+        let st = &self.subtools[self.active_subtool];
+        st.active_uv_set.min(st.uv_sets.len().saturating_sub(1))
+    }
+
+    /// UV layout of the active UV set of the active subtool, if it has one.
+    pub fn uv_layout(&self) -> Option<&UvLayout> {
+        let st = &self.subtools[self.active_subtool];
+        st.uv_sets.get(st.active_uv_set)
+    }
+
+    /// UV layout at a specific set index of the active subtool.
+    pub fn uv_layout_at(&self, index: usize) -> Option<&UvLayout> {
+        self.subtools[self.active_subtool].uv_sets.get(index)
+    }
+
+    /// Summary of every UV set of the active subtool.
+    pub fn uv_sets_info(&self) -> UvSetsInfo {
+        let st = &self.subtools[self.active_subtool];
+        let active = self.active_uv_set();
+        UvSetsInfo {
+            active,
+            count: st.uv_sets.len(),
+            sets: st
+                .uv_sets
+                .iter()
+                .enumerate()
+                .map(|(index, l)| UvSetInfo {
+                    index,
+                    active: index == active,
+                    islands: l.islands.len(),
+                    vertices: l.vertices,
+                    triangles: l.triangles,
+                    coverage: l.coverage,
+                    angle_distortion: l.angle_distortion,
+                    texel_density: l.texel_density,
+                })
+                .collect(),
+        }
+    }
+
+    fn push_uv_entry(
+        &mut self,
+        label: &str,
+        before: Vec<UvLayout>,
+        before_active: usize,
+        after: Vec<UvLayout>,
+        after_active: usize,
+    ) {
+        self.push_entry(Entry::Uv {
+            label: label.to_owned(),
+            subtool: self.active_subtool,
+            before,
+            before_active,
+            after,
+            after_active,
+        });
+        self.total_steps += 1;
+    }
+
+    /// Store a UV layout in the active set of the active subtool (creates set 0 when there is
+    /// none, otherwise replaces the active set). Undoable.
     pub fn set_uv_layout(&mut self, layout: UvLayout) -> Result<(), String> {
         if layout.is_empty() {
             return Err("cannot store an empty UV layout".to_owned());
         }
         let subtool = self.active_subtool;
-        let before = self.subtools[subtool].uv.clone();
-        self.subtools[subtool].uv = Some(layout.clone());
-        self.push_entry(Entry::Uv {
-            label: "unwrap UVs".to_owned(),
-            subtool,
-            before,
-            after: Some(layout),
-        });
-        self.total_steps += 1;
+        let before = self.subtools[subtool].uv_sets.clone();
+        let before_active = self.subtools[subtool].active_uv_set;
+        let mut after = before.clone();
+        let mut after_active = before_active;
+        if after.is_empty() {
+            after.push(layout);
+            after_active = 0;
+        } else {
+            after_active = after_active.min(after.len() - 1);
+            after[after_active] = layout;
+        }
+        self.subtools[subtool].uv_sets = after.clone();
+        self.subtools[subtool].active_uv_set = after_active;
+        self.push_uv_entry("unwrap UVs", before, before_active, after, after_active);
         Ok(())
     }
 
-    /// Remove the UV layout of the active subtool. Undoable.
+    /// Store a UV layout in set `index` of the active subtool, creating it when `index` is the
+    /// next free slot. Undoable.
+    pub fn set_uv_layout_at(&mut self, index: usize, layout: UvLayout) -> Result<(), String> {
+        if layout.is_empty() {
+            return Err("cannot store an empty UV layout".to_owned());
+        }
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].uv_sets.clone();
+        let before_active = self.subtools[subtool].active_uv_set;
+        if index > before.len() {
+            return Err(format!(
+                "UV set {index} is out of range (the subtool has {} set(s))",
+                before.len()
+            ));
+        }
+        let mut after = before.clone();
+        if index == after.len() {
+            after.push(layout);
+        } else {
+            after[index] = layout;
+        }
+        let after_active = index;
+        self.subtools[subtool].uv_sets = after.clone();
+        self.subtools[subtool].active_uv_set = after_active;
+        self.push_uv_entry(
+            &format!("unwrap UV set {index}"),
+            before,
+            before_active,
+            after,
+            after_active,
+        );
+        Ok(())
+    }
+
+    /// Append a new UV set to the active subtool and make it active. Undoable.
+    pub fn add_uv_set(&mut self, layout: UvLayout) -> Result<usize, String> {
+        if layout.is_empty() {
+            return Err("cannot store an empty UV layout".to_owned());
+        }
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].uv_sets.clone();
+        let before_active = self.subtools[subtool].active_uv_set;
+        let index = before.len();
+        let mut after = before.clone();
+        after.push(layout);
+        self.subtools[subtool].uv_sets = after.clone();
+        self.subtools[subtool].active_uv_set = index;
+        self.push_uv_entry(
+            &format!("add UV set {index}"),
+            before,
+            before_active,
+            after,
+            index,
+        );
+        Ok(index)
+    }
+
+    /// Make UV set `index` the active set (the set that export and baking use by default).
+    /// Returns the previous index. Undoable.
+    pub fn activate_uv_set(&mut self, index: usize) -> Result<usize, String> {
+        let subtool = self.active_subtool;
+        let count = self.subtools[subtool].uv_sets.len();
+        if index >= count {
+            return Err(format!(
+                "UV set {index} is out of range (the subtool has {count} set(s))"
+            ));
+        }
+        let before_active = self.subtools[subtool].active_uv_set;
+        if before_active == index {
+            return Ok(before_active);
+        }
+        let before = self.subtools[subtool].uv_sets.clone();
+        self.subtools[subtool].active_uv_set = index;
+        self.push_uv_entry(
+            &format!("activate UV set {index}"),
+            before.clone(),
+            before_active,
+            before,
+            index,
+        );
+        Ok(before_active)
+    }
+
+    /// Remove UV set `index` from the active subtool. Undoable.
+    pub fn remove_uv_set(&mut self, index: usize) -> Result<(), String> {
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].uv_sets.clone();
+        let before_active = self.subtools[subtool].active_uv_set;
+        if index >= before.len() {
+            return Err(format!(
+                "UV set {index} is out of range (the subtool has {} set(s))",
+                before.len()
+            ));
+        }
+        let mut after = before.clone();
+        after.remove(index);
+        let after_active = if after.is_empty() {
+            0
+        } else if before_active > index {
+            before_active - 1
+        } else {
+            before_active.min(after.len() - 1)
+        };
+        self.subtools[subtool].uv_sets = after.clone();
+        self.subtools[subtool].active_uv_set = after_active;
+        self.push_uv_entry(
+            &format!("remove UV set {index}"),
+            before,
+            before_active,
+            after,
+            after_active,
+        );
+        Ok(())
+    }
+
+    /// Remove every UV set of the active subtool. Undoable.
     pub fn clear_uv_layout(&mut self) -> Result<(), String> {
         let subtool = self.active_subtool;
-        let Some(before) = self.subtools[subtool].uv.take() else {
+        if self.subtools[subtool].uv_sets.is_empty() {
             return Ok(());
+        }
+        let before = self.subtools[subtool].uv_sets.clone();
+        let before_active = self.subtools[subtool].active_uv_set;
+        self.subtools[subtool].uv_sets.clear();
+        self.subtools[subtool].active_uv_set = 0;
+        self.push_uv_entry("clear UVs", before, before_active, Vec::new(), 0);
+        Ok(())
+    }
+
+    /// Manually painted seam segments of the active subtool (world space).
+    pub fn seams(&self) -> &[[[f32; 3]; 2]] {
+        &self.subtools[self.active_subtool].seams
+    }
+
+    /// Summary of the painted seams of the active subtool.
+    pub fn seams_info(&self) -> SeamInfo {
+        let seams = &self.subtools[self.active_subtool].seams;
+        let total_length: f32 = seams
+            .iter()
+            .map(|s| (Vec3::from_array(s[1]) - Vec3::from_array(s[0])).length())
+            .sum();
+        SeamInfo {
+            segments: seams.len(),
+            total_length,
+        }
+    }
+
+    /// Add seam segments to the active subtool, skipping duplicates (same two endpoints in
+    /// either order within 1e-3 world units) and zero-length segments. Undoable. Unwrap uses
+    /// every painted seam as a cut edge when the unwrap options keep seams (`keep_seams`).
+    pub fn add_seams(&mut self, segments: &[[[f32; 3]; 2]]) -> Result<SeamStats, String> {
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].seams.clone();
+        let mut after = before.clone();
+        let key = |p: [f32; 3]| -> [i64; 3] {
+            [
+                (p[0] as f64 * 1000.0).round() as i64,
+                (p[1] as f64 * 1000.0).round() as i64,
+                (p[2] as f64 * 1000.0).round() as i64,
+            ]
         };
-        self.push_entry(Entry::Uv {
-            label: "clear UVs".to_owned(),
+        let mut seen: std::collections::HashSet<([i64; 3], [i64; 3])> = after
+            .iter()
+            .map(|s| {
+                let (a, b) = (key(s[0]), key(s[1]));
+                if a <= b {
+                    (a, b)
+                } else {
+                    (b, a)
+                }
+            })
+            .collect();
+        let mut added = 0usize;
+        for seg in segments {
+            let a = Vec3::from_array(seg[0]);
+            let b = Vec3::from_array(seg[1]);
+            if !a.is_finite() || !b.is_finite() || (b - a).length() < 1e-5 {
+                continue;
+            }
+            let (ka, kb) = (key(seg[0]), key(seg[1]));
+            let k = if ka <= kb { (ka, kb) } else { (kb, ka) };
+            if !seen.insert(k) {
+                continue;
+            }
+            after.push(*seg);
+            added += 1;
+        }
+        if added > 0 {
+            self.subtools[subtool].seams = after.clone();
+            self.push_entry(Entry::Seams {
+                label: "paint seams".to_owned(),
+                subtool,
+                before,
+                after,
+            });
+            self.total_steps += 1;
+        }
+        let info = self.seams_info();
+        Ok(SeamStats {
+            action: "paint".to_owned(),
+            segments: info.segments,
+            added,
+            total_length: info.total_length,
+        })
+    }
+
+    /// Remove every painted seam of the active subtool. Undoable.
+    pub fn clear_seams(&mut self) -> Result<SeamStats, String> {
+        let subtool = self.active_subtool;
+        let before = self.subtools[subtool].seams.clone();
+        if before.is_empty() {
+            return Ok(SeamStats {
+                action: "clear".to_owned(),
+                segments: 0,
+                added: 0,
+                total_length: 0.0,
+            });
+        }
+        let removed = before.len();
+        self.subtools[subtool].seams.clear();
+        self.push_entry(Entry::Seams {
+            label: "clear seams".to_owned(),
             subtool,
-            before: Some(before),
-            after: None,
+            before,
+            after: Vec::new(),
         });
         self.total_steps += 1;
-        Ok(())
+        Ok(SeamStats {
+            action: "clear".to_owned(),
+            segments: 0,
+            added: removed,
+            total_length: 0.0,
+        })
+    }
+
+    // ---------------- Lasso and soft selection ----------------
+
+    fn selection_cells_and_blocks(&self) -> (usize, usize, usize) {
+        let vol = &self.levels[self.active_level];
+        let mut selected = 0usize;
+        let mut full = 0usize;
+        let mut band = 0usize;
+        for b in vol.active_coords() {
+            let Some(data) = vol.active_block(b) else {
+                continue;
+            };
+            let sel = vol.selection_block_at(b);
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        if data[idx].abs() > BAND {
+                            continue;
+                        }
+                        band += 1;
+                        if let Some(s) = &sel {
+                            let v = s[idx];
+                            if v > 0 {
+                                selected += 1;
+                            }
+                            if v == 255 {
+                                full += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = (selected, full, band);
+        (selected, full, band)
+    }
+
+    /// Summary of the lasso selection of the active level.
+    pub fn selection_info(&self) -> SelectionInfo {
+        let (selected_cells, full_cells, band_cells) = self.selection_cells_and_blocks();
+        SelectionInfo {
+            selected_cells,
+            full_cells,
+            band_cells,
+            selection_blocks: self.levels[self.active_level].selection_block_count(),
+        }
+    }
+
+    /// Apply new selection blocks to the active level as one undo step. Returns the number of
+    /// changed cells and blocks. `target` maps a block to its final selection array (all
+    /// zeros = no block).
+    fn apply_selection_blocks(
+        &mut self,
+        label: &str,
+        target: BTreeMap<BCoord, [u8; BLOCK_POINTS]>,
+    ) -> Result<(usize, usize), String> {
+        let vol = self.levels[self.active_level].clone();
+        let mut coords: Vec<BCoord> = vol.selection_coords();
+        for &b in target.keys() {
+            if !coords.contains(&b) {
+                coords.push(b);
+            }
+        }
+        coords.sort_unstable();
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut level = vol.clone();
+        let mut cells = 0usize;
+        let mut blocks = 0usize;
+        for b in coords {
+            let old = vol.selection_block_at(b);
+            let new_arr = target.get(&b).copied();
+            let new_clean = new_arr.filter(|a| a.iter().any(|&v| v != 0));
+            let old_arr = old.as_ref().map(|o| **o);
+            if old_arr == new_clean {
+                continue;
+            }
+            if let (Some(o), Some(n)) = (old_arr.as_ref(), new_clean.as_ref()) {
+                cells += o.iter().zip(n.iter()).filter(|(a, b)| a != b).count();
+            } else {
+                let arr = old_arr.as_ref().or(new_clean.as_ref());
+                if let Some(a) = arr {
+                    cells += a.iter().filter(|&&v| v != 0).count();
+                }
+            }
+            before.selections.push((b, old));
+            let boxed = new_clean.map(Box::new);
+            after.selections.push((b, boxed.clone()));
+            level.set_selection_block(b, boxed);
+            blocks += 1;
+        }
+        if blocks > 0 {
+            let lvl = self.active_level;
+            self.levels[lvl] = level;
+            self.sync_active();
+            self.push_entry(Entry::Snapshots {
+                label: label.to_owned(),
+                subtool: self.active_subtool,
+                level: lvl,
+                before,
+                after,
+                higher: Vec::new(),
+            });
+            self.total_steps += 1;
+        }
+        Ok((cells, blocks))
+    }
+
+    /// Lasso select on the active level. `points` is a closed world-space loop (at least three
+    /// points); points snap to the surface when a surface is near. The loop is projected on
+    /// the plane fitted to it (Newell normal) and every surface-band cell whose projected
+    /// position falls inside the polygon is selected. `feather` is the ramp width in world
+    /// units from the polygon edge inward (0 = hard edge). `mode` replaces, adds to or
+    /// subtracts from the current selection. Undoable. Returns the cells inside the lasso and
+    /// the changed cells.
+    pub fn lasso_select(
+        &mut self,
+        points: &[Vec3],
+        mode: SelectMode,
+        feather: f32,
+    ) -> Result<SelectStats, String> {
+        if !(feather.is_finite() && feather >= 0.0) {
+            return Err("lasso feather must be zero or positive".to_owned());
+        }
+        let vol = self.levels[self.active_level].clone();
+        let snapped: Vec<Vec3> = points
+            .iter()
+            .map(|&p| vol.snap_world(p).unwrap_or(p))
+            .collect();
+        let lasso = Lasso::new(&snapped)?;
+        let mut coords: Vec<BCoord> = vol.active_coords();
+        if mode == SelectMode::Replace {
+            for b in vol.selection_coords() {
+                if !coords.contains(&b) {
+                    coords.push(b);
+                }
+            }
+        }
+        coords.sort_unstable();
+        let mut target: BTreeMap<BCoord, [u8; BLOCK_POINTS]> = BTreeMap::new();
+        let mut inside_cells = 0usize;
+        for b in coords {
+            let data = vol.active_block(b);
+            let old = vol
+                .selection_block_at(b)
+                .map(|o| *o)
+                .unwrap_or([0u8; BLOCK_POINTS]);
+            let mut arr = if mode == SelectMode::Replace {
+                [0u8; BLOCK_POINTS]
+            } else {
+                old
+            };
+            if let Some(data) = data {
+                let base = [b[0] * BLOCK, b[1] * BLOCK, b[2] * BLOCK];
+                for lx in 0..8i32 {
+                    for ly in 0..8i32 {
+                        for lz in 0..8i32 {
+                            let idx = li(lx, ly, lz);
+                            if data[idx].abs() > BAND {
+                                continue;
+                            }
+                            let gw = vol.grid_to_world(Vec3::new(
+                                (base[0] + lx) as f32,
+                                (base[1] + ly) as f32,
+                                (base[2] + lz) as f32,
+                            ));
+                            let Some(w) = lasso.weight(gw, feather) else {
+                                continue;
+                            };
+                            inside_cells += 1;
+                            let w8 = (w * 255.0 + 0.5) as u8;
+                            match mode {
+                                SelectMode::Replace | SelectMode::Add => {
+                                    if w8 > arr[idx] {
+                                        arr[idx] = w8;
+                                    }
+                                }
+                                SelectMode::Subtract => {
+                                    let keep = old[idx] as f32 * (1.0 - w);
+                                    arr[idx] = keep.round().clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if arr.iter().any(|&v| v != 0) {
+                target.insert(b, arr);
+            }
+        }
+        // Replace clears selection blocks that lie outside the active band too.
+        let (cells, blocks_changed) = self.apply_selection_blocks("lasso select", target)?;
+        let info = self.selection_info();
+        Ok(SelectStats {
+            mode: mode.name().to_owned(),
+            inside_cells,
+            cells,
+            blocks_changed,
+            selected_cells: info.selected_cells,
+            selection_blocks: info.selection_blocks,
+        })
+    }
+
+    /// Select every surface-band cell of the active level with the full weight. Undoable.
+    pub fn select_all(&mut self) -> Result<SelectionInfo, String> {
+        let vol = self.levels[self.active_level].clone();
+        let mut target: BTreeMap<BCoord, [u8; BLOCK_POINTS]> = BTreeMap::new();
+        for b in vol.active_coords() {
+            let Some(data) = vol.active_block(b) else {
+                continue;
+            };
+            let mut arr = [0u8; BLOCK_POINTS];
+            let mut any = false;
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        if data[idx].abs() <= BAND {
+                            arr[idx] = 255;
+                            any = true;
+                        }
+                    }
+                }
+            }
+            if any {
+                target.insert(b, arr);
+            }
+        }
+        self.apply_selection_blocks("select all", target)?;
+        Ok(self.selection_info())
+    }
+
+    /// Clear the lasso selection of the active level. Undoable.
+    pub fn clear_selection(&mut self) -> Result<SelectionInfo, String> {
+        self.apply_selection_blocks("clear selection", BTreeMap::new())?;
+        Ok(self.selection_info())
+    }
+
+    /// Copy the lasso selection of the active level into the protection mask (mask = selection,
+    /// cell for cell; unselected cells become unmasked). Undoable.
+    pub fn selection_to_mask(&mut self) -> Result<MaskStats, String> {
+        let vol = self.levels[self.active_level].clone();
+        let mut coords: Vec<BCoord> = vol.mask_coords();
+        for b in vol.selection_coords() {
+            if !coords.contains(&b) {
+                coords.push(b);
+            }
+        }
+        coords.sort_unstable();
+        let mut before = BlockSnapshot::default();
+        let mut after = BlockSnapshot::default();
+        let mut level = vol.clone();
+        let mut protected = 0usize;
+        let mut blocks = 0usize;
+        for b in coords {
+            let old = vol.mask_block_at(b);
+            let sel = vol
+                .selection_block_at(b)
+                .map(|s| *s)
+                .unwrap_or([0u8; BLOCK_POINTS]);
+            // Only the 8x8x8 surface-cube cells count for masks, like `mask_all`.
+            let mut trimmed = [0u8; BLOCK_POINTS];
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        trimmed[idx] = sel[idx];
+                    }
+                }
+            }
+            let new = if trimmed.iter().any(|&v| v != 0) {
+                Some(Box::new(trimmed))
+            } else {
+                None
+            };
+            let old_arr = old.as_ref().map(|o| **o);
+            let new_arr = new.as_ref().map(|n| **n);
+            if old_arr == new_arr {
+                continue;
+            }
+            before.masks.push((b, old));
+            after.masks.push((b, new.clone()));
+            level.set_mask_block(b, new);
+            blocks += 1;
+        }
+        for b in level.mask_coords() {
+            let m = level.mask_block_at(b).expect("mask block");
+            protected += m.iter().filter(|&&v| v != 0).count();
+        }
+        if blocks > 0 {
+            let lvl = self.active_level;
+            self.levels[lvl] = level;
+            self.sync_active();
+            self.push_entry(Entry::Snapshots {
+                label: "selection to mask".to_owned(),
+                subtool: self.active_subtool,
+                level: lvl,
+                before,
+                after,
+                higher: Vec::new(),
+            });
+            self.total_steps += 1;
+        }
+        Ok(MaskStats {
+            action: "selection_to_mask".to_owned(),
+            protected_cells: protected,
+            mask_blocks: blocks,
+        })
+    }
+
+    /// Copy the protection mask of the active level into the lasso selection (selection = mask,
+    /// cell for cell). Undoable.
+    pub fn mask_to_selection(&mut self) -> Result<MaskStats, String> {
+        let vol = self.levels[self.active_level].clone();
+        let mut target: BTreeMap<BCoord, [u8; BLOCK_POINTS]> = BTreeMap::new();
+        for b in vol.mask_coords() {
+            let m = vol.mask_block_at(b).expect("mask block");
+            let mut trimmed = [0u8; BLOCK_POINTS];
+            for lx in 0..8i32 {
+                for ly in 0..8i32 {
+                    for lz in 0..8i32 {
+                        let idx = li(lx, ly, lz);
+                        trimmed[idx] = m[idx];
+                    }
+                }
+            }
+            if trimmed.iter().any(|&v| v != 0) {
+                target.insert(b, trimmed);
+            }
+        }
+        self.apply_selection_blocks("mask to selection", target)?;
+        let info = self.selection_info();
+        Ok(MaskStats {
+            action: "mask_to_selection".to_owned(),
+            protected_cells: info.selected_cells,
+            mask_blocks: info.selection_blocks,
+        })
     }
 
     // ---------------- Polygroups and masks ----------------
@@ -3858,6 +4575,7 @@ impl SculptDoc {
             masks: after.into_iter().collect(),
             groups: Vec::new(),
             colors: Vec::new(),
+            selections: Vec::new(),
         };
         let mut new_vol = vol;
         for b in &coords {

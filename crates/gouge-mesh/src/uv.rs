@@ -25,7 +25,7 @@
 use crate::Mesh;
 use glam::{Vec2, Vec3};
 use gouge_core::{UvIsland, UvLayout, UvOptions};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 /// Edge key with the smaller vertex index first.
@@ -145,15 +145,60 @@ fn is_seam(geo: &Geo, edge: &[(u32, u8)], angle_deg: f32) -> bool {
     cos.acos().to_degrees() > angle_deg
 }
 
-/// Grow charts across every non-seam manifold edge.
-fn grow_charts(geo: &Geo, edges: &EdgeMap, angle_deg: f32) -> Vec<Vec<u32>> {
+type SeamKey = ([i64; 3], [i64; 3]);
+
+fn seam_key(p: Vec3) -> [i64; 3] {
+    [
+        (p.x as f64 * 1000.0).round() as i64,
+        (p.y as f64 * 1000.0).round() as i64,
+        (p.z as f64 * 1000.0).round() as i64,
+    ]
+}
+
+fn ordered_seam_key(a: [i64; 3], b: [i64; 3]) -> SeamKey {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn painted_seam_set(seams: &[[[f32; 3]; 2]]) -> HashSet<SeamKey> {
+    seams
+        .iter()
+        .map(|s| {
+            ordered_seam_key(
+                seam_key(Vec3::from_array(s[0])),
+                seam_key(Vec3::from_array(s[1])),
+            )
+        })
+        .collect()
+}
+
+/// Grow charts across every non-seam manifold edge. An edge is a seam when its two faces
+/// differ by more than `angle_deg`, or when it is a painted seam (same two world endpoints
+/// as a segment in `painted`).
+fn grow_charts(
+    geo: &Geo,
+    edges: &EdgeMap,
+    angle_deg: f32,
+    painted: &HashSet<SeamKey>,
+) -> Vec<Vec<u32>> {
     let ntri = geo.tri_count();
     let mut chart_of = vec![u32::MAX; ntri];
     let mut charts: Vec<Vec<u32>> = Vec::new();
     // Neighbour lists over non-seam edges.
     let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); ntri];
-    for edge in edges.values() {
-        if edge.len() == 2 && !is_seam(geo, edge, angle_deg) {
+    for (key, edge) in edges {
+        if edge.len() != 2 {
+            continue;
+        }
+        let is_painted = !painted.is_empty()
+            && painted.contains(&ordered_seam_key(
+                seam_key(geo.p(key.0)),
+                seam_key(geo.p(key.1)),
+            ));
+        if !is_painted && !is_seam(geo, edge, angle_deg) {
             let (a, b) = (edge[0].0 as usize, edge[1].0 as usize);
             neighbours[a].push(edge[1].0);
             neighbours[b].push(edge[0].0);
@@ -1310,6 +1355,17 @@ fn pack_islands(charts: &[Chart], padding_uv: f32) -> (Vec<[f32; 2]>, f32) {
 
 /// Unwrap `mesh` into a UV layout. Deterministic; see the module docs for the algorithm.
 pub fn unwrap_mesh(mesh: &Mesh, opts: &UvOptions) -> Result<UvLayout, String> {
+    unwrap_mesh_with_seams(mesh, opts, &[])
+}
+
+/// Unwrap `mesh` from automatic angle seams plus manually painted seam segments. A painted
+/// seam segment must match a mesh edge (both world endpoints within 1e-3 units): that edge
+/// always becomes a seam, and every other edge still follows `opts.angle_deg`.
+pub fn unwrap_mesh_with_seams(
+    mesh: &Mesh,
+    opts: &UvOptions,
+    seams: &[[[f32; 3]; 2]],
+) -> Result<UvLayout, String> {
     opts.validate()?;
     if mesh.positions.is_empty() || mesh.indices.len() < 3 {
         return Err("cannot unwrap an empty mesh".to_owned());
@@ -1321,7 +1377,8 @@ pub fn unwrap_mesh(mesh: &Mesh, opts: &UvOptions) -> Result<UvLayout, String> {
     let geo = Geo::new(mesh);
     let ntri = geo.tri_count();
     let edges = build_edges(&geo, (0..ntri as u32).map(|t| (t, true)));
-    let charts_tris = grow_charts(&geo, &edges, opts.angle_deg);
+    let painted = painted_seam_set(seams);
+    let charts_tris = grow_charts(&geo, &edges, opts.angle_deg, &painted);
     // Flatten charts, in parallel when there is more than one.
     let nthreads = gouge_core::threads::count().min(charts_tris.len()).max(1);
     let flatten_all = |part: &[(usize, &Vec<u32>)]| -> Vec<Chart> {

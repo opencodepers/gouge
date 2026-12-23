@@ -26,7 +26,8 @@
 use crate::Mesh;
 use glam::{Vec2, Vec3};
 use gouge_core::bake::{
-    BakeFile, BakeFormat, FieldSampler, NormalSpace, UvBakeOptions, UvBakeResult, UV_MAP_NAMES,
+    BakeFile, BakeFormat, CageBakeOptions, FieldSampler, NormalSpace, UvBakeOptions, UvBakeResult,
+    UV_MAP_NAMES,
 };
 use gouge_core::imageio::{
     encode_exr_rgb, encode_png_gray16, encode_png_gray8, encode_png_rgb16, encode_png_rgb8,
@@ -35,7 +36,7 @@ use gouge_core::paint::PAINT_BASE;
 use gouge_core::threads;
 use gouge_core::volume::Volume;
 use gouge_core::UvLayout;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -56,6 +57,8 @@ enum MapKind {
     Curvature,
     Thickness,
     Color,
+    AoWide,
+    CurvatureWide,
 }
 
 impl MapKind {
@@ -66,7 +69,9 @@ impl MapKind {
             2 => MapKind::Cavity,
             3 => MapKind::Curvature,
             4 => MapKind::Thickness,
-            _ => MapKind::Color,
+            5 => MapKind::Color,
+            6 => MapKind::AoWide,
+            _ => MapKind::CurvatureWide,
         }
     }
 
@@ -83,10 +88,10 @@ struct Tri {
     n: [Vec3; 3],
     uv: [Vec2; 3],
     c: [[f32; 3]; 3],
-    /// UV-space tangent axis (perpendicular to the triangle normal).
-    tangent: Vec3,
-    /// UV-space bitangent axis (perpendicular to the triangle normal).
-    bitangent: Vec3,
+    /// Per-vertex smoothed tangent axis (from adjacent triangles, seam aware).
+    t: [Vec3; 3],
+    /// Per-vertex smoothed bitangent axis.
+    bt: [Vec3; 3],
     valid: bool,
 }
 
@@ -99,6 +104,14 @@ impl Tri {
         self.n[0] * b[0] + self.n[1] * b[1] + self.n[2] * b[2]
     }
 
+    fn tan(&self, b: [f32; 3]) -> Vec3 {
+        self.t[0] * b[0] + self.t[1] * b[1] + self.t[2] * b[2]
+    }
+
+    fn bitan(&self, b: [f32; 3]) -> Vec3 {
+        self.bt[0] * b[0] + self.bt[1] * b[1] + self.bt[2] * b[2]
+    }
+
     fn c(&self, b: [f32; 3]) -> [f32; 3] {
         [
             self.c[0][0] * b[0] + self.c[1][0] * b[1] + self.c[2][0] * b[2],
@@ -108,6 +121,10 @@ impl Tri {
     }
 }
 
+/// Baked triangle with per-vertex smoothed tangents. Tangents come from the UV derivatives
+/// of every adjacent triangle, accumulated per (mesh vertex, UV position) so a UV seam keeps
+/// separate tangents on each side, then orthonormalised against the vertex normal. This
+/// replaces the old per-triangle tangent frame, which faceted curved surfaces in normal maps.
 fn build_tris(mesh: &Mesh, uv: &UvLayout) -> Vec<Tri> {
     let ntri = mesh.triangle_count();
     let normals: Vec<[f32; 3]> = if mesh.normals.len() == mesh.positions.len() {
@@ -119,7 +136,20 @@ fn build_tris(mesh: &Mesh, uv: &UvLayout) -> Vec<Tri> {
         Some(c) if c.len() == mesh.positions.len() => c,
         _ => &[],
     };
-    let mut out = Vec::with_capacity(ntri);
+    struct Raw {
+        p: [Vec3; 3],
+        n: [Vec3; 3],
+        uv: [Vec2; 3],
+        c: [[f32; 3]; 3],
+        tx: Vec3,
+        bx: Vec3,
+        weight: f32,
+        valid: bool,
+    }
+    type CornerKey = (usize, i64, i64);
+    let mut raws: Vec<Raw> = Vec::with_capacity(ntri);
+    let mut keys: Vec<[CornerKey; 3]> = Vec::with_capacity(ntri);
+    let mut acc: HashMap<CornerKey, (Vec3, Vec3)> = HashMap::new();
     for t in 0..ntri {
         let idx = [
             mesh.indices[t * 3] as usize,
@@ -163,7 +193,7 @@ fn build_tris(mesh: &Mesh, uv: &UvLayout) -> Vec<Tri> {
         let du2 = uvc[2] - uvc[0];
         let uv_det = du1.x * du2.y - du2.x * du1.y;
         let uv_area = 0.5 * uv_det.abs();
-        let (mut tangent, mut bitangent) = if uv_det.abs() > 1e-20 {
+        let (mut tx, mut bx) = if uv_det.abs() > 1e-20 {
             let tx = (e1 * du2.y - e2 * du1.y) / uv_det;
             let bx = (e2 * du1.x - e1 * du2.x) / uv_det;
             (tx, bx)
@@ -177,35 +207,93 @@ fn build_tris(mesh: &Mesh, uv: &UvLayout) -> Vec<Tri> {
             (tx, face_n.cross(tx))
         };
         if face_n != Vec3::ZERO {
-            tangent -= face_n * face_n.dot(tangent);
-            if tangent.length_squared() > 1e-20 {
-                tangent = tangent.normalize();
-                let cross = face_n.cross(tangent);
-                let sign = if cross.dot(bitangent) < 0.0 {
-                    -1.0
-                } else {
-                    1.0
-                };
-                bitangent = cross * sign;
+            tx -= face_n * face_n.dot(tx);
+            if tx.length_squared() > 1e-20 {
+                tx = tx.normalize();
+                let cross = face_n.cross(tx);
+                let sign = if cross.dot(bx) < 0.0 { -1.0 } else { 1.0 };
+                bx = cross * sign;
             } else {
                 let helper = if face_n.x.abs() < 0.9 {
                     Vec3::X
                 } else {
                     Vec3::Y
                 };
-                tangent = face_n.cross(helper).normalize_or_zero();
-                bitangent = face_n.cross(tangent);
+                tx = face_n.cross(helper).normalize_or_zero();
+                bx = face_n.cross(tx);
             }
         }
-        let valid = uv_area > 1e-14 && face.length_squared() > 1e-20;
-        out.push(Tri {
+        let weight = face.length().max(1e-12);
+        let k = [
+            (
+                idx[0],
+                (uvc[0].x * 4096.0).round() as i64,
+                (uvc[0].y * 4096.0).round() as i64,
+            ),
+            (
+                idx[1],
+                (uvc[1].x * 4096.0).round() as i64,
+                (uvc[1].y * 4096.0).round() as i64,
+            ),
+            (
+                idx[2],
+                (uvc[2].x * 4096.0).round() as i64,
+                (uvc[2].y * 4096.0).round() as i64,
+            ),
+        ];
+        for key in k {
+            let slot = acc.entry(key).or_insert((Vec3::ZERO, Vec3::ZERO));
+            slot.0 += tx * weight;
+            slot.1 += bx * weight;
+        }
+        keys.push(k);
+        raws.push(Raw {
             p,
             n,
             uv: uvc,
             c,
-            tangent,
-            bitangent,
-            valid,
+            tx,
+            bx,
+            weight,
+            valid: uv_area > 1e-14 && face.length_squared() > 1e-20,
+        });
+    }
+    let mut out = Vec::with_capacity(ntri);
+    for (t, raw) in raws.into_iter().enumerate() {
+        let mut tans = [Vec3::ZERO; 3];
+        let mut bitans = [Vec3::ZERO; 3];
+        for c in 0..3 {
+            let (a_t, a_b) = acc
+                .get(&keys[t][c])
+                .copied()
+                .unwrap_or((raw.tx * raw.weight, raw.bx * raw.weight));
+            let n = if raw.n[c].length_squared() > 1e-20 {
+                raw.n[c].normalize()
+            } else {
+                Vec3::Y
+            };
+            let mut tg = a_t - n * n.dot(a_t);
+            if tg.length_squared() < 1e-20 {
+                tg = raw.tx - n * n.dot(raw.tx);
+            }
+            if tg.length_squared() < 1e-20 {
+                let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+                tg = n.cross(helper);
+            }
+            let tg = tg.normalize_or_zero();
+            let cross = n.cross(tg);
+            let sign = if cross.dot(a_b) < 0.0 { -1.0 } else { 1.0 };
+            tans[c] = tg;
+            bitans[c] = cross * sign;
+        }
+        out.push(Tri {
+            p: raw.p,
+            n: raw.n,
+            uv: raw.uv,
+            c: raw.c,
+            t: tans,
+            bt: bitans,
+            valid: raw.valid,
         });
     }
     out
@@ -301,29 +389,52 @@ fn shade(
     };
     let p = p - n * step;
     let gl = if gl > 1e-6 { gl } else { 1.0 };
+    // Selective bake weight: 1 outside selective mode, otherwise the soft lasso selection.
+    // Unselected texels keep the neutral value (AO 1.0, cavity and curvature 0.5).
+    let sel = if opts.select_only {
+        sampler.selection_world(p)
+    } else {
+        1.0
+    };
     match kind {
         MapKind::Normal => {
             let (x, y, z) = if opts.normal_space == NormalSpace::Object {
                 (n.x, n.y, n.z)
             } else {
-                let t = tri.tangent;
-                let tn = (t - n * n.dot(t)).normalize_or_zero();
-                let bn = if tn.length_squared() > 1e-12 {
-                    n.cross(tn)
+                // Smoothed per-vertex tangent frame, interpolated across the triangle and
+                // orthonormalised against the low-mesh normal (seam aware).
+                let nm = if n_mesh.length_squared() > 1e-12 {
+                    n_mesh.normalize()
                 } else {
-                    tri.bitangent
+                    Vec3::Y
                 };
-                (n.dot(tn), n.dot(bn), n.dot(n))
+                let t_acc = tri.tan(b);
+                let bt_acc = tri.bitan(b);
+                let mut tn = t_acc - nm * nm.dot(t_acc);
+                if tn.length_squared() < 1e-20 {
+                    let t0 = tri.tan([1.0, 0.0, 0.0]);
+                    tn = t0 - nm * nm.dot(t0);
+                }
+                let tn = tn.normalize_or_zero();
+                let cross = nm.cross(tn);
+                let sign = if cross.dot(bt_acc) < 0.0 { -1.0 } else { 1.0 };
+                let bn = cross * sign;
+                (n.dot(tn), n.dot(bn), n.dot(nm))
             };
             out[0] = x * 0.5 + 0.5;
             out[1] = y * 0.5 + 0.5;
             out[2] = z * 0.5 + 0.5;
             3
         }
-        MapKind::Ao => {
+        MapKind::Ao | MapKind::AoWide => {
+            let wide = matches!(kind, MapKind::AoWide);
             let n_dirs = opts.ao_directions as usize;
             let n_steps = opts.ao_steps as usize;
-            let ao_r = opts.ao_radius_voxels * voxel;
+            let ao_r = if wide {
+                opts.ao_wide_radius_voxels
+            } else {
+                opts.ao_radius_voxels
+            } * voxel;
             let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
             let t1 = n.cross(helper).normalize_or_zero();
             let t2 = n.cross(t1);
@@ -357,7 +468,8 @@ fn shade(
                     h *= 1.65;
                 }
             }
-            out[0] = if wsum > 0.0 { 1.0 - acc / wsum } else { 1.0 };
+            let ao = if wsum > 0.0 { 1.0 - acc / wsum } else { 1.0 };
+            out[0] = 1.0 - sel * (1.0 - ao);
             1
         }
         MapKind::Cavity => {
@@ -368,11 +480,17 @@ fn shade(
                 sum += sampler.sample_world(p + ax * cav_r) + sampler.sample_world(p - ax * cav_r);
             }
             let lap = (sum - 6.0 * f0) / (6.0 * cav_r);
-            out[0] = 0.5 + 0.5 * lap * 6.0;
+            let cav = 0.5 + 0.5 * lap * 6.0;
+            out[0] = 0.5 + sel * (cav - 0.5);
             1
         }
-        MapKind::Curvature => {
-            let cav_r = opts.cavity_radius_voxels * voxel;
+        MapKind::Curvature | MapKind::CurvatureWide => {
+            let wide = matches!(kind, MapKind::CurvatureWide);
+            let cav_r = if wide {
+                opts.curvature_wide_radius_voxels
+            } else {
+                opts.cavity_radius_voxels
+            } * voxel;
             let f0 = sampler.sample_world(p);
             let mut sum = 0.0f32;
             for ax in AXES {
@@ -382,7 +500,8 @@ fn shade(
             // field is lap / (2 |grad|).
             let lap = (sum - 6.0 * f0) / (cav_r * cav_r);
             let kappa = lap / (2.0 * gl.max(1e-6));
-            out[0] = 0.5 + 0.5 * (kappa * cav_r * 2.0).clamp(-1.0, 1.0);
+            let k = 0.5 + 0.5 * (kappa * cav_r * 2.0).clamp(-1.0, 1.0);
+            out[0] = 0.5 + sel * (k - 0.5);
             1
         }
         MapKind::Thickness => {
@@ -905,4 +1024,561 @@ pub fn import_mask_map(
         }
     }
     Ok(grown.into_iter().collect())
+}
+
+// ---------------------------------------------------------------------------------------
+// High-to-low cage baking (v1.7.0)
+// ---------------------------------------------------------------------------------------
+
+/// High source for a cage bake: the high multires field, or a separate triangle mesh.
+pub enum CageHigh<'a> {
+    /// High field (a higher multires level). Supports normal, AO and curvature.
+    Volume(&'a Volume),
+    /// Separate high mesh (OBJ). Supports the normal map only.
+    Mesh(&'a Mesh),
+}
+
+struct BvhTri {
+    p: [Vec3; 3],
+    n: [Vec3; 3],
+}
+
+struct BvhNode {
+    lo: Vec3,
+    hi: Vec3,
+    left: i32,
+    right: i32,
+    start: u32,
+    count: u32,
+}
+
+/// Small binary BVH over a high triangle mesh for cage ray casts.
+struct Bvh {
+    tris: Vec<BvhTri>,
+    order: Vec<u32>,
+    nodes: Vec<BvhNode>,
+    diag: f32,
+}
+
+impl Bvh {
+    fn build(mesh: &Mesh) -> Self {
+        let normals: Vec<[f32; 3]> = if mesh.normals.len() == mesh.positions.len() {
+            mesh.normals.clone()
+        } else {
+            Mesh::compute_normals(&mesh.positions, &mesh.indices)
+        };
+        let mut tris = Vec::with_capacity(mesh.triangle_count());
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if a >= mesh.positions.len() || b >= mesh.positions.len() || c >= mesh.positions.len() {
+                continue;
+            }
+            let p = [
+                Vec3::from_array(mesh.positions[a]),
+                Vec3::from_array(mesh.positions[b]),
+                Vec3::from_array(mesh.positions[c]),
+            ];
+            let face = (p[1] - p[0]).cross(p[2] - p[0]);
+            let f_n = if face.length_squared() > 1e-24 {
+                face.normalize()
+            } else {
+                Vec3::Y
+            };
+            let mut n = [
+                Vec3::from_array(normals[a]),
+                Vec3::from_array(normals[b]),
+                Vec3::from_array(normals[c]),
+            ];
+            for v in n.iter_mut() {
+                if v.length_squared() < 1e-20 {
+                    *v = f_n;
+                }
+            }
+            tris.push(BvhTri { p, n });
+        }
+        let mut order: Vec<u32> = (0..tris.len() as u32).collect();
+        let mut nodes = Vec::new();
+        if !tris.is_empty() {
+            build_bvh_node(&tris, &mut order, 0, tris.len() as u32, &mut nodes);
+        }
+        let (lo, hi) = mesh.bounds().unwrap_or(([0.0; 3], [0.0; 3]));
+        let diag = (Vec3::from_array(hi) - Vec3::from_array(lo))
+            .length()
+            .max(1e-3);
+        Self {
+            tris,
+            order,
+            nodes,
+            diag,
+        }
+    }
+
+    /// Nearest hit along `dir` within `t_max`: returns `(hit point, interpolated normal)`.
+    fn intersect(&self, origin: Vec3, dir: Vec3, t_max: f32) -> Option<(Vec3, Vec3)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best = t_max;
+        let mut hit: Option<(Vec3, Vec3)> = None;
+        let mut stack = vec![0i32];
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            let Some(t0) = ray_aabb(origin, dir, node.lo, node.hi) else {
+                continue;
+            };
+            if t0 > best {
+                continue;
+            }
+            if node.left < 0 {
+                for k in 0..node.count {
+                    let ti = self.order[(node.start + k) as usize] as usize;
+                    let tri = &self.tris[ti];
+                    if let Some((t, u, v)) = ray_triangle(origin, dir, tri.p) {
+                        if t < best {
+                            best = t;
+                            let w = 1.0 - u - v;
+                            let n =
+                                (tri.n[0] * w + tri.n[1] * u + tri.n[2] * v).normalize_or_zero();
+                            hit = Some((origin + dir * t, n));
+                        }
+                    }
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+        hit
+    }
+}
+
+fn build_bvh_node(
+    tris: &[BvhTri],
+    order: &mut [u32],
+    start: u32,
+    end: u32,
+    nodes: &mut Vec<BvhNode>,
+) -> i32 {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    let mut clo = Vec3::splat(f32::INFINITY);
+    let mut chi = Vec3::splat(f32::NEG_INFINITY);
+    for &ti in &order[start as usize..end as usize] {
+        let t = &tris[ti as usize];
+        for p in t.p {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let c = (t.p[0] + t.p[1] + t.p[2]) / 3.0;
+        clo = clo.min(c);
+        chi = chi.max(c);
+    }
+    let idx = nodes.len() as i32;
+    let count = end - start;
+    if count <= 4 {
+        nodes.push(BvhNode {
+            lo,
+            hi,
+            left: -1,
+            right: -1,
+            start,
+            count,
+        });
+        return idx;
+    }
+    // Split on the longest centroid axis at the median.
+    let ext = chi - clo;
+    let axis = if ext.x >= ext.y && ext.x >= ext.z {
+        0
+    } else if ext.y >= ext.z {
+        1
+    } else {
+        2
+    };
+    let slice = &mut order[start as usize..end as usize];
+    let mid_off = slice.len() / 2;
+    slice.select_nth_unstable_by(mid_off, |&a, &b| {
+        let ca = (tris[a as usize].p[0] + tris[a as usize].p[1] + tris[a as usize].p[2]) / 3.0;
+        let cb = (tris[b as usize].p[0] + tris[b as usize].p[1] + tris[b as usize].p[2]) / 3.0;
+        ca[axis]
+            .partial_cmp(&cb[axis])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mid = start + mid_off as u32;
+    nodes.push(BvhNode {
+        lo,
+        hi,
+        left: 0,
+        right: 0,
+        start,
+        count: 0,
+    });
+    let left = build_bvh_node(tris, order, start, mid, nodes);
+    let right = build_bvh_node(tris, order, mid, end, nodes);
+    nodes[idx as usize].left = left;
+    nodes[idx as usize].right = right;
+    idx
+}
+
+/// Ray-box entry distance (0 when the origin is inside), or `None` on a miss.
+fn ray_aabb(origin: Vec3, dir: Vec3, lo: Vec3, hi: Vec3) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = f32::INFINITY;
+    for a in 0..3 {
+        let o = origin[a];
+        let d = dir[a];
+        if d.abs() < 1e-12 {
+            if o < lo[a] || o > hi[a] {
+                return None;
+            }
+        } else {
+            let mut t0 = (lo[a] - o) / d;
+            let mut t1 = (hi[a] - o) / d;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            tmin = tmin.max(t0);
+            tmax = tmax.min(t1);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+/// Möller–Trumbore ray-triangle intersection: returns `(t, u, v)`.
+fn ray_triangle(origin: Vec3, dir: Vec3, p: [Vec3; 3]) -> Option<(f32, f32, f32)> {
+    let e1 = p[1] - p[0];
+    let e2 = p[2] - p[0];
+    let pvec = dir.cross(e2);
+    let det = e1.dot(pvec);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let tvec = origin - p[0];
+    let u = tvec.dot(pvec) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let qvec = tvec.cross(e1);
+    let v = dir.dot(qvec) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = e2.dot(qvec) * inv;
+    if t < 1e-6 {
+        return None;
+    }
+    Some((t, u, v))
+}
+
+/// AO value at a high hit point, sampled from the high field.
+#[allow(clippy::too_many_arguments)]
+fn ao_at(
+    sampler: &mut FieldSampler,
+    p: Vec3,
+    n: Vec3,
+    voxel: f32,
+    directions: usize,
+    steps: usize,
+    radius_voxels: f32,
+) -> f32 {
+    let ao_r = radius_voxels * voxel;
+    let helper = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let t1 = n.cross(helper).normalize_or_zero();
+    let t2 = n.cross(t1);
+    let start = p + n * (voxel * 0.5);
+    let mut acc = 0.0f32;
+    let mut wsum = 0.0f32;
+    let edge = gouge_core::BAND * voxel * 0.9;
+    for k in 0..directions {
+        let z = 0.12 + 0.86 * (k as f32 + 0.5) / directions as f32;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let phi = k as f32 * 2.399_963_2;
+        let (sp, cp) = phi.sin_cos();
+        let ld = t1 * (cp * r) + t2 * (sp * r) + n * z;
+        let mut h = voxel * 1.6;
+        for _ in 0..steps {
+            if h > ao_r {
+                break;
+            }
+            let w = 1.0 - 0.5 * (h / ao_r);
+            let d = sampler.sample_world(start + ld * h);
+            let blocked = if d >= edge {
+                0.0
+            } else if d <= -edge {
+                1.0
+            } else {
+                let along = d / z.max(0.05);
+                ((h - along) / h).clamp(0.0, 1.0)
+            };
+            acc += blocked * w;
+            wsum += w;
+            h *= 1.65;
+        }
+    }
+    if wsum > 0.0 {
+        1.0 - acc / wsum
+    } else {
+        1.0
+    }
+}
+
+/// Curvature value at a high hit point, sampled from the high field (0.5 = flat).
+fn curvature_at(sampler: &mut FieldSampler, p: Vec3, voxel: f32, radius_voxels: f32) -> f32 {
+    let r = radius_voxels * voxel;
+    let f0 = sampler.sample_world(p);
+    let g = sampler.gradient_world(p);
+    let gl = g.length();
+    let mut sum = 0.0f32;
+    for ax in AXES {
+        sum += sampler.sample_world(p + ax * r) + sampler.sample_world(p - ax * r);
+    }
+    let lap = (sum - 6.0 * f0) / (r * r);
+    let kappa = lap / (2.0 * gl.max(1e-6));
+    0.5 + 0.5 * (kappa * r * 2.0).clamp(-1.0, 1.0)
+}
+
+/// Bake normal, AO and curvature maps from a high source down onto `low_mesh` and its UV
+/// layout through a cage. For every UV texel the low surface point `p` and low normal `n`
+/// start a ray at `p + n * envelope` along `-n`; the first high surface hit gives the high
+/// normal, which becomes the tangent-space normal map in the low mesh's smoothed per-vertex
+/// tangent frame. AO and curvature are measured on the high field at the hit point; a
+/// separate high mesh supports the normal map only. Deterministic; rows run in parallel.
+pub fn bake_cage_maps(
+    low_mesh: &Mesh,
+    uv: &UvLayout,
+    high: CageHigh<'_>,
+    opts: &CageBakeOptions,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<UvBakeResult, String> {
+    use gouge_core::bake::CAGE_MAP_NAMES;
+    opts.validate()?;
+    if !uv.matches_mesh(low_mesh.positions.len(), low_mesh.triangle_count()) {
+        return Err(format!(
+            "UV layout does not match the mesh (layout: {} vertices / {} triangles, mesh: {} vertices / {} triangles): unwrap again",
+            uv.vertices,
+            uv.triangles,
+            low_mesh.positions.len(),
+            low_mesh.triangle_count()
+        ));
+    }
+    if low_mesh.positions.is_empty() || low_mesh.indices.len() < 3 {
+        return Err("cannot bake an empty mesh".to_owned());
+    }
+    if matches!(high, CageHigh::Mesh(_)) && (opts.ao || opts.curvature) {
+        return Err(
+            "cage AO and curvature maps need the high field (a multires level); a separate high mesh supports the normal map only (enable only normal)"
+                .to_owned(),
+        );
+    }
+    let tris = build_tris(low_mesh, uv);
+    let enabled: Vec<usize> = (0..CAGE_MAP_NAMES.len())
+        .filter(|&i| opts.enabled(CAGE_MAP_NAMES[i]))
+        .collect();
+    if enabled.is_empty() {
+        return Err("no maps selected".to_owned());
+    }
+    let bvh = match &high {
+        CageHigh::Mesh(m) => Some(Bvh::build(m)),
+        _ => None,
+    };
+    let volume = match &high {
+        CageHigh::Volume(v) => Some(*v),
+        _ => None,
+    };
+    let high_diag = match &high {
+        CageHigh::Mesh(_) => bvh.as_ref().map(|b| b.diag).unwrap_or(1.0),
+        CageHigh::Volume(v) => v.bounds().map(|(lo, hi)| (hi - lo).length()).unwrap_or(1.0),
+    };
+    let max_t = opts.envelope * 2.0 + high_diag;
+    let total_rows: usize = enabled
+        .iter()
+        .map(|&i| opts.res_for(CAGE_MAP_NAMES[i]) as usize)
+        .sum();
+    let done = AtomicUsize::new(0);
+    progress(0.0);
+    let start = Instant::now();
+    let mut files: Vec<BakeFile> = Vec::with_capacity(enabled.len());
+    let mut coverage = 0.0f32;
+    let mut coverage_res = 0u32;
+    for &mi in &enabled {
+        let name = CAGE_MAP_NAMES[mi];
+        let kind = match mi {
+            0 => MapKind::Normal,
+            1 => MapKind::Ao,
+            _ => MapKind::Curvature,
+        };
+        let res = opts.res_for(name);
+        let ch = kind.channels();
+        let (g, cells) = build_grid(&tris, res);
+        let rows: Vec<u32> = (0..res).collect();
+        let row_results: Vec<Vec<f32>> = threads::map_chunks(&rows, |chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            let mut sampler = volume.map(FieldSampler::new);
+            for &iy in chunk {
+                let mut row = vec![f32::NAN; res as usize * ch];
+                let cy = (iy as usize * g) / res as usize;
+                for ix in 0..res as usize {
+                    let cx = (ix * g) / res as usize;
+                    let cell = &cells[cy * g + cx];
+                    if cell.is_empty() {
+                        continue;
+                    }
+                    let q = Vec2::new(
+                        (ix as f32 + 0.5) / res as f32,
+                        1.0 - (iy as f32 + 0.5) / res as f32,
+                    );
+                    for &ti in cell {
+                        let tri = &tris[ti as usize];
+                        let Some(b) = barycentric(tri.uv, q) else {
+                            continue;
+                        };
+                        let p = tri.p(b);
+                        let n_low = tri.n(b).normalize_or_zero();
+                        if n_low.length_squared() < 0.5 {
+                            continue;
+                        }
+                        let origin = p + n_low * opts.envelope;
+                        let dir = -n_low;
+                        let mut hit: Option<(Vec3, Vec3)> = None;
+                        if let Some(s) = sampler.as_mut() {
+                            let voxel = s.voxel();
+                            let eps = voxel * 0.35;
+                            let mut t = 0.0f32;
+                            for _ in 0..1024 {
+                                let ph = origin + dir * t;
+                                let f = s.sample_world(ph);
+                                if !f.is_finite() {
+                                    break;
+                                }
+                                if f < eps {
+                                    let gr = s.gradient_world(ph);
+                                    let gl = gr.length();
+                                    if gl > 1e-6 {
+                                        let nh = gr / gl;
+                                        let step = (f / gl).clamp(-voxel * 2.0, voxel * 2.0);
+                                        hit = Some((ph - nh * step, nh));
+                                    } else {
+                                        hit = Some((ph, n_low));
+                                    }
+                                    break;
+                                }
+                                let far = f >= gouge_core::BAND * voxel * 0.9;
+                                let step = if far {
+                                    (f * 1.8).max(voxel * 2.0)
+                                } else {
+                                    (f * 0.85).max(voxel * 0.25)
+                                };
+                                t += step;
+                                if t > max_t {
+                                    break;
+                                }
+                            }
+                        } else if let Some(bvh) = &bvh {
+                            hit = bvh.intersect(origin, dir, max_t);
+                        }
+                        let Some((ph, nh)) = hit else {
+                            continue;
+                        };
+                        let dst = ix * ch;
+                        match kind {
+                            MapKind::Normal => {
+                                // High normal in the low mesh's smoothed vertex tangent frame.
+                                let nm = n_low;
+                                let t_acc = tri.tan(b);
+                                let bt_acc = tri.bitan(b);
+                                let mut tn = t_acc - nm * nm.dot(t_acc);
+                                if tn.length_squared() < 1e-20 {
+                                    let t0 = tri.tan([1.0, 0.0, 0.0]);
+                                    tn = t0 - nm * nm.dot(t0);
+                                }
+                                let tn = tn.normalize_or_zero();
+                                let cross = nm.cross(tn);
+                                let sign = if cross.dot(bt_acc) < 0.0 { -1.0 } else { 1.0 };
+                                let bn = cross * sign;
+                                row[dst] = nh.dot(tn) * 0.5 + 0.5;
+                                row[dst + 1] = nh.dot(bn) * 0.5 + 0.5;
+                                row[dst + 2] = nh.dot(nm) * 0.5 + 0.5;
+                            }
+                            MapKind::Ao => {
+                                let s = sampler.as_mut().expect("high field for AO");
+                                let voxel = s.voxel();
+                                let ao = ao_at(
+                                    s,
+                                    ph,
+                                    nh,
+                                    voxel,
+                                    opts.ao_directions as usize,
+                                    opts.ao_steps as usize,
+                                    opts.ao_radius_voxels,
+                                );
+                                let sel = if opts.select_only {
+                                    s.selection_world(ph)
+                                } else {
+                                    1.0
+                                };
+                                row[dst] = 1.0 - sel * (1.0 - ao);
+                            }
+                            _ => {
+                                let s = sampler.as_mut().expect("high field for curvature");
+                                let voxel = s.voxel();
+                                let k = curvature_at(s, ph, voxel, opts.curvature_radius_voxels);
+                                let sel = if opts.select_only {
+                                    s.selection_world(ph)
+                                } else {
+                                    1.0
+                                };
+                                row[dst] = 0.5 + sel * (k - 0.5);
+                            }
+                        }
+                        break;
+                    }
+                }
+                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                progress((d as f32 / total_rows as f32).clamp(0.0, 1.0));
+                out.push(row);
+            }
+            out
+        });
+        let mut buf: Vec<f32> = Vec::with_capacity(res as usize * res as usize * ch);
+        for row in row_results {
+            buf.extend_from_slice(&row);
+        }
+        let covered = buf.iter().step_by(ch).filter(|v| !v.is_nan()).count();
+        if res >= coverage_res {
+            coverage_res = res;
+            coverage = covered as f32 / (res as f32 * res as f32);
+        }
+        pad_buffer(&mut buf, res, ch, opts.padding);
+        let data = encode_map(kind, res, &buf, opts.format)?;
+        let file_name = match opts.format {
+            BakeFormat::Png8 => format!("{name}.png"),
+            BakeFormat::Png16 => format!("{name}_16.png"),
+            BakeFormat::Exr => format!("{name}.exr"),
+        };
+        files.push(BakeFile {
+            map: name.to_owned(),
+            file_name,
+            width: res,
+            height: res,
+            bytes: data.len() as u64,
+            format: opts.format.name().to_owned(),
+            data,
+        });
+    }
+    progress(1.0);
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok(UvBakeResult {
+        space: "cage".to_owned(),
+        resolution: opts.resolution,
+        normal_space: "tangent".to_owned(),
+        format: opts.format.name().to_owned(),
+        files,
+        coverage,
+        islands: uv.islands.len(),
+        ms,
+    })
 }

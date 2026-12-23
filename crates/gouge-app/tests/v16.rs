@@ -301,6 +301,15 @@ fn v16_screenshot_new_panels_both_themes() {
         no_shell_copy: false,
         rays: None,
         cone_deg: None,
+        cage_envelope: None,
+        cage_preview: false,
+        bake_select: false,
+        bake_wide: false,
+        lasso: None,
+        lasso_feather: None,
+        seams: None,
+        uv_new_set: false,
+        turntable: false,
     };
 
     // Sculpt tab with the clip-curve brush and its Cut row, both themes.

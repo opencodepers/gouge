@@ -193,8 +193,22 @@ pub struct BakeResult {
     pub ms: f64,
 }
 
-/// Map names of a UV-space bake, in output order.
-pub const UV_MAP_NAMES: [&str; 6] = ["normal", "ao", "cavity", "curvature", "thickness", "color"];
+/// Map names of a UV-space bake, in output order. The last two are the multi-scale maps
+/// (v1.7.0): `ao_wide` and `curvature_wide` use wider sample radii than `ao` and `curvature`.
+pub const UV_MAP_NAMES: [&str; 8] = [
+    "normal",
+    "ao",
+    "cavity",
+    "curvature",
+    "thickness",
+    "color",
+    "ao_wide",
+    "curvature_wide",
+];
+/// Default wide AO radius in voxels of the active level (four times the default AO radius).
+pub const DEFAULT_AO_WIDE_RADIUS_VOXELS: f32 = 64.0;
+/// Default wide curvature radius in voxels of the active level (four times the default).
+pub const DEFAULT_CURVATURE_WIDE_RADIUS_VOXELS: f32 = 16.0;
 
 /// Output format of baked maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,7 +306,7 @@ pub struct UvBakeOptions {
     /// Default square output size in pixels for maps without their own resolution.
     pub resolution: u32,
     /// Per-map resolution in `UV_MAP_NAMES` order; 0 uses `resolution`.
-    pub map_res: [u32; 6],
+    pub map_res: [u32; 8],
     pub normal: bool,
     pub ao: bool,
     pub cavity: bool,
@@ -300,6 +314,18 @@ pub struct UvBakeOptions {
     pub thickness: bool,
     /// Per-vertex polypaint colour map (through the UV layout).
     pub color: bool,
+    /// Wide-radius ambient occlusion map `ao_wide` (multi-scale AO).
+    pub ao_wide: bool,
+    /// Wide-radius curvature map `curvature_wide` (multi-scale curvature).
+    pub curvature_wide: bool,
+    /// AO trace length of `ao_wide` in voxels of the active level.
+    pub ao_wide_radius_voxels: f32,
+    /// Laplacian radius of `curvature_wide` in voxels of the active level.
+    pub curvature_wide_radius_voxels: f32,
+    /// Selective bake: AO, cavity and curvature only change texels inside the lasso selection.
+    /// Unselected texels keep the neutral value (AO 1.0, cavity and curvature 0.5); soft
+    /// selection weights blend between the neutral value and the baked value.
+    pub select_only: bool,
     pub format: BakeFormat,
     pub normal_space: NormalSpace,
     /// Hemisphere directions sampled for ambient occlusion (1 to 64).
@@ -323,13 +349,18 @@ impl Default for UvBakeOptions {
     fn default() -> Self {
         Self {
             resolution: 1024,
-            map_res: [0; 6],
+            map_res: [0; 8],
             normal: true,
             ao: true,
             cavity: true,
             curvature: false,
             thickness: false,
             color: false,
+            ao_wide: false,
+            curvature_wide: false,
+            ao_wide_radius_voxels: DEFAULT_AO_WIDE_RADIUS_VOXELS,
+            curvature_wide_radius_voxels: DEFAULT_CURVATURE_WIDE_RADIUS_VOXELS,
+            select_only: false,
             format: BakeFormat::Png8,
             normal_space: NormalSpace::Tangent,
             ao_directions: 12,
@@ -357,6 +388,8 @@ impl UvBakeOptions {
             && !self.curvature
             && !self.thickness
             && !self.color
+            && !self.ao_wide
+            && !self.curvature_wide
     }
 
     /// True when the named map is selected.
@@ -368,6 +401,8 @@ impl UvBakeOptions {
             "curvature" => self.curvature,
             "thickness" => self.thickness,
             "color" => self.color,
+            "ao_wide" => self.ao_wide,
+            "curvature_wide" => self.curvature_wide,
             _ => false,
         }
     }
@@ -398,9 +433,17 @@ impl UvBakeOptions {
         }
         if self.no_maps() {
             return Err(
-                "no maps selected: enable at least one of normal, ao, cavity, curvature, thickness, color"
+                "no maps selected: enable at least one of normal, ao, cavity, curvature, thickness, color, ao_wide, curvature_wide"
                     .to_owned(),
             );
+        }
+        if !(self.ao_wide_radius_voxels.is_finite() && self.ao_wide_radius_voxels > 0.0) {
+            return Err("ao_wide_radius_voxels must be positive".to_owned());
+        }
+        if !(self.curvature_wide_radius_voxels.is_finite()
+            && self.curvature_wide_radius_voxels > 0.0)
+        {
+            return Err("curvature_wide_radius_voxels must be positive".to_owned());
         }
         if !(1..=64).contains(&self.ao_directions) {
             return Err("ao_directions must be in 1..=64".to_owned());
@@ -419,6 +462,134 @@ impl UvBakeOptions {
         }
         if !(self.thickness_max_voxels.is_finite() && self.thickness_max_voxels > 0.0) {
             return Err("thickness_max_voxels must be positive".to_owned());
+        }
+        if self.padding > 32 {
+            return Err("padding must be in 0..=32 pixels".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Map names of a high-to-low cage bake, in output order.
+pub const CAGE_MAP_NAMES: [&str; 3] = ["normal", "ao", "curvature"];
+/// Smallest and largest cage envelope in world units.
+pub const MIN_CAGE_ENVELOPE: f32 = 0.0;
+pub const MAX_CAGE_ENVELOPE: f32 = 2.0;
+
+/// Settings for a high-to-low cage bake: cast from a cage around the low mesh (the active
+/// level's mesh) inward to the high source and bake the detail into the low mesh's UV layout
+/// and smoothed vertex tangent frame.
+#[derive(Clone, Debug)]
+pub struct CageBakeOptions {
+    /// Default square output size in pixels.
+    pub resolution: u32,
+    /// Per-map resolution in `CAGE_MAP_NAMES` order; 0 uses `resolution`.
+    pub map_res: [u32; 3],
+    /// Cage envelope in world units: the ray for every low surface point starts at
+    /// `point + normal * envelope` and marches inward along `-normal` to the high surface.
+    pub envelope: f32,
+    pub normal: bool,
+    pub ao: bool,
+    pub curvature: bool,
+    pub format: BakeFormat,
+    /// Hemisphere directions sampled for ambient occlusion (1 to 64).
+    pub ao_directions: u32,
+    /// Distance samples along each AO direction (1 to 16).
+    pub ao_steps: u32,
+    /// AO trace length in voxels of the high level.
+    pub ao_radius_voxels: f32,
+    /// Sphere radius of the curvature Laplacian, in voxels of the high level.
+    pub curvature_radius_voxels: f32,
+    /// Edge bleed in pixels around UV islands (0 to 32).
+    pub padding: u32,
+    /// Selective bake: AO and curvature only change texels inside the lasso selection.
+    pub select_only: bool,
+}
+
+impl Default for CageBakeOptions {
+    fn default() -> Self {
+        Self {
+            resolution: 1024,
+            map_res: [0; 3],
+            envelope: 0.05,
+            normal: true,
+            ao: true,
+            curvature: true,
+            format: BakeFormat::Png8,
+            ao_directions: 12,
+            ao_steps: 6,
+            ao_radius_voxels: 16.0,
+            curvature_radius_voxels: 4.0,
+            padding: 4,
+            select_only: false,
+        }
+    }
+}
+
+impl CageBakeOptions {
+    /// Index of a map name in `CAGE_MAP_NAMES`.
+    pub fn map_index(name: &str) -> Option<usize> {
+        CAGE_MAP_NAMES.iter().position(|n| *n == name)
+    }
+
+    /// True when the named map is selected.
+    pub fn enabled(&self, name: &str) -> bool {
+        match name {
+            "normal" => self.normal,
+            "ao" => self.ao,
+            "curvature" => self.curvature,
+            _ => false,
+        }
+    }
+
+    /// Output resolution of the named map.
+    pub fn res_for(&self, name: &str) -> u32 {
+        match Self::map_index(name) {
+            Some(i) if self.map_res[i] != 0 => self.map_res[i],
+            _ => self.resolution,
+        }
+    }
+
+    /// Validate the options against the supported ranges.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&self.resolution) {
+            return Err(format!(
+                "bake resolution {} is outside {MIN_RESOLUTION}..={MAX_RESOLUTION}",
+                self.resolution
+            ));
+        }
+        for (i, name) in CAGE_MAP_NAMES.iter().enumerate() {
+            let r = self.map_res[i];
+            if r != 0 && !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&r) {
+                return Err(format!(
+                    "{name} resolution {r} is outside {MIN_RESOLUTION}..={MAX_RESOLUTION}"
+                ));
+            }
+        }
+        if !(self.envelope.is_finite()
+            && (MIN_CAGE_ENVELOPE..=MAX_CAGE_ENVELOPE).contains(&self.envelope))
+        {
+            return Err(format!(
+                "cage envelope {:.3} is outside {MIN_CAGE_ENVELOPE}..={MAX_CAGE_ENVELOPE}",
+                self.envelope
+            ));
+        }
+        if !self.normal && !self.ao && !self.curvature {
+            return Err(
+                "no maps selected: enable at least one of normal, ao, curvature".to_owned(),
+            );
+        }
+        if !(1..=64).contains(&self.ao_directions) {
+            return Err("ao_directions must be in 1..=64".to_owned());
+        }
+        if !(1..=16).contains(&self.ao_steps) {
+            return Err("ao_steps must be in 1..=16".to_owned());
+        }
+        if !(self.ao_radius_voxels.is_finite() && self.ao_radius_voxels > 0.0) {
+            return Err("ao_radius_voxels must be positive".to_owned());
+        }
+        if !(self.curvature_radius_voxels.is_finite() && self.curvature_radius_voxels > 0.0) {
+            return Err("curvature_radius_voxels must be positive".to_owned());
         }
         if self.padding > 32 {
             return Err("padding must be in 0..=32 pixels".to_owned());
@@ -553,6 +724,15 @@ impl<'a> FieldSampler<'a> {
     #[inline]
     pub fn sample_world(&mut self, w: Vec3) -> f32 {
         self.sample_grid((w - self.vol.origin) * self.res) * self.voxel
+    }
+
+    /// Soft lasso selection weight at a world position (nearest cell), in `0..=1`.
+    pub fn selection_world(&mut self, w: Vec3) -> f32 {
+        let g = self.vol.world_to_grid(w);
+        self.vol
+            .selection_at([g.x.round() as i32, g.y.round() as i32, g.z.round() as i32])
+            as f32
+            / 255.0
     }
 
     /// Gradient at a world position in world units (central differences on the world grid).

@@ -1,6 +1,24 @@
 # Brushes and falloff
 
-Gouge v1.5.0 has 17 sculpt brushes: **draw**, **inflate**, **smooth**, **flatten**, **clay**, **trim**, **polish**, **pinch**, **grab**, **mask**, **unmask** and the six hard-surface brushes **hpolish**, **planar**, **trim-outer**, **trim-inner**, **clip-curve** and **flatten-plane**. Every brush runs on the sparse signed-distance field, skips masked cells, and follows the document symmetry (X/Y/Z mirrors and radial around Y). Stroke points snap to the surface, dabs are spaced along the path, and one stroke is one undo step.
+Gouge v1.7.0 has 17 sculpt brushes: **draw**, **inflate**, **smooth**, **flatten**, **clay**, **trim**, **polish**, **pinch**, **grab**, **mask**, **unmask** and the six hard-surface brushes **hpolish**, **planar**, **trim-outer**, **trim-inner**, **clip-curve** and **flatten-plane**. Every brush runs on the sparse signed-distance field, skips masked cells, and follows the document symmetry (X/Y/Z mirrors and radial around Y). Stroke points snap to the surface, dabs are spaced along the path, and one stroke is one undo step.
+
+## Lasso and soft selection (v1.7.0)
+
+Selection is not a brush and does not edit the field. A **lasso** is a closed loop of world points; the loop is fitted to a plane (Newell normal through the centroid) and every surface-band cell of the active level whose projected position lies inside the polygon is selected. Each cell carries a weight 0..255 in a sparse selection grid that is separate from the protection mask, so either side can be copied to the other.
+
+- **Modes**: *Replace*, *Add* and *Subtract* (`SelectMode::{Replace, Add, Subtract}`, CLI `--mode replace|add|subtract`, MCP `mode`).
+- **Feather**: a ramp width in world units from the polygon edge inward. 0 gives a hard edge (weight 255 inside); with a feather above zero the weight falls linearly from 255 at the polygon boundary to 0 at `feather` units inside it, which leaves partial weights that act as a soft selection for selective bakes.
+- **Copy to and from the mask**: *To mask* writes the selection into the protection mask block for block and cell for cell (only the 8 x 8 x 8 surface-cube cells, like `mask_all`); *From mask* reads the mask back into the selection. Both are one undo step.
+- **Select all** and **Clear** fill every surface-band cell at full weight or empty the selection.
+- **Selective bakes**: in a UV or cage bake with `--select` / `select_only`, AO is scaled as `1 - w * (1 - AO)` and cavity, curvature and cage curvature as `0.5 + w * (map - 0.5)` by the selection weight `w` at the sampled point. Unselected texels stay neutral (AO 255, cavity and curvature 128). Normal, thickness and colour are not affected. See [BAKING.md](BAKING.md).
+
+Where it lives:
+
+- **Editor, Paint tab, Lasso selection section**: **Replace** / **Add** / **Subtract** buttons, **Feather** drag value (0 to 1 world units), a **Lasso** toggle tool (a left drag in the viewport collects surface hit points and closes the loop on release as one undo step; the loop is drawn while dragging), **Select all**, **Clear**, **To mask**, **From mask** and a selected-cell readout. The Paint view row adds a **Select** view that shades the selection in blue; the lasso tool does not sculpt.
+- **CLI**: `gouge select PATH --points "x,y,z;..." [--mode replace|add|subtract] [--feather F]` and the helpers `--all`, `--clear`, `--to-mask`, `--from-mask`; batch step `select` with the same fields.
+- **MCP**: `lasso_select {points, mode?, feather?, all?, clear?, to_mask?, from_mask?}` and `selection_info {}`.
+
+Limits: the lasso is a flat polygon projected onto its fitted plane, so a loop that wraps around the far side of the model selects everything inside the plane projection (both the front and the back); the selection lives on the active level; there is no rectangle, ellipse, brush-style or grow/shrink selection beyond the mask operators on the Topology tab. The **Paint seams** tool on the UV tab (v1.7.0) is a viewport drag in the same style but paints seam edges, not selection: see [BAKING.md](BAKING.md).
 
 ## Brush list
 

@@ -78,6 +78,8 @@ pub struct BlockSnapshot {
     pub groups: Vec<(BCoord, Option<Box<[u8; BLOCK_POINTS]>>)>,
     /// Polypaint colour blocks: `None` means the block had no colour data.
     pub colors: Vec<(BCoord, Option<Box<[u8; COLOR_BLOCK_BYTES]>>)>,
+    /// Lasso selection blocks (v1.7.0): `None` means the block had no selection data.
+    pub selections: Vec<(BCoord, Option<Box<[u8; BLOCK_POINTS]>>)>,
 }
 
 impl BlockSnapshot {
@@ -86,6 +88,7 @@ impl BlockSnapshot {
             && self.masks.is_empty()
             && self.groups.is_empty()
             && self.colors.is_empty()
+            && self.selections.is_empty()
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -110,6 +113,11 @@ impl BlockSnapshot {
                 bytes += std::mem::size_of_val(&**c);
             }
         }
+        for (_, sel) in &self.selections {
+            if let Some(s) = sel {
+                bytes += std::mem::size_of_val(&**s);
+            }
+        }
         bytes
     }
 }
@@ -123,6 +131,8 @@ pub struct VolumeStats {
     pub mask_blocks: usize,
     pub group_blocks: usize,
     pub color_blocks: usize,
+    /// Lasso selection blocks (v1.7.0).
+    pub selection_blocks: usize,
     pub active_grid_points: usize,
     pub memory_bytes: usize,
 }
@@ -208,6 +218,9 @@ pub struct Volume {
     group: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>,
     /// Sparse polypaint colours per grid cell: RGB bytes, stored only where painted.
     color: HashMap<BCoord, Box<[u8; COLOR_BLOCK_BYTES]>>,
+    /// Sparse soft lasso selection per grid cell (v1.7.0): 0 = unselected, 255 = fully
+    /// selected. Kept separate from the protection mask so either can be copied to the other.
+    selection: HashMap<BCoord, Box<[u8; BLOCK_POINTS]>>,
 }
 
 impl std::fmt::Debug for Volume {
@@ -219,6 +232,7 @@ impl std::fmt::Debug for Volume {
             .field("mask_blocks", &self.mask.len())
             .field("group_blocks", &self.group.len())
             .field("color_blocks", &self.color.len())
+            .field("selection_blocks", &self.selection.len())
             .finish()
     }
 }
@@ -233,6 +247,7 @@ impl Volume {
             mask: HashMap::new(),
             group: HashMap::new(),
             color: HashMap::new(),
+            selection: HashMap::new(),
         }
     }
 
@@ -646,6 +661,43 @@ impl Volume {
         self.color.len()
     }
 
+    pub fn selection_block_at(&self, b: BCoord) -> Option<Box<[u8; BLOCK_POINTS]>> {
+        self.selection.get(&b).cloned()
+    }
+
+    pub fn set_selection_block(&mut self, b: BCoord, data: Option<Box<[u8; BLOCK_POINTS]>>) {
+        match data {
+            Some(d) => {
+                self.selection.insert(b, d);
+            }
+            None => {
+                self.selection.remove(&b);
+            }
+        }
+    }
+
+    /// Soft selection weight at a grid point: 0 = unselected, 255 = fully selected.
+    pub fn selection_at(&self, p: [i32; 3]) -> u8 {
+        let b = block_of(p);
+        match self.selection.get(&b) {
+            Some(d) => {
+                let l = local_of(p);
+                d[li(l[0], l[1], l[2])]
+            }
+            None => 0,
+        }
+    }
+
+    pub fn selection_coords(&self) -> Vec<BCoord> {
+        let mut coords: Vec<BCoord> = self.selection.keys().copied().collect();
+        coords.sort_unstable();
+        coords
+    }
+
+    pub fn selection_block_count(&self) -> usize {
+        self.selection.len()
+    }
+
     pub fn solid_columns(&self) -> SolidColumns {
         let mut cols: SolidColumns = self.solid.iter().map(|(k, v)| (*k, v.clone())).collect();
         cols.sort_unstable();
@@ -721,6 +773,7 @@ impl Volume {
             snap.masks.push((b, self.mask_block_at(b)));
             snap.groups.push((b, self.group_block_at(b)));
             snap.colors.push((b, self.color_block_at(b)));
+            snap.selections.push((b, self.selection_block_at(b)));
         }
         snap
     }
@@ -739,6 +792,9 @@ impl Volume {
         for (b, col) in &snap.colors {
             self.set_color_block(*b, col.clone());
         }
+        for (b, sel) in &snap.selections {
+            self.set_selection_block(*b, sel.clone());
+        }
     }
 
     pub fn stats(&self) -> VolumeStats {
@@ -751,6 +807,7 @@ impl Volume {
             + self.mask.len() * BLOCK_POINTS
             + self.group.len() * BLOCK_POINTS
             + self.color.len() * COLOR_BLOCK_BYTES
+            + self.selection.len() * BLOCK_POINTS
             + solid_blocks * 8
             + self.solid.len() * 48;
         VolumeStats {
@@ -761,6 +818,7 @@ impl Volume {
             mask_blocks: self.mask.len(),
             group_blocks: self.group.len(),
             color_blocks: self.color.len(),
+            selection_blocks: self.selection.len(),
             active_grid_points: self.blocks.len() * BLOCK_POINTS,
             memory_bytes,
         }

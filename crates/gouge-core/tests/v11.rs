@@ -218,8 +218,8 @@ fn symmetry_round_trips_in_format_v6_and_v5_files_open() {
     save_doc(&doc, &path).unwrap();
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(&bytes[..6], &b"GOUGE\0"[..]);
-    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 9);
-    assert_eq!(fileio::FORMAT_VERSION, 9);
+    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 10);
+    assert_eq!(fileio::FORMAT_VERSION, 10);
     let loaded = load_doc(&path).unwrap();
     assert_eq!(
         loaded.symmetry(),

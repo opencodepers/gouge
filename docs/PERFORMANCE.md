@@ -900,3 +900,93 @@ Triangle count grows with the square of the resolution for a closed surface. Vol
 - **Decimation takes seconds on a half-million-triangle mesh.** 4.9 s for `--decimate 0.25` on 574,696 triangles on 2 vCPU, while plain OBJ writing takes 0.26 s. Decimate for delivery, not in an interactive loop.
 - **A remesh removes higher multires levels.** The undo entry keeps them, so undo restores the stack in-process; the saved file after a remesh has one level.
 - **Old documents open.** Version 1 files load as one-level documents, version 2 files load their level stack, and both save as version 3. Version 3 files need v0.4.0 or later.
+
+## v1.7.0: cage bake, smoothed tangents, lasso selection, seams and UV sets, turntable, multi-scale maps
+
+Measured 2026-12-23 with release binaries on the build VM: **Linux 7.0.0-38-generic x86_64, AMD Ryzen 7 3800X 8-Core Processor, 4 vCPUs visible, 15,988 MiB RAM (15.6 GiB), llvmpipe LLVM 20.1.2** where rendering is involved (CPU/software numbers, not a hardware GPU). Script: `scripts/bench-v17.sh`. Every measured operation ran **3 times**; the table lists the median CLI call time (the three runs are in the script output; the whole call includes process start, document load and save where the command saves). Default threads = 4.
+
+### Lasso and soft selection
+
+Head, res 48: 13,116 vertices, 26,228 triangles, 338 active blocks. Closed world loop on the front, 8 points.
+
+| Operation | Median CLI call | Runs | Result |
+| --- | --- | --- | --- |
+| Lasso replace, feather 0 | 10.35 ms | 10.35 / 15.66 / 7.41 | action `lasso` |
+| Lasso replace, feather 0.05 | 10.76 ms | 10.76 / 14.06 / 7.75 | selected 14,142 cells, full 7,751, partial 6,391 |
+| Lasso add | 7.41 ms | 7.41 / 7.36 / 11.90 | selected grows |
+| Lasso subtract | 9.27 ms | 7.56 / 10.20 / 9.27 | selected shrinks |
+| Select all | 7.38 ms | 6.76 / 7.38 / 9.21 | 173,056 cells in the surface band, 338 blocks |
+| Selection to mask | 9.78 ms | 9.18 / 9.78 / 11.80 | protected 173,056 cells after select all |
+| Mask to selection | 8.63 ms | 8.63 / 10.19 / 7.57 | 173,056 cells copied back |
+
+`band` counts every cell of the 8 x 8 x 8 surface cube in active blocks (338 x 512 = 173,056), the same set `mask_all` protects; the lasso itself selects only cells inside its fitted plane loop.
+
+### Painted seams and UV sets
+
+Head, res 48, unwrapped at the same resolution. Painted seam ring: 24 world points around the equator, snapped, radius 0.02.
+
+| Operation | Median CLI call | Runs | Result |
+| --- | --- | --- | --- |
+| `seam --points ring --radius 0.02` | 28.95 ms | 28.95 / 27.39 / 45.00 | 778 edges, 15.108 units of seam |
+| `unwrap --no-seams` | 479.63 ms | 486.77 / 461.92 / 479.63 | 33 islands, mean distortion 0.0140, density 371.0 px/unit |
+| `unwrap` with the painted ring | 601.35 ms | 594.65 / 601.35 / 615.31 | 448 islands, mean distortion 0.0116, density 329.9 px/unit, 778 painted seams used |
+| `unwrap --add-set` | 628.35 ms | 628.35 / 662.50 / 584.63 | new set kept, active index advances |
+| `uv --list` | 8.69 ms | 8.69 / 9.69 / 7.22 | lists sets with active flag |
+
+A 0.02-unit pen radius still covers a band of mesh edges: the 778 painted edges cut the dense res-48 mesh into 448 small charts. Distortion is slightly lower than the automatic unwrap, the atlas density is lower and the island count is much higher. Raise or lower `--radius` to trade a thin seam line against the number of cut charts.
+
+### Cage high-to-low bake
+
+Head, res 24 low level: 3,264 vertices, 6,524 triangles, 2 levels (high level res 48). Two draw strokes were applied on the high level before stepping back to level 0. Unwrapped at the low level (114 islands with the painted ring). 256 x 256 px, PNG 8-bit.
+
+| Operation | Median CLI call | Runs | Result |
+| --- | --- | --- | --- |
+| Cage bake normal, ao, curvature, envelope 0.05 | 274.21 ms | 264.11 / 274.21 / 288.53 | coverage 0.460, high `level 1 (res 48)`; normal 39,705 B, ao 15,618 B, curvature 25,390 B |
+| Cage bake, envelope 0.12 | 256.83 ms | 249.54 / 256.83 / 263.14 | coverage 0.460 |
+| Cage bake normal only from a high OBJ mesh | 54.44 ms | 54.44 / 53.79 / 62.58 | coverage 0.460, high `mesh`; normal 27,905 B |
+
+Coverage 0.460 matches the share of the 256 x 256 atlas covered by the low mesh's UV islands. In the showcase run (head res 24 / 48, 512 px, envelope 0.08) the cage bake took 1,292.4 ms of bake time for three maps at 55.7% coverage, against 2,296.0 ms for the five-map field resample.
+
+### Multi-scale and selective UV bake
+
+Head, res 48, 256 x 256 px, soft lasso on the front (feather 0.08). The layout is read once per call.
+
+| Bake | Median CLI call | Runs | Result |
+| --- | --- | --- | --- |
+| normal, ao, curvature | 387.01 ms | 413.55 / 387.01 / 324.38 | normal 34,528 B, ao 13,125 B, curvature 24,154 B |
+| ao_wide, curvature_wide | 375.68 ms | 353.55 / 375.68 / 433.63 | ao_wide 13,267 B, curvature_wide 18,244 B |
+| normal, ao, curvature, ao_wide, curvature_wide | 723.58 ms | 670.92 / 770.08 / 723.58 | five files |
+| all 8 maps | 869.09 ms | 931.72 / 822.81 / 869.09 | eight files (adds cavity, thickness, color) |
+| Selective: normal, ao, curvature, ao_wide, curvature_wide (`--select`) | 685.83 ms | 706.82 / 685.83 / 659.90 | normal 34,528 B, ao 4,073 B, curvature 6,920 B, ao_wide 4,188 B, curvature_wide 6,476 B |
+
+Pixel statistics over the 256 x 256 PNGs (0 = uncovered; covered pixels 40,765 to 41,969):
+
+| Map | Min | Max | Mean covered | Note |
+| --- | --- | --- | --- | --- |
+| Base `ao` | 99 | 255 | 245.2 | 16-voxel horizon |
+| Wide `ao_wide` | 108 | 255 | 245.5 | 64-voxel horizon, slightly more occlusion |
+| Base `curvature` | 1 | 255 | 190.6 | 4-voxel radius |
+| Wide `curvature_wide` | 126 | 255 | 222.5 | 16-voxel radius; saturates toward 255 on tight convex features |
+| Selective `ao` | 163 | 255 | 254.3 | outside the soft selection AO is blended toward 255 |
+| Selective `curvature` | 1 | 255 | 130.4 | outside the soft selection curvature is blended toward 128 |
+
+The selective bake takes about as long as the full five-map bake: it still walks every covered texel; it saves time mainly in output size (smaller, flatter PNGs) and it keeps the unselected region neutral. Wide curvature saturates where the curvature radius is larger than the feature.
+
+### Turntable export
+
+Sphere, res 32, painted, 12 frames around Y at 256 x 256 px, 12 fps, llvmpipe.
+
+| Run | Median CLI call | Runs | Result |
+| --- | --- | --- | --- |
+| Turntable PNG sequence + GIF | 292.85 ms | 324.97 / 292.85 / 280.34 | render 272.43 ms; 12 PNG = 666,067 B; GIF = 123,641 B |
+
+Showcase run (head res 32 painted, 24 frames around Y at 512 x 512, 12 fps): 898.9 ms render inside the editor/tool, 24 PNG = 4,384,104 B, GIF = 772,311 B.
+
+### v1.7.0 limits relevant to these numbers
+
+- **Cage bake is one ray per texel along the low normal.** Coverage 0.460 is the UV coverage of the low mesh; a ray that misses the high level leaves the texel uncovered (only padding bleeds it). Strongly bent or concave low geometry and a high level with deep undercuts can miss; raise `envelope` (up to 2 units) or unwrap with more space. A separate high OBJ mesh gives the normal map only; AO and curvature need a higher multires level.
+- **Painted seams are whole mesh edges near the snapped path.** A 0.02-unit radius on a res-48 mesh gave 778 edges and 448 charts; seam radius and mesh density control how fine the cuts are. No per-edge pick, no hand UV editing, no UDIM.
+- **Lasso selection is plane-projected and per-cell.** Soft weights are 0..255 per grid cell; the editor Select view is per-vertex at the nearest grid cell, so its edge looks softer than the cell boundary.
+- **Multi-scale maps are wider-radius local estimates.** `ao_wide` and `curvature_wide` reuse the same horizon and Laplacian estimators with larger radii (64 and 16 voxels by default); they are not multi-bounce AO or a second curvature scale (no fine plus wide pair beyond the two maps).
+- **Turntable is a fixed-camera spin with a 256-colour GIF.** One global palette for all frames, delay in whole centiseconds (12 fps gives 8 cs), no video container.
+- **Not verified on this VM:** live windowed interaction (headless egui pointer frames and screenshots only), native file dialogs on a real desktop, hardware GPU timings and the macOS/Windows binaries. The Xvfb windowed smoke test runs in CI. All render numbers above are llvmpipe CPU/software numbers.

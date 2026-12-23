@@ -223,6 +223,13 @@ impl Default for RenderSettings {
     }
 }
 
+/// One coloured line segment of an overlay (seams, cage wire, selection border).
+pub struct LineSeg {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub color: [f32; 3],
+}
+
 /// Mesh data handed to the renderer for one frame.
 pub struct SceneMesh<'a> {
     /// Cache key: buffers are re-uploaded only when this changes (or counts differ).
@@ -237,6 +244,8 @@ pub struct SceneMesh<'a> {
     /// merged mesh of subtools shows each subtool's own material.
     pub materials: Option<&'a [u8]>,
     pub indices: &'a [u32],
+    /// Optional coloured line overlay drawn over the shaded mesh (seams, cage wire).
+    pub lines: Option<&'a [LineSeg]>,
 }
 
 /// Compute per-vertex cavity and curvature from a triangle mesh.
@@ -445,6 +454,13 @@ struct FloorVertex {
     pos: [f32; 3],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuLine {
+    pos: [f32; 3],
+    color: [f32; 3],
+}
+
 struct MeshBuffers {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
@@ -598,6 +614,26 @@ fn fs_wire() -> @location(0) vec4<f32> {
     return vec4<f32>(0.93, 0.89, 0.80, 1.0);
 }
 
+// ---------- overlay lines ----------
+struct LineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+
+@vertex
+fn vs_line(@location(0) pos: vec3<f32>, @location(1) color: vec3<f32>) -> LineOut {
+    var out: LineOut;
+    out.clip = g.view_proj * vec4<f32>(pos, 1.0);
+    out.clip.z = out.clip.z - 0.0008 * out.clip.w;
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_line(in: LineOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
+}
+
 // Material preview: a studio matcap-style response driven by the view-space normal, then
 // cavity darkens crevices toward the deep tint and convex curvature catches a worn highlight.
 fn preview_shade(alb: vec3<f32>, deep: vec3<f32>, n: vec3<f32>, cav: f32, curv: f32) -> vec3<f32> {
@@ -688,9 +724,13 @@ pub struct Renderer {
     floor_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     wire_pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     floor_buf: wgpu::Buffer,
+    line_buf: wgpu::Buffer,
+    line_capacity: u64,
+    line_vertices: u32,
     mesh: Option<MeshBuffers>,
 }
 
@@ -914,6 +954,40 @@ impl Renderer {
             cache: None,
         });
 
+        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gouge-line-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_line"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<GpuLine>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_line"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[color_target(None)],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: depth_state(false, wgpu::CompareFunction::LessEqual),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gouge-viewport-globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -934,6 +1008,13 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let line_capacity = 2 * std::mem::size_of::<GpuLine>() as u64;
+        let line_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gouge-line-vertices"),
+            size: line_capacity,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Self {
             device,
@@ -943,9 +1024,13 @@ impl Renderer {
             floor_pipeline,
             mesh_pipeline,
             wire_pipeline,
+            line_pipeline,
             uniform_buf,
             bind_group,
             floor_buf,
+            line_buf,
+            line_capacity,
+            line_vertices: 0,
             mesh: None,
         }
     }
@@ -1039,6 +1124,34 @@ impl Renderer {
     ) -> Result<Vec<u8>, String> {
         if let Some(m) = mesh.as_ref() {
             self.upload_mesh(m);
+        }
+        self.line_vertices = 0;
+        if let Some(lines) = mesh.as_ref().and_then(|m| m.lines) {
+            if !lines.is_empty() {
+                let mut verts: Vec<GpuLine> = Vec::with_capacity(lines.len() * 2);
+                for l in lines {
+                    verts.push(GpuLine {
+                        pos: l.a,
+                        color: l.color,
+                    });
+                    verts.push(GpuLine {
+                        pos: l.b,
+                        color: l.color,
+                    });
+                }
+                let bytes: &[u8] = bytemuck::cast_slice(&verts);
+                if bytes.len() as u64 > self.line_capacity {
+                    self.line_capacity = (bytes.len() as u64).next_power_of_two();
+                    self.line_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gouge-line-vertices"),
+                        size: self.line_capacity,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                }
+                self.queue.write_buffer(&self.line_buf, 0, bytes);
+                self.line_vertices = verts.len() as u32;
+            }
         }
         let width = settings.width.clamp(1, 8192);
         let height = settings.height.clamp(1, 8192);
@@ -1212,6 +1325,11 @@ impl Renderer {
                     }
                 }
             }
+            if self.line_vertices >= 2 {
+                pass.set_pipeline(&self.line_pipeline);
+                pass.set_vertex_buffer(0, self.line_buf.slice(..));
+                pass.draw(0..self.line_vertices, 0..1);
+            }
         }
 
         let unpadded = rw * 4;
@@ -1289,6 +1407,79 @@ impl Renderer {
     }
 }
 
+/// Rotation axes for a turntable export, in CLI, MCP and editor order.
+pub const TURNTABLE_AXES: [&str; 3] = ["x", "y", "z"];
+
+/// True when `axis` is a valid turntable axis name (`x`, `y` or `z`).
+pub fn turntable_axis_valid(axis: &str) -> bool {
+    TURNTABLE_AXES.contains(&axis)
+}
+
+/// Render `frames` turntable images by rotating the mesh around `axis` through its bounds
+/// centre, starting at `start_deg` and stepping 360 / frames degrees per frame. The camera
+/// stays fixed. Returns one RGBA8 image per frame (row 0 at the top).
+#[allow(clippy::too_many_arguments)]
+pub fn render_turntable_frames(
+    renderer: &mut Renderer,
+    mesh: &gouge_mesh::Mesh,
+    colors: Option<&[[f32; 3]]>,
+    materials: Option<&[u8]>,
+    settings: &RenderSettings,
+    frames: u32,
+    axis: &str,
+    start_deg: f32,
+) -> Result<Vec<Vec<u8>>, String> {
+    if !(1..=720).contains(&frames) {
+        return Err(format!("turntable frames {frames} are outside 1..=720"));
+    }
+    if !turntable_axis_valid(axis) {
+        return Err(format!(
+            "unknown turntable axis '{axis}' (expected x, y or z)"
+        ));
+    }
+    if !start_deg.is_finite() {
+        return Err("turntable start angle must be a number".to_owned());
+    }
+    let normals: Vec<[f32; 3]> = if mesh.normals.len() == mesh.positions.len() {
+        mesh.normals.clone()
+    } else {
+        gouge_mesh::Mesh::compute_normals(&mesh.positions, &mesh.indices)
+    };
+    let pivot = match mesh.bounds() {
+        Some((lo, hi)) => (Vec3::from_array(lo) + Vec3::from_array(hi)) * 0.5,
+        None => settings.camera.target,
+    };
+    let mut out = Vec::with_capacity(frames as usize);
+    for i in 0..frames {
+        let ang = (start_deg + 360.0 * i as f32 / frames as f32).to_radians();
+        let q = match axis {
+            "x" => glam::Quat::from_rotation_x(ang),
+            "y" => glam::Quat::from_rotation_y(ang),
+            _ => glam::Quat::from_rotation_z(ang),
+        };
+        let positions: Vec<[f32; 3]> = mesh
+            .positions
+            .iter()
+            .map(|p| (pivot + q * (Vec3::from_array(*p) - pivot)).to_array())
+            .collect();
+        let rot_normals: Vec<[f32; 3]> = normals
+            .iter()
+            .map(|n| (q * Vec3::from_array(*n)).to_array())
+            .collect();
+        let scene = SceneMesh {
+            key: i as u64 + 1,
+            positions: &positions,
+            normals: &rot_normals,
+            colors,
+            materials,
+            indices: &mesh.indices,
+            lines: None,
+        };
+        out.push(renderer.render_rgba(Some(scene), settings)?);
+    }
+    Ok(out)
+}
+
 /// Write an RGBA8 image as a PNG file. Returns the number of bytes written.
 pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<u64, String> {
     if rgba.len() != (width * height * 4) as usize {
@@ -1330,6 +1521,7 @@ pub fn render_mesh_png(
         colors: None,
         materials: None,
         indices: &mesh.indices,
+        lines: None,
     };
     let rgba = renderer.render_rgba(Some(scene), settings)?;
     write_png(path, settings.width, settings.height, &rgba)?;

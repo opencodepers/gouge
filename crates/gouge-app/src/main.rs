@@ -44,6 +44,15 @@ struct Args {
     no_shell_copy: bool,
     rays: Option<u8>,
     cone_deg: Option<f32>,
+    cage_envelope: Option<f32>,
+    cage_preview: bool,
+    bake_select: bool,
+    bake_wide: bool,
+    lasso: Option<String>,
+    lasso_feather: Option<f32>,
+    seams: Option<String>,
+    uv_new_set: bool,
+    turntable: bool,
 }
 
 fn next_arg(items: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
@@ -101,6 +110,15 @@ fn parse_args() -> Result<Args, String> {
         no_shell_copy: false,
         rays: None,
         cone_deg: None,
+        cage_envelope: None,
+        cage_preview: false,
+        bake_select: false,
+        bake_wide: false,
+        lasso: None,
+        lasso_feather: None,
+        seams: None,
+        uv_new_set: false,
+        turntable: false,
     };
     let mut items = std::env::args().skip(1).peekable();
     while let Some(item) = items.next() {
@@ -176,6 +194,27 @@ fn parse_args() -> Result<Args, String> {
                         .map_err(|_| "--cone-deg must be a number".to_owned())?,
                 )
             }
+            "--cage-envelope" => {
+                args.cage_envelope = Some(
+                    next_arg(&mut items, "--cage-envelope")?
+                        .parse()
+                        .map_err(|_| "--cage-envelope must be a number".to_owned())?,
+                )
+            }
+            "--cage-preview" => args.cage_preview = true,
+            "--bake-select" => args.bake_select = true,
+            "--bake-wide" => args.bake_wide = true,
+            "--lasso" => args.lasso = Some(next_arg(&mut items, "--lasso")?),
+            "--lasso-feather" => {
+                args.lasso_feather = Some(
+                    next_arg(&mut items, "--lasso-feather")?
+                        .parse()
+                        .map_err(|_| "--lasso-feather must be a number".to_owned())?,
+                )
+            }
+            "--seams" => args.seams = Some(next_arg(&mut items, "--seams")?),
+            "--uv-new-set" => args.uv_new_set = true,
+            "--turntable" => args.turntable = true,
             "--bake" => args.bake = Some(PathBuf::from(next_arg(&mut items, "--bake")?)),
             "--theme" => args.theme = next_arg(&mut items, "--theme")?,
             "--unwrap" => args.unwrap = true,
@@ -248,7 +287,16 @@ Options:\n  --open FILE       Open a .gouge document at start\n\
   --export-mask DIR With --screenshot, write mask.png through the UV layout first\n\
   --import-mask PNG With --screenshot, import a painted mask PNG first\n\
   --bake DIR        With --screenshot, bake the maps into DIR first (Export tab)\n\
-  --bake-space SP   Bake space with --bake: world (default) or uv\n\
+  --bake-space SP   Bake space with --bake: world (default), uv or cage\n\
+  --cage-envelope F Cage envelope in world units for --bake-space cage (default 0.05)\n\
+  --cage-preview    Show the cage preview overlay in cage mode\n\
+  --bake-select     Selective bake: only the lasso selection is shaded\n\
+  --bake-wide       Enable the multi-scale maps ao_wide and curvature_wide\n\
+  --lasso PTS       Apply a lasso loop \"x,y,z;...\" before the screenshot\n\
+  --lasso-feather F Feather width of the lasso loop in world units\n\
+  --seams PTS       Paint seam edges along \"x,y,z;...\" before the screenshot\n\
+  --uv-new-set      Add a second UV set after the unwrap\n\
+  --turntable       Run a small turntable export (4 frames, 128 px) before the screenshot\n\
   --bake-format F   UV bake format: png (default), png16 or exr\n\
   --bake-maps LIST  Comma list of UV bake maps (default: all six)\n\
   --bake-res N      Bake resolution with --bake (default 512)\n\
@@ -307,6 +355,15 @@ fn main() -> ExitCode {
             no_shell_copy: args.no_shell_copy,
             rays: args.rays,
             cone_deg: args.cone_deg,
+            cage_envelope: args.cage_envelope,
+            cage_preview: args.cage_preview,
+            bake_select: args.bake_select,
+            bake_wide: args.bake_wide,
+            lasso: args.lasso.clone(),
+            lasso_feather: args.lasso_feather,
+            seams: args.seams.clone(),
+            uv_new_set: args.uv_new_set,
+            turntable: args.turntable,
         };
         return match screenshot::run(&opts) {
             Ok(()) => ExitCode::SUCCESS,

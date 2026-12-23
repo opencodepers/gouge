@@ -321,6 +321,7 @@ fn preview_render_reacts_to_cavity_and_curvature() {
         colors: None,
         materials: None,
         indices: &mesh.indices,
+        lines: None,
     };
     let plain = renderer
         .render_rgba(Some(scene()), &preview_settings(false, 0.8, 0.8))

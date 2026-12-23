@@ -66,7 +66,7 @@ fn v16_mcp_schemas_and_clip_stroke() {
     let mut s = Server::new();
 
     let tools = tool_list(&mut s);
-    assert_eq!(tools.len(), 79, "tool count stays 79");
+    assert_eq!(tools.len(), 88, "tool count is 88");
     let def = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap().clone();
     assert!(
         def("apply_stroke")["inputSchema"]["properties"]

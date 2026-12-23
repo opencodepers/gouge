@@ -457,6 +457,15 @@ fn v15_screenshot_deform_shell_and_thickness() {
         no_shell_copy: false,
         rays: None,
         cone_deg: None,
+        cage_envelope: None,
+        cage_preview: false,
+        bake_select: false,
+        bake_wide: false,
+        lasso: None,
+        lasso_feather: None,
+        seams: None,
+        uv_new_set: false,
+        turntable: false,
     };
     screenshot::run(&base).expect("deform screenshot");
     let png = std::fs::read(&out).expect("deform screenshot written");

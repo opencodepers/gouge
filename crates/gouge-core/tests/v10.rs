@@ -203,7 +203,7 @@ fn layers_record_strokes_scale_mute_bake_remove_and_save_v5() {
     // Save and load in format v5 keeps layers, selection and the evaluated field.
     let bytes = save_doc(&doc, &path).unwrap();
     assert!(bytes > 0);
-    assert_eq!(fileio::FORMAT_VERSION, 9);
+    assert_eq!(fileio::FORMAT_VERSION, 10);
     let loaded = load_doc(&path).unwrap();
     assert_eq!(
         serde_json::to_value(loaded.layers_info()).unwrap(),

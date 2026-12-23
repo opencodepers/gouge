@@ -5,14 +5,18 @@ use glam::Vec3;
 use gouge_core::brush::BrushKind;
 use gouge_core::doc::{DynamicTopology, RemeshOptions, SculptDoc, StrokeSpec};
 use gouge_core::{
-    bake_maps, build_shape, image_blockout, load_blockout_image, load_doc, prompt_blockout,
-    provider_blockout, save_doc, voxelize_mesh, write_bake_files, BakeFormat, BakeOptions,
-    BakeView, BlockoutInfo, BrushParams, ClipMode, CurveEdit, CurvePoint, DeformAxis, DeformerKind,
-    Falloff, FalloffCurve, NormalSpace, ShellOptions, ShellSource, SplineCurve, ThicknessOptions,
-    UvBakeOptions, UvOptions, Volume, CURVE_DEFAULT_SAMPLES, SHAPE_NAMES,
+    bake_maps, build_shape, encode_gif, image_blockout, load_blockout_image, load_doc,
+    prompt_blockout, provider_blockout, save_doc, voxelize_mesh, write_bake_files, BakeFormat,
+    BakeOptions, BakeView, BlockoutInfo, BrushParams, CageBakeOptions, ClipMode, CurveEdit,
+    CurvePoint, DeformAxis, DeformerKind, Falloff, FalloffCurve, NormalSpace, SelectMode,
+    ShellOptions, ShellSource, SplineCurve, ThicknessOptions, UvBakeOptions, UvOptions, Volume,
+    CAGE_MAP_NAMES, CURVE_DEFAULT_SAMPLES, SHAPE_NAMES, UV_MAP_NAMES,
 };
-use gouge_mesh::{Mesh, RetopoOptions};
-use gouge_render::{Camera, Material, RenderSettings, Renderer, SceneMesh};
+use gouge_mesh::{CageHigh, Mesh, RetopoOptions};
+use gouge_render::{
+    render_turntable_frames, turntable_axis_valid, Camera, LineSeg, Material, RenderSettings,
+    Renderer, SceneMesh, TURNTABLE_AXES,
+};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -72,9 +76,13 @@ enum Commands {
     LayerBake(LayerIndexArgs),
     /// Move a sculpt layer to a new position in the layer stack
     LayerMove(LayerMoveArgs),
+    /// Lasso select surface cells, copy selection to the mask or copy the mask to the selection
+    Select(SelectArgs),
+    /// Paint seam edges along a surface stroke, list or clear them
+    Seam(SeamArgs),
     /// Unwrap the active level's mesh into UV islands and save the layout in the document
     Unwrap(UnwrapArgs),
-    /// Show the saved UV layout of the active subtool
+    /// Show, list, activate or remove saved UV sets of the active subtool
     Uv(UvArgs),
     /// List the subtools of a document
     Subtools(JsonPathArgs),
@@ -154,6 +162,8 @@ enum Commands {
     Export(ExportArgs),
     /// Render the sculpt to a PNG with the wgpu viewport renderer
     Render(RenderArgs),
+    /// Render a rotating turntable as a PNG sequence and an animated GIF
+    Turntable(TurntableArgs),
     /// Bake normal, ambient occlusion, cavity, curvature, thickness and colour maps from the
     /// active level: world projection or UV layout, 8/16-bit PNG or EXR
     Bake(BakeArgs),
@@ -419,6 +429,57 @@ struct LayerMoveArgs {
 }
 
 #[derive(Args, Debug)]
+struct SelectArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// Closed world-space lasso loop as "x,y,z;x,y,z;..." (at least three points)
+    #[arg(long, allow_hyphen_values = true)]
+    points: Option<String>,
+    /// How the lasso combines with the selection: replace, add or subtract
+    #[arg(long, default_value = "replace")]
+    mode: String,
+    /// Feather ramp width in world units from the lasso edge inward (0 = hard edge)
+    #[arg(long, default_value_t = 0.0)]
+    feather: f32,
+    /// Select every surface cell of the active level
+    #[arg(long)]
+    all: bool,
+    /// Clear the selection
+    #[arg(long)]
+    clear: bool,
+    /// Copy the selection into the protection mask
+    #[arg(long)]
+    to_mask: bool,
+    /// Copy the protection mask into the selection
+    #[arg(long)]
+    from_mask: bool,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct SeamArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// Surface stroke to paint seam edges along as "x,y,z;x,y,z;..."
+    #[arg(long, allow_hyphen_values = true)]
+    points: Option<String>,
+    /// Paint radius in world units: mesh edges with both ends this close to the stroke become seams
+    #[arg(long, default_value_t = 0.05)]
+    radius: f32,
+    /// Remove every painted seam of the active subtool
+    #[arg(long)]
+    clear: bool,
+    /// List the painted seams of the active subtool
+    #[arg(long)]
+    list: bool,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct UnwrapArgs {
     path: PathBuf,
     /// Seam angle in degrees: an edge whose two faces differ by more than this becomes a seam (15 to 170)
@@ -433,7 +494,16 @@ struct UnwrapArgs {
     /// Iteration cap of the conformal solve (50 to 20000)
     #[arg(long, default_value_t = 4000)]
     iterations: u32,
-    /// Remove the stored UV layout instead of unwrapping
+    /// Write the layout into this UV set (creates the set when it is the next free slot)
+    #[arg(long, value_name = "N")]
+    set: Option<usize>,
+    /// Add the layout as a new UV set and make it active
+    #[arg(long)]
+    add_set: bool,
+    /// Ignore painted seams and use only the automatic dihedral-angle seams
+    #[arg(long)]
+    no_seams: bool,
+    /// Remove every stored UV set instead of unwrapping
     #[arg(long)]
     clear: bool,
     #[arg(long)]
@@ -443,6 +513,18 @@ struct UnwrapArgs {
 #[derive(Args, Debug)]
 struct UvArgs {
     path: PathBuf,
+    /// Show this UV set instead of the active one
+    #[arg(long, value_name = "N")]
+    set: Option<usize>,
+    /// List every UV set of the active subtool
+    #[arg(long)]
+    list: bool,
+    /// Make this UV set the active set (the set export and baking use by default)
+    #[arg(long, value_name = "N")]
+    activate: Option<usize>,
+    /// Remove this UV set
+    #[arg(long, value_name = "N")]
+    remove: Option<usize>,
     #[arg(long)]
     json: bool,
 }
@@ -984,7 +1066,8 @@ struct RenderArgs {
     /// Render a retopology mesh of the active level with this target quad count instead of the voxel mesh
     #[arg(long, value_name = "QUADS")]
     retopo: Option<usize>,
-    /// View mode: clay (material only), painted (polypaint), mask (mask overlay) or polygroup (polygroup colours)
+    /// View mode: clay (material only), painted (polypaint), mask (mask overlay), polygroup
+    /// (polygroup colours) or select (lasso selection overlay)
     #[arg(long, default_value = "clay")]
     view: String,
     /// Material preview: shade with mesh-derived cavity and curvature so the material reacts to
@@ -997,6 +1080,57 @@ struct RenderArgs {
     /// Curvature ridge highlight strength in material preview (0 to 1)
     #[arg(long, default_value_t = 0.6, allow_hyphen_values = true)]
     curvature: f32,
+    /// Draw the painted seam edges as blue overlay lines
+    #[arg(long)]
+    seams: bool,
+    /// Draw the cage wireframe of the low mesh at this envelope (0 to 2 world units) as orange lines
+    #[arg(long, value_name = "ENVELOPE")]
+    cage: Option<f32>,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct TurntableArgs {
+    /// Input .gouge document
+    path: PathBuf,
+    /// Output directory for turntable_000.png ... and turntable.gif (created when missing)
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+    /// Number of frames around the full turn (1 to 720)
+    #[arg(long, default_value_t = 24)]
+    frames: u32,
+    /// Axis to rotate around: x, y or z
+    #[arg(long, default_value = "y")]
+    axis: String,
+    /// Square frame size in pixels (64 to 2048)
+    #[arg(long, default_value_t = 512)]
+    res: u32,
+    /// Frame width in pixels (overrides --res; default is square)
+    #[arg(long)]
+    width: Option<u32>,
+    /// Frame height in pixels (overrides --res; default is square)
+    #[arg(long)]
+    height: Option<u32>,
+    /// Animation speed in frames per second (1 to 60), used for the GIF frame delay
+    #[arg(long, default_value_t = 25)]
+    fps: u32,
+    /// Start angle in degrees
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    start: f32,
+    /// Material: clay, stone, terracotta or graphite
+    #[arg(long, default_value = "clay")]
+    material: String,
+    /// View mode: clay, painted, mask, polygroup or select
+    #[arg(long, default_value = "clay")]
+    view: String,
+    /// Supersampling factor (1 to 3)
+    #[arg(long, default_value_t = 1)]
+    supersample: u32,
+    /// Hide the studio floor grid
+    #[arg(long)]
+    no_floor: bool,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -1009,8 +1143,9 @@ struct BakeArgs {
     /// Output directory for the baked maps (created when missing)
     #[arg(long, value_name = "DIR")]
     out: PathBuf,
-    /// Bake space: world (orthographic projection, normal/ao/cavity) or uv (into the saved UV
-    /// layout; run `gouge unwrap` first)
+    /// Bake space: world (orthographic projection, normal/ao/cavity), uv (into the active saved
+    /// UV layout; run `gouge unwrap` first) or cage (high-to-low from the low mesh's cage to a
+    /// higher multires level or `--high-mesh`; normal, ao, curvature)
     #[arg(long, default_value = "world")]
     space: String,
     /// Output size in pixels for maps without their own --map-res, 16 to 4096 (square)
@@ -1026,7 +1161,9 @@ struct BakeArgs {
     #[arg(long, default_value = "front")]
     view: String,
     /// Comma list of maps to bake. World: normal, ao, cavity, all (default normal,ao,cavity).
-    /// UV: normal, ao, cavity, curvature, thickness, color, all (default normal,ao,cavity,curvature,thickness)
+    /// UV: normal, ao, cavity, curvature, thickness, color, ao_wide, curvature_wide, all
+    /// (default normal,ao,cavity,curvature,thickness). Cage: normal, ao, curvature, all
+    /// (default all three)
     #[arg(long)]
     maps: Option<String>,
     /// Per-map resolution overrides for UV baking, e.g. "normal=2048,ao=1024"
@@ -1053,6 +1190,33 @@ struct BakeArgs {
     /// March length of the thickness map in voxels of the active level
     #[arg(long, default_value_t = 48.0)]
     thickness_max: f32,
+    /// UV set used for UV and cage baking (default: the active set)
+    #[arg(long, value_name = "N")]
+    uv_set: Option<usize>,
+    /// Cage envelope in world units (cage space): the ray starts at surface + normal * envelope (0 to 2)
+    #[arg(long, default_value_t = 0.05)]
+    envelope: f32,
+    /// High multires level for cage baking (default: the highest level)
+    #[arg(long, value_name = "N")]
+    high_level: Option<usize>,
+    /// Separate high mesh (OBJ) for cage baking; supports the normal map only
+    #[arg(long, value_name = "PATH")]
+    high_mesh: Option<PathBuf>,
+    /// Selective bake: AO, cavity and curvature only change texels inside the lasso selection
+    #[arg(long)]
+    select: bool,
+    /// Also bake the wide-radius AO map `ao_wide` (UV space)
+    #[arg(long)]
+    ao_wide: bool,
+    /// Also bake the wide-radius curvature map `curvature_wide` (UV space)
+    #[arg(long)]
+    curvature_wide: bool,
+    /// AO trace length of the wide AO map in voxels of the active level
+    #[arg(long, default_value_t = 64.0)]
+    ao_wide_radius: f32,
+    /// Laplacian radius of the wide curvature map in voxels of the active level
+    #[arg(long, default_value_t = 16.0)]
+    curvature_wide_radius: f32,
     /// Print JSON instead of text
     #[arg(long)]
     json: bool,
@@ -1099,6 +1263,52 @@ fn parse_points(text: &str) -> Result<Vec<Vec3>, String> {
         return Err("no points given".to_owned());
     }
     Ok(out)
+}
+
+/// Points of a batch step: a "x,y,z;..." string or an array of [x, y, z] numbers.
+fn step_points(step: &Value, key: &str) -> Result<Vec<Vec3>, String> {
+    match step.get(key) {
+        None | Some(Value::Null) => Err(format!("\"{key}\" (points) is required")),
+        Some(Value::String(s)) => parse_points(s),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let arr = item
+                    .as_array()
+                    .filter(|a| a.len() == 3)
+                    .ok_or_else(|| format!("each point in \"{key}\" must be [x, y, z]"))?;
+                let mut v = [0.0f32; 3];
+                for (i, x) in arr.iter().enumerate() {
+                    v[i] = x
+                        .as_f64()
+                        .ok_or_else(|| format!("each point in \"{key}\" must be numbers"))?
+                        as f32;
+                }
+                out.push(Vec3::from_array(v));
+            }
+            if out.is_empty() {
+                return Err(format!("\"{key}\" has no points"));
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!(
+            "\"{key}\" must be a string \"x,y,z;...\" or an array of [x,y,z]"
+        )),
+    }
+}
+
+/// Map list of a batch bake step: a comma string or an array of names.
+fn step_maps_text(step: &Value, default: &str) -> Result<String, String> {
+    match step.get("maps") {
+        None | Some(Value::Null) => Ok(default.to_owned()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(items)) => Ok(items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(",")),
+        Some(_) => Err("\"maps\" must be a string or array".to_owned()),
+    }
 }
 
 /// Parse "#rrggbb" or "r,g,b" (0..1, or 0..255 when any component is above 1).
@@ -1887,7 +2097,7 @@ fn cmd_mask_all(args: JsonPathArgs) -> Result<(), String> {
 }
 
 /// Parse a "--map-res normal=2048,ao=1024" list into the per-map resolution table.
-fn parse_map_res(text: &str, map_res: &mut [u32; 6]) -> Result<(), String> {
+fn parse_map_res(text: &str, map_res: &mut [u32; 8]) -> Result<(), String> {
     for part in text.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -1899,7 +2109,34 @@ fn parse_map_res(text: &str, map_res: &mut [u32; 6]) -> Result<(), String> {
         let name = name.trim();
         let idx = UvBakeOptions::map_index(name).ok_or_else(|| {
             format!(
-                "unknown map '{name}' in --map-res (expected normal, ao, cavity, curvature, thickness or color)"
+                "unknown map '{name}' in --map-res (expected {})",
+                UV_MAP_NAMES.join(", ")
+            )
+        })?;
+        let res: u32 = value
+            .trim()
+            .parse()
+            .map_err(|_| format!("bad resolution '{}' in --map-res", value.trim()))?;
+        map_res[idx] = res;
+    }
+    Ok(())
+}
+
+/// Parse a "--map-res normal=2048,ao=1024" list for cage maps.
+fn parse_cage_map_res(text: &str, map_res: &mut [u32; 3]) -> Result<(), String> {
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, value) = part.split_once('=').ok_or_else(|| {
+            format!("bad --map-res '{part}' (expected map=resolution, e.g. normal=2048)")
+        })?;
+        let name = name.trim();
+        let idx = CageBakeOptions::map_index(name).ok_or_else(|| {
+            format!(
+                "unknown cage map '{name}' in --map-res (expected {})",
+                CAGE_MAP_NAMES.join(", ")
             )
         })?;
         let res: u32 = value
@@ -1912,16 +2149,17 @@ fn parse_map_res(text: &str, map_res: &mut [u32; 6]) -> Result<(), String> {
 }
 
 /// Parse a comma list of UV-space map names (or "all") into the map selection flags.
-fn parse_uv_map_selection(text: &str) -> Result<[bool; 6], String> {
-    let mut sel = [false; 6];
+fn parse_uv_map_selection(text: &str) -> Result<[bool; 8], String> {
+    let mut sel = [false; 8];
     for name in text.split(',') {
         match name.trim() {
             "" => {}
-            "all" => sel = [true; 6],
+            "all" => sel = [true; 8],
             other => {
                 let idx = UvBakeOptions::map_index(other).ok_or_else(|| {
                     format!(
-                        "unknown map '{other}' (expected normal, ao, cavity, curvature, thickness, color or all)"
+                        "unknown map '{other}' (expected {}, all)",
+                        UV_MAP_NAMES.join(", ")
                     )
                 })?;
                 sel[idx] = true;
@@ -1929,6 +2167,25 @@ fn parse_uv_map_selection(text: &str) -> Result<[bool; 6], String> {
         }
     }
     Ok(sel)
+}
+
+/// Pick the UV layout that a UV or cage bake uses: an explicit set, or the active set.
+fn pick_uv_set(
+    doc: &SculptDoc,
+    set: Option<usize>,
+) -> Result<(usize, &gouge_core::UvLayout), String> {
+    let idx = match set {
+        Some(i) => i,
+        None => doc.active_uv_set(),
+    };
+    let uv = doc.uv_layout_at(idx).ok_or_else(|| match set {
+        Some(i) => format!(
+            "UV set {i} does not exist (the subtool has {} set(s))",
+            doc.uv_set_count()
+        ),
+        None => "no UV layout: run `gouge unwrap` first".to_owned(),
+    })?;
+    Ok((idx, uv))
 }
 
 fn cmd_bake(args: BakeArgs) -> Result<(), String> {
@@ -1949,8 +2206,9 @@ fn cmd_bake(args: BakeArgs) -> Result<(), String> {
     match space.as_str() {
         "world" => cmd_bake_world(&doc, load_ms, &args, format, normal_space),
         "uv" => cmd_bake_uv(&doc, load_ms, &args, format, normal_space),
+        "cage" => cmd_bake_cage(&doc, load_ms, &args, format, normal_space),
         other => Err(format!(
-            "unknown bake space '{other}' (expected world or uv)"
+            "unknown bake space '{other}' (expected world, uv or cage)"
         )),
     }
 }
@@ -1972,7 +2230,19 @@ fn cmd_bake_world(
         return Err("--normal-space is only supported with --space uv".to_owned());
     }
     if args.map_res.is_some() {
-        return Err("--map-res is only supported with --space uv".to_owned());
+        return Err("--map-res is only supported with --space uv or cage".to_owned());
+    }
+    if args.select || args.ao_wide || args.curvature_wide {
+        return Err(
+            "--select, --ao-wide and --curvature-wide are only supported with --space uv or cage"
+                .to_owned(),
+        );
+    }
+    if args.uv_set.is_some() {
+        return Err("--uv-set is only supported with --space uv or cage".to_owned());
+    }
+    if args.high_level.is_some() || args.high_mesh.is_some() {
+        return Err("--high-level and --high-mesh are only supported with --space cage".to_owned());
     }
     let view = BakeView::parse(&args.view).ok_or_else(|| {
         format!(
@@ -2009,7 +2279,7 @@ fn cmd_bake_world(
                 opts.ao = true;
                 opts.cavity = true;
             }
-            "curvature" | "thickness" | "color" => {
+            "curvature" | "thickness" | "color" | "ao_wide" | "curvature_wide" => {
                 return Err(format!(
                     "map '{name}' is only available in UV-space baking (run `gouge unwrap` and pass --space uv)"
                 ))
@@ -2093,9 +2363,10 @@ fn cmd_bake_uv(
     format: BakeFormat,
     normal_space: NormalSpace,
 ) -> Result<(), String> {
-    let uv = doc
-        .uv_layout()
-        .ok_or_else(|| "no UV layout: run `gouge unwrap` first".to_owned())?;
+    if args.high_level.is_some() || args.high_mesh.is_some() {
+        return Err("--high-level and --high-mesh are only supported with --space cage".to_owned());
+    }
+    let (uv_set, uv) = pick_uv_set(doc, args.uv_set)?;
     let mesh = gouge_mesh::extract_doc_mesh(doc, false);
     if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) {
         return Err(format!(
@@ -2109,7 +2380,7 @@ fn cmd_bake_uv(
         .clone()
         .unwrap_or_else(|| "normal,ao,cavity,curvature,thickness".to_owned());
     let sel = parse_uv_map_selection(&maps_text)?;
-    let mut map_res = [0u32; 6];
+    let mut map_res = [0u32; 8];
     if let Some(text) = &args.map_res {
         parse_map_res(text, &mut map_res)?;
     }
@@ -2122,6 +2393,11 @@ fn cmd_bake_uv(
         curvature: sel[3],
         thickness: sel[4],
         color: sel[5],
+        ao_wide: sel[6] || args.ao_wide,
+        curvature_wide: sel[7] || args.curvature_wide,
+        ao_wide_radius_voxels: args.ao_wide_radius,
+        curvature_wide_radius_voxels: args.curvature_wide_radius,
+        select_only: args.select,
         format,
         normal_space,
         ao_directions: args.ao_directions,
@@ -2161,6 +2437,10 @@ fn cmd_bake_uv(
                 "normal_space": result.normal_space,
                 "format": result.format,
                 "islands": result.islands,
+                "uv_set": uv_set,
+                "select_only": opts.select_only,
+                "ao_wide": opts.ao_wide,
+                "curvature_wide": opts.curvature_wide,
                 "files": files,
                 "coverage": result.coverage,
                 "bake_ms": result.ms,
@@ -2179,6 +2459,182 @@ fn cmd_bake_uv(
             result.coverage * 100.0,
             result.format,
             result.normal_space
+        );
+        for (f, p) in result.files.iter().zip(paths.iter()) {
+            println!(
+                "  {}: {} ({} x {}, {} bytes, {})",
+                f.map,
+                p.display(),
+                f.width,
+                f.height,
+                f.bytes,
+                f.format
+            );
+        }
+        println!("load_ms: {:.1}", load_ms);
+    }
+    Ok(())
+}
+
+/// High-to-low cage bake: cast from a cage around the low mesh (the active level's mesh)
+/// inward to a high multires level or a separate high mesh, writing normal, AO and
+/// curvature maps.
+fn cmd_bake_cage(
+    doc: &SculptDoc,
+    load_ms: f64,
+    args: &BakeArgs,
+    format: BakeFormat,
+    normal_space: NormalSpace,
+) -> Result<(), String> {
+    if normal_space != NormalSpace::Tangent {
+        return Err("--normal-space is only supported with --space uv".to_owned());
+    }
+    let (uv_set, uv) = pick_uv_set(doc, args.uv_set)?;
+    let mesh = gouge_mesh::extract_doc_mesh(doc, false);
+    if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) {
+        return Err(format!(
+            "UV layout is out of date for this mesh ({} triangles; the layout was built for {}): run `gouge unwrap` again",
+            mesh.triangle_count(),
+            uv.triangles
+        ));
+    }
+    let maps_text = args
+        .maps
+        .clone()
+        .unwrap_or_else(|| "normal,ao,curvature".to_owned());
+    let mut opts = CageBakeOptions {
+        resolution: args.res,
+        envelope: args.envelope,
+        format,
+        ao_directions: args.ao_directions,
+        ao_steps: args.ao_steps,
+        ao_radius_voxels: args.ao_radius_voxels,
+        curvature_radius_voxels: args.cavity_radius_voxels,
+        padding: args.padding,
+        select_only: args.select,
+        normal: false,
+        ao: false,
+        curvature: false,
+        ..CageBakeOptions::default()
+    };
+    for name in maps_text.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        match name {
+            "normal" => opts.normal = true,
+            "ao" => opts.ao = true,
+            "curvature" => opts.curvature = true,
+            "all" => {
+                opts.normal = true;
+                opts.ao = true;
+                opts.curvature = true;
+            }
+            "cavity" | "thickness" | "color" | "ao_wide" | "curvature_wide" => {
+                return Err(format!(
+                    "map '{name}' is only available with --space uv (cage space bakes normal, ao and curvature)"
+                ))
+            }
+            other => {
+                return Err(format!(
+                    "unknown cage map '{other}' (expected normal, ao, curvature or all)"
+                ))
+            }
+        }
+    }
+    if let Some(text) = &args.map_res {
+        parse_cage_map_res(text, &mut opts.map_res)?;
+    }
+    opts.validate()?;
+    let high_mesh: Option<Mesh> = match &args.high_mesh {
+        Some(path) => Some(
+            gouge_mesh::load_obj(path)
+                .map_err(|e| format!("cannot load high mesh {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+    let levels = doc.levels();
+    let high_level: Option<usize> = if high_mesh.is_some() {
+        None
+    } else if let Some(i) = args.high_level {
+        if i >= levels.len() {
+            return Err(format!(
+                "high level {i} is out of range (the subtool has {} level(s))",
+                levels.len()
+            ));
+        }
+        Some(i)
+    } else if levels.len() < 2 {
+        return Err(
+            "cage bake needs a higher multires level (run `gouge subdivide`) or --high-mesh PATH"
+                .to_owned(),
+        );
+    } else {
+        Some(levels.len() - 1)
+    };
+    let high_label = match (&high_mesh, high_level) {
+        (Some(_), _) => "mesh".to_owned(),
+        (None, Some(i)) => format!("level {i} (res {})", levels[i].res),
+        (None, None) => "mesh".to_owned(),
+    };
+    let high = match (&high_mesh, high_level) {
+        (Some(m), _) => CageHigh::Mesh(m),
+        (None, Some(i)) => CageHigh::Volume(&levels[i]),
+        (None, None) => unreachable!("cage bake always has a high source"),
+    };
+    let result = gouge_mesh::bake_cage_maps(&mesh, uv, high, &opts, &|_| {})?;
+    let paths = write_bake_files(&args.out, &result.files)?;
+    if args.json {
+        let files: Vec<Value> = result
+            .files
+            .iter()
+            .zip(paths.iter())
+            .map(|(f, p)| {
+                json!({
+                    "map": f.map,
+                    "file": f.file_name,
+                    "path": p.display().to_string(),
+                    "width": f.width,
+                    "height": f.height,
+                    "bytes": f.bytes,
+                    "format": f.format,
+                    "ms": result.ms
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "space": "cage",
+                "resolution": result.resolution,
+                "envelope": opts.envelope,
+                "high": high_label,
+                "high_level": high_level,
+                "uv_set": uv_set,
+                "normal_space": result.normal_space,
+                "format": result.format,
+                "islands": result.islands,
+                "select_only": opts.select_only,
+                "files": files,
+                "coverage": result.coverage,
+                "bake_ms": result.ms,
+                "out": args.out.display().to_string(),
+                "load_ms": load_ms,
+                "threads": gouge_core::threads::count()
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Baked {} cage map(s) from {} (envelope {:.3}, UV set {}) in {:.1} ms ({:.1}% coverage, {} format)",
+            result.files.len(),
+            high_label,
+            opts.envelope,
+            uv_set,
+            result.ms,
+            result.coverage * 100.0,
+            result.format
         );
         for (f, p) in result.files.iter().zip(paths.iter()) {
             println!(
@@ -2255,6 +2711,168 @@ fn print_uv_text(v: &Value) {
     }
 }
 
+fn cmd_select(args: SelectArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let ops = [
+        args.points.is_some(),
+        args.all,
+        args.clear,
+        args.to_mask,
+        args.from_mask,
+    ]
+    .iter()
+    .filter(|&&b| b)
+    .count();
+    if ops != 1 {
+        return Err(
+            "pass exactly one of --points, --all, --clear, --to-mask or --from-mask".to_owned(),
+        );
+    }
+    let (action, result): (String, Value) = if let Some(points) = &args.points {
+        let pts = parse_points(points)?;
+        let mode = SelectMode::parse(&args.mode).ok_or_else(|| {
+            format!(
+                "unknown select mode '{}' (expected replace, add or subtract)",
+                args.mode
+            )
+        })?;
+        let stats = doc.lasso_select(&pts, mode, args.feather)?;
+        (
+            "lasso".to_owned(),
+            serde_json::to_value(stats).map_err(|e| e.to_string())?,
+        )
+    } else if args.all {
+        let info = doc.select_all()?;
+        (
+            "select_all".to_owned(),
+            serde_json::to_value(info).map_err(|e| e.to_string())?,
+        )
+    } else if args.clear {
+        let info = doc.clear_selection()?;
+        (
+            "clear".to_owned(),
+            serde_json::to_value(info).map_err(|e| e.to_string())?,
+        )
+    } else if args.to_mask {
+        let stats = doc.selection_to_mask()?;
+        (
+            "to_mask".to_owned(),
+            serde_json::to_value(stats).map_err(|e| e.to_string())?,
+        )
+    } else {
+        let stats = doc.mask_to_selection()?;
+        (
+            "from_mask".to_owned(),
+            serde_json::to_value(stats).map_err(|e| e.to_string())?,
+        )
+    };
+    let info = doc.selection_info();
+    let bytes = save_after(&doc, &args.path)?;
+    let v = json!({
+        "path": args.path.display().to_string(),
+        "action": action,
+        "result": result,
+        "selection": info,
+        "undo_depth": doc.undo_depth(),
+        "saved": true,
+        "saved_bytes": bytes
+    });
+    json_out(&v, args.json, || {
+        println!(
+            "selection {action}: {} selected cell(s) ({} full), {} selection block(s)",
+            info.selected_cells, info.full_cells, info.selection_blocks
+        );
+        println!("Saved {}", args.path.display());
+    })
+}
+
+fn cmd_seam(args: SeamArgs) -> Result<(), String> {
+    let mut doc = load_doc(&args.path)?;
+    let ops = [args.points.is_some(), args.clear, args.list]
+        .iter()
+        .filter(|&&b| b)
+        .count();
+    if ops != 1 {
+        return Err("pass exactly one of --points, --clear or --list".to_owned());
+    }
+    if args.list {
+        let info = doc.seams_info();
+        let v = json!({
+            "path": args.path.display().to_string(),
+            "action": "list",
+            "segments": info.segments,
+            "total_length": info.total_length,
+            "seams": doc.seams()
+        });
+        return json_out(&v, args.json, || {
+            println!(
+                "painted seams: {} segment(s), total length {:.3}",
+                info.segments, info.total_length
+            );
+        });
+    }
+    if args.clear {
+        let stats = doc.clear_seams()?;
+        let bytes = save_after(&doc, &args.path)?;
+        let v = json!({
+            "path": args.path.display().to_string(),
+            "action": stats.action,
+            "segments": stats.segments,
+            "removed": stats.added,
+            "added": 0,
+            "total_length": stats.total_length,
+            "undo_depth": doc.undo_depth(),
+            "saved": true,
+            "saved_bytes": bytes
+        });
+        return json_out(&v, args.json, || {
+            println!(
+                "cleared {} seam segment(s); saved {}",
+                stats.added,
+                args.path.display()
+            );
+        });
+    }
+    let points_text = args
+        .points
+        .as_deref()
+        .ok_or_else(|| "pass --points to paint seams, or --clear or --list".to_owned())?;
+    let points = parse_points(points_text)?;
+    if !(args.radius.is_finite() && args.radius > 0.0) {
+        return Err("--radius must be positive".to_owned());
+    }
+    let snapped: Vec<Vec3> = points
+        .iter()
+        .map(|&p| doc.volume.snap_world(p).unwrap_or(p))
+        .collect();
+    let mesh = gouge_mesh::extract_doc_mesh(&doc, false);
+    let picked = gouge_mesh::seam_segments(&mesh, &snapped, args.radius);
+    let stats = doc.add_seams(&picked)?;
+    let bytes = save_after(&doc, &args.path)?;
+    let v = json!({
+        "path": args.path.display().to_string(),
+        "action": stats.action,
+        "picked_edges": picked.len(),
+        "added": stats.added,
+        "segments": stats.segments,
+        "total_length": stats.total_length,
+        "radius": args.radius,
+        "undo_depth": doc.undo_depth(),
+        "saved": true,
+        "saved_bytes": bytes
+    });
+    json_out(&v, args.json, || {
+        println!(
+            "painted seams: {} edge(s) picked, {} added, {} total (length {:.3}); saved {}",
+            picked.len(),
+            stats.added,
+            stats.segments,
+            stats.total_length,
+            args.path.display()
+        );
+    })
+}
+
 fn cmd_unwrap(args: UnwrapArgs) -> Result<(), String> {
     let mut doc = load_doc(&args.path)?;
     if args.clear {
@@ -2264,11 +2882,15 @@ fn cmd_unwrap(args: UnwrapArgs) -> Result<(), String> {
             "path": args.path.display().to_string(),
             "cleared": true,
             "has_uv": false,
+            "uv_set_count": doc.uv_set_count(),
             "saved": true
         });
         return json_out(&v, args.json, || {
-            println!("Cleared the UV layout; saved {}", args.path.display());
+            println!("Cleared the UV layouts; saved {}", args.path.display());
         });
+    }
+    if args.add_set && args.set.is_some() {
+        return Err("pass either --set N or --add-set, not both".to_owned());
     }
     let opts = UvOptions {
         angle_deg: args.angle,
@@ -2283,34 +2905,138 @@ fn cmd_unwrap(args: UnwrapArgs) -> Result<(), String> {
     if mesh.triangle_count() == 0 {
         return Err("cannot unwrap: the active level has no surface".to_owned());
     }
-    let layout = gouge_mesh::unwrap_mesh(&mesh, &opts)?;
+    let painted = if args.no_seams { 0 } else { doc.seams().len() };
+    let seams: &[[[f32; 3]; 2]] = if args.no_seams { &[] } else { doc.seams() };
+    let layout = gouge_mesh::unwrap_mesh_with_seams(&mesh, &opts, seams)?;
     let mut v = uv_stats_json(&layout);
-    doc.set_uv_layout(layout)?;
+    let uv_set = if args.add_set {
+        doc.add_uv_set(layout)?
+    } else if let Some(set) = args.set {
+        doc.set_uv_layout_at(set, layout)?;
+        set
+    } else {
+        doc.set_uv_layout(layout)?;
+        doc.active_uv_set()
+    };
     let bytes = save_after(&doc, &args.path)?;
     v["has_uv"] = json!(true);
     v["path"] = json!(args.path.display().to_string());
+    v["uv_set"] = json!(uv_set);
+    v["uv_set_count"] = json!(doc.uv_set_count());
+    v["painted_seams"] = json!(painted);
     v["saved"] = json!(true);
     v["saved_bytes"] = json!(bytes);
     v["extract_ms"] = json!(extract_ms);
     json_out(&v, args.json, || {
         print_uv_text(&v);
+        println!(
+            "UV set: {} of {} ({} painted seam segment(s) used)",
+            uv_set,
+            doc.uv_set_count(),
+            painted
+        );
         println!("extract_ms: {:.1}", extract_ms);
         println!("Saved {}", args.path.display());
     })
 }
 
+fn print_uv_sets_text(info: &gouge_core::UvSetsInfo) {
+    println!("UV sets: {} total, set {} active", info.count, info.active);
+    for set in &info.sets {
+        println!(
+            "  set {}: {} island(s), {} triangles, coverage {:.1}%, angle distortion {:.3}, texel density {:.1} px/unit{}",
+            set.index,
+            set.islands,
+            set.triangles,
+            set.coverage * 100.0,
+            set.angle_distortion,
+            set.texel_density,
+            if set.active { " (active)" } else { "" }
+        );
+    }
+}
+
 fn cmd_uv(args: UvArgs) -> Result<(), String> {
-    let doc = load_doc(&args.path)?;
-    match doc.uv_layout() {
+    let mut doc = load_doc(&args.path)?;
+    if let Some(index) = args.activate {
+        let previous = doc.activate_uv_set(index)?;
+        let bytes = save_after(&doc, &args.path)?;
+        let info = doc.uv_sets_info();
+        let v = json!({
+            "path": args.path.display().to_string(),
+            "action": "activate",
+            "previous": previous,
+            "active": info.active,
+            "uv_set": index,
+            "uv_sets": info,
+            "undo_depth": doc.undo_depth(),
+            "saved": true,
+            "saved_bytes": bytes
+        });
+        return json_out(&v, args.json, || {
+            println!(
+                "UV set {index} is now active (was {previous}); saved {}",
+                args.path.display()
+            );
+        });
+    }
+    if let Some(index) = args.remove {
+        doc.remove_uv_set(index)?;
+        let bytes = save_after(&doc, &args.path)?;
+        let info = doc.uv_sets_info();
+        let v = json!({
+            "path": args.path.display().to_string(),
+            "action": "remove",
+            "removed": index,
+            "active": info.active,
+            "uv_set_count": info.count,
+            "uv_sets": info,
+            "undo_depth": doc.undo_depth(),
+            "saved": true,
+            "saved_bytes": bytes
+        });
+        return json_out(&v, args.json, || {
+            println!(
+                "removed UV set {index}; {} set(s) remain; saved {}",
+                doc.uv_set_count(),
+                args.path.display()
+            );
+        });
+    }
+    if args.list {
+        let info = doc.uv_sets_info();
+        let v = json!({
+            "path": args.path.display().to_string(),
+            "has_uv": info.count > 0,
+            "uv_set_count": info.count,
+            "active": info.active,
+            "uv_sets": info
+        });
+        return json_out(&v, args.json, || print_uv_sets_text(&info));
+    }
+    let chosen = match args.set {
+        Some(i) => doc.uv_layout_at(i),
+        None => doc.uv_layout(),
+    };
+    match chosen {
         Some(uv) => {
             let mut v = uv_stats_json(uv);
             v["has_uv"] = json!(true);
             v["path"] = json!(args.path.display().to_string());
+            v["uv_set"] = json!(args.set.unwrap_or_else(|| doc.active_uv_set()));
+            v["uv_set_count"] = json!(doc.uv_set_count());
             json_out(&v, args.json, || print_uv_text(&v))
         }
         None => {
+            if let Some(i) = args.set {
+                return Err(format!(
+                    "UV set {i} does not exist (the subtool has {} set(s))",
+                    doc.uv_set_count()
+                ));
+            }
             let v = json!({
                 "has_uv": false,
+                "uv_set_count": doc.uv_set_count(),
                 "path": args.path.display().to_string()
             });
             json_out(&v, args.json, || println!("no UV layout"))
@@ -3557,9 +4283,36 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
     let view = args.view.to_ascii_lowercase();
     let colors = if args.retopo.is_some() && view == "clay" {
         None
+    } else if view == "select" && args.retopo.is_none() {
+        Some(gouge_mesh::selection_colors(&doc.volume, &mesh))
     } else {
         gouge_mesh::view_colors(&mesh, &view)?
     };
+    // Overlay lines: painted seams in blue and the cage wireframe in orange.
+    let mut lines: Vec<LineSeg> = Vec::new();
+    if args.seams {
+        for seg in doc.seams() {
+            lines.push(LineSeg {
+                a: seg[0],
+                b: seg[1],
+                color: [0.24, 0.52, 0.95],
+            });
+        }
+    }
+    if let Some(env) = args.cage {
+        if !(env.is_finite() && (0.0..=2.0).contains(&env)) {
+            return Err(format!(
+                "--cage must be between 0 and 2 world units (got {env})"
+            ));
+        }
+        for seg in gouge_mesh::cage_wire(&mesh, env) {
+            lines.push(LineSeg {
+                a: seg[0],
+                b: seg[1],
+                color: [1.0, 0.55, 0.15],
+            });
+        }
+    }
     let t = Instant::now();
     let mut renderer = Renderer::new()?;
     let scene = SceneMesh {
@@ -3569,6 +4322,11 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
         colors: colors.as_deref(),
         materials: material_slots.as_deref(),
         indices: &mesh.indices,
+        lines: if lines.is_empty() {
+            None
+        } else {
+            Some(lines.as_slice())
+        },
     };
     let rgba = renderer.render_rgba(Some(scene), &settings)?;
     let bytes = gouge_render::write_png(&args.out, settings.width, settings.height, &rgba)?;
@@ -3587,6 +4345,9 @@ fn run_render(doc: &SculptDoc, args: &RenderArgs) -> Result<RenderOutcome, Strin
             "cavity": ((settings.cavity as f64) * 1000.0).round() / 1000.0,
             "curvature": ((settings.curvature as f64) * 1000.0).round() / 1000.0,
             "view": view,
+            "seams": args.seams,
+            "cage": args.cage,
+            "overlay_lines": lines.len(),
             "vertex_color": colors.is_some(),
             "subtool_materials": material_slots.is_some(),
             "triangles": mesh.triangle_count(),
@@ -3636,6 +4397,159 @@ fn cmd_render(args: RenderArgs) -> Result<(), String> {
                 peak as f64 / (1024.0 * 1024.0)
             );
         }
+    }
+    Ok(())
+}
+
+/// Render a turntable: PNG frames and one looping GIF in `args.out`. Returns the JSON summary.
+fn run_turntable(doc: &SculptDoc, args: &TurntableArgs) -> Result<Value, String> {
+    let material = Material::parse(&args.material)
+        .ok_or_else(|| format!("unknown material '{}'", args.material))?;
+    if !(1..=720).contains(&args.frames) {
+        return Err(format!(
+            "turntable frames {} are outside 1..=720",
+            args.frames
+        ));
+    }
+    let axis = args.axis.to_ascii_lowercase();
+    if !turntable_axis_valid(&axis) {
+        return Err(format!(
+            "unknown axis '{}' (expected {})",
+            args.axis,
+            TURNTABLE_AXES.join(", ")
+        ));
+    }
+    if !(1..=60).contains(&args.fps) {
+        return Err(format!("turntable fps {} is outside 1..=60", args.fps));
+    }
+    if !(1..=3).contains(&args.supersample) {
+        return Err(format!(
+            "turntable supersample {} is outside 1..=3",
+            args.supersample
+        ));
+    }
+    if !(args.start.is_finite()) {
+        return Err("turntable start angle must be a number".to_owned());
+    }
+    let (width, height) = match (args.width, args.height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, w),
+        (None, Some(h)) => (h, h),
+        (None, None) => {
+            if !(64..=2048).contains(&args.res) {
+                return Err(format!(
+                    "turntable resolution {} is outside 64..=2048",
+                    args.res
+                ));
+            }
+            (args.res, args.res)
+        }
+    };
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(format!(
+            "turntable frame size {width} x {height} is outside 1..=4096"
+        ));
+    }
+    let view = args.view.to_ascii_lowercase();
+    let t = Instant::now();
+    let (mesh, material_slots) = gouge_mesh::extract_doc_mesh_materials(doc);
+    let colors = if view == "select" {
+        Some(gouge_mesh::selection_colors(&doc.volume, &mesh))
+    } else {
+        gouge_mesh::view_colors(&mesh, &view)?
+    };
+    let mut settings = RenderSettings {
+        width,
+        height,
+        material,
+        show_floor: !args.no_floor,
+        supersample: args.supersample,
+        ..RenderSettings::default()
+    };
+    let mut camera = Camera::default();
+    if let Some((lo, hi)) = mesh.bounds() {
+        camera.fit_bounds(lo, hi, width as f32 / height.max(1) as f32);
+    }
+    settings.camera = camera;
+    let mut renderer = Renderer::new()?;
+    let front = render_turntable_frames(
+        &mut renderer,
+        &mesh,
+        colors.as_deref(),
+        Some(material_slots.as_slice()),
+        &settings,
+        args.frames,
+        &axis,
+        args.start,
+    )?;
+    std::fs::create_dir_all(&args.out)
+        .map_err(|e| format!("cannot create {}: {e}", args.out.display()))?;
+    let digits = (args.frames.saturating_sub(1)).to_string().len().max(3);
+    let mut png_bytes = 0u64;
+    for (i, rgba) in front.iter().enumerate() {
+        let path = args.out.join(format!("turntable_{i:0digits$}.png"));
+        png_bytes += gouge_render::write_png(&path, width, height, rgba)?;
+    }
+    let delay_cs = ((100.0f32 / args.fps as f32).round() as u16).max(1);
+    let gif = encode_gif(width, height, &front, delay_cs)?;
+    let gif_path = args.out.join("turntable.gif");
+    std::fs::write(&gif_path, &gif)
+        .map_err(|e| format!("cannot write {}: {e}", gif_path.display()))?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let adapter = renderer.adapter_description();
+    Ok(json!({
+        "out": args.out.display().to_string(),
+        "frames": args.frames,
+        "axis": axis,
+        "width": width,
+        "height": height,
+        "fps": args.fps,
+        "delay_cs": delay_cs,
+        "start_deg": args.start,
+        "material": material.name(),
+        "view": view,
+        "gif": gif_path.display().to_string(),
+        "gif_bytes": gif.len(),
+        "png_count": front.len(),
+        "png_bytes": png_bytes,
+        "triangles": mesh.triangle_count(),
+        "vertices": mesh.vertex_count(),
+        "adapter": adapter,
+        "ms": ms
+    }))
+}
+
+fn cmd_turntable(args: TurntableArgs) -> Result<(), String> {
+    let (doc, load_ms) = load_doc_timed(&args.path)?;
+    let mut out = run_turntable(&doc, &args)?;
+    out["load_ms"] = json!(load_ms);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Rendered a {} frame turntable around {} at {} x {} ({} fps) to {} in {:.1} ms",
+            out["frames"],
+            out["axis"].as_str().unwrap_or("y"),
+            out["width"],
+            out["height"],
+            out["fps"],
+            out["out"].as_str().unwrap_or(""),
+            out["ms"].as_f64().unwrap_or(0.0)
+        );
+        println!(
+            "  PNG frames: {} ({} bytes total)",
+            out["png_count"], out["png_bytes"]
+        );
+        println!(
+            "  GIF: {} ({} bytes)",
+            out["gif"].as_str().unwrap_or(""),
+            out["gif_bytes"]
+        );
+        println!("adapter: {}", out["adapter"].as_str().unwrap_or(""));
+        println!("load_ms: {:.1}", load_ms);
     }
     Ok(())
 }
@@ -4603,20 +5517,203 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                             "cannot unwrap: the active level has no surface".to_owned(),
                         ));
                     }
-                    let layout = gouge_mesh::unwrap_mesh(&mesh, &opts).map_err(step_no)?;
+                    let use_seams = step
+                        .get("use_seams")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let seams: &[[[f32; 3]; 2]] = if use_seams { d.seams() } else { &[] };
+                    let painted = seams.len();
+                    let layout =
+                        gouge_mesh::unwrap_mesh_with_seams(&mesh, &opts, seams).map_err(step_no)?;
                     let islands = layout.islands.len();
                     let distortion = layout.angle_distortion;
                     let density = layout.texel_density;
                     let coverage = layout.coverage;
                     let ms = layout.ms;
-                    d.set_uv_layout(layout).map_err(step_no)?;
+                    let add_set = step
+                        .get("add_set")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let uv_set = if add_set {
+                        d.add_uv_set(layout).map_err(step_no)?
+                    } else if let Some(set) = step.get("set").and_then(Value::as_u64) {
+                        d.set_uv_layout_at(set as usize, layout).map_err(step_no)?;
+                        set as usize
+                    } else {
+                        d.set_uv_layout(layout).map_err(step_no)?;
+                        d.active_uv_set()
+                    };
                     if let Some(p) = &path {
                         save_doc(d, p).map_err(step_no)?;
                     }
                     println!(
-                        "[{index}] unwrap islands={islands} triangles={} angle_distortion={distortion:.4} texel_density={density:.1} coverage={coverage:.3} ms={ms:.1}",
+                        "[{index}] unwrap islands={islands} set={uv_set} seams={painted} triangles={} angle_distortion={distortion:.4} texel_density={density:.1} coverage={coverage:.3} ms={ms:.1}",
                         mesh.triangle_count()
                     );
+                }
+            }
+            "select" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                if let Some(points) = step.get("points").filter(|v| !v.is_null()) {
+                    let pts = step_points(step, "points").map_err(step_no)?;
+                    let mode_name = step
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("replace");
+                    let mode = SelectMode::parse(mode_name).ok_or_else(|| {
+                        step_no(format!(
+                            "unknown select mode '{mode_name}' (expected replace, add or subtract)"
+                        ))
+                    })?;
+                    let feather = step.get("feather").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    let _ = points;
+                    let stats = d.lasso_select(&pts, mode, feather).map_err(step_no)?;
+                    if let Some(p) = &path {
+                        save_doc(d, p).map_err(step_no)?;
+                    }
+                    println!(
+                        "[{index}] select lasso mode={} inside={} cells={} blocks={} selected={}",
+                        stats.mode,
+                        stats.inside_cells,
+                        stats.cells,
+                        stats.blocks_changed,
+                        stats.selected_cells
+                    );
+                } else if step.get("all").and_then(Value::as_bool).unwrap_or(false) {
+                    let info = d.select_all().map_err(step_no)?;
+                    if let Some(p) = &path {
+                        save_doc(d, p).map_err(step_no)?;
+                    }
+                    println!(
+                        "[{index}] select all selected={} full={}",
+                        info.selected_cells, info.full_cells
+                    );
+                } else if step.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+                    let info = d.clear_selection().map_err(step_no)?;
+                    if let Some(p) = &path {
+                        save_doc(d, p).map_err(step_no)?;
+                    }
+                    println!("[{index}] select clear selected={}", info.selected_cells);
+                } else if step
+                    .get("to_mask")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let stats = d.selection_to_mask().map_err(step_no)?;
+                    if let Some(p) = &path {
+                        save_doc(d, p).map_err(step_no)?;
+                    }
+                    println!(
+                        "[{index}] select to_mask protected={} blocks={}",
+                        stats.protected_cells, stats.mask_blocks
+                    );
+                } else if step
+                    .get("from_mask")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let stats = d.mask_to_selection().map_err(step_no)?;
+                    if let Some(p) = &path {
+                        save_doc(d, p).map_err(step_no)?;
+                    }
+                    println!(
+                        "[{index}] select from_mask selected={} blocks={}",
+                        stats.protected_cells, stats.mask_blocks
+                    );
+                } else {
+                    return Err(step_no(
+                        "pass points, all, clear, to_mask or from_mask".to_owned(),
+                    ));
+                }
+            }
+            "seam" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                if step.get("list").and_then(Value::as_bool).unwrap_or(false) {
+                    let info = d.seams_info();
+                    println!(
+                        "[{index}] seam list segments={} total_length={:.3}",
+                        info.segments, info.total_length
+                    );
+                } else if step.get("clear").and_then(Value::as_bool).unwrap_or(false) {
+                    let stats = d.clear_seams().map_err(step_no)?;
+                    if let Some(p) = &path {
+                        save_doc(d, p).map_err(step_no)?;
+                    }
+                    println!("[{index}] seam clear removed={}", stats.added);
+                } else {
+                    let pts = step_points(step, "points").map_err(step_no)?;
+                    let radius = step.get("radius").and_then(Value::as_f64).unwrap_or(0.05) as f32;
+                    if !(radius.is_finite() && radius > 0.0) {
+                        return Err(step_no("--radius must be positive".to_owned()));
+                    }
+                    let snapped: Vec<Vec3> = pts
+                        .iter()
+                        .map(|&p| d.volume.snap_world(p).unwrap_or(p))
+                        .collect();
+                    let mesh = gouge_mesh::extract_doc_mesh(d, false);
+                    let picked = gouge_mesh::seam_segments(&mesh, &snapped, radius);
+                    let stats = d.add_seams(&picked).map_err(step_no)?;
+                    if let Some(p) = &path {
+                        save_doc(d, p).map_err(step_no)?;
+                    }
+                    println!(
+                        "[{index}] seam paint picked={} added={} segments={} total_length={:.3}",
+                        picked.len(),
+                        stats.added,
+                        stats.segments,
+                        stats.total_length
+                    );
+                }
+            }
+            "uv_sets" => {
+                let d = doc
+                    .as_mut()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let action = step.get("action").and_then(Value::as_str).unwrap_or("list");
+                match action {
+                    "list" => {
+                        let info = d.uv_sets_info();
+                        println!(
+                            "[{index}] uv_sets count={} active={}",
+                            info.count, info.active
+                        );
+                    }
+                    "activate" => {
+                        let idx = step
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| step_no("\"index\" is required".to_owned()))?
+                            as usize;
+                        let prev = d.activate_uv_set(idx).map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        println!("[{index}] uv_sets activate set={idx} previous={prev}");
+                    }
+                    "remove" => {
+                        let idx = step
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| step_no("\"index\" is required".to_owned()))?
+                            as usize;
+                        d.remove_uv_set(idx).map_err(step_no)?;
+                        if let Some(p) = &path {
+                            save_doc(d, p).map_err(step_no)?;
+                        }
+                        println!(
+                            "[{index}] uv_sets remove set={idx} remaining={}",
+                            d.uv_set_count()
+                        );
+                    }
+                    other => {
+                        return Err(step_no(format!(
+                            "unknown uv_sets action '{other}' (list, activate or remove)"
+                        )))
+                    }
                 }
             }
             "export" => {
@@ -5169,6 +6266,8 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                         .get("show_floor")
                         .and_then(Value::as_bool)
                         .unwrap_or(true),
+                    seams: step.get("seams").and_then(Value::as_bool).unwrap_or(false),
+                    cage: step.get("cage").and_then(Value::as_f64).map(|v| v as f32),
                     json: false,
                 };
                 let outcome = run_render(d, &args).map_err(step_no)?;
@@ -5325,24 +6424,11 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                 uv.triangles
                             )));
                         }
-                        let maps_text = match step.get("maps") {
-                            None | Some(Value::Null) => {
-                                "normal,ao,cavity,curvature,thickness".to_owned()
-                            }
-                            Some(Value::String(s)) => s.clone(),
-                            Some(Value::Array(items)) => items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(","),
-                            Some(_) => {
-                                return Err(step_no(
-                                    "\"maps\" must be a string or array".to_owned(),
-                                ))
-                            }
-                        };
+                        let maps_text =
+                            step_maps_text(step, "normal,ao,cavity,curvature,thickness")
+                                .map_err(step_no)?;
                         let sel = parse_uv_map_selection(&maps_text).map_err(step_no)?;
-                        let mut map_res = [0u32; 6];
+                        let mut map_res = [0u32; 8];
                         match step.get("map_res") {
                             None | Some(Value::Null) => {}
                             Some(Value::String(text)) => {
@@ -5368,6 +6454,15 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                 ))
                             }
                         }
+                        let uv_set = match step.get("uv_set").and_then(Value::as_u64) {
+                            Some(i) => i as usize,
+                            None => d.active_uv_set(),
+                        };
+                        let select_only = step
+                            .get("select")
+                            .or_else(|| step.get("select_only"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         let opts = UvBakeOptions {
                             resolution: step.get("res").and_then(Value::as_u64).unwrap_or(1024)
                                 as u32,
@@ -5378,6 +6473,30 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                             curvature: sel[3],
                             thickness: sel[4],
                             color: sel[5],
+                            ao_wide: sel[6]
+                                || step
+                                    .get("ao_wide")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            curvature_wide: sel[7]
+                                || step
+                                    .get("curvature_wide")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            ao_wide_radius_voxels: step
+                                .get("ao_wide_radius")
+                                .or_else(|| step.get("ao_wide_radius_voxels"))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(gouge_core::bake::DEFAULT_AO_WIDE_RADIUS_VOXELS as f64)
+                                as f32,
+                            curvature_wide_radius_voxels: step
+                                .get("curvature_wide_radius")
+                                .or_else(|| step.get("curvature_wide_radius_voxels"))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(
+                                    gouge_core::bake::DEFAULT_CURVATURE_WIDE_RADIUS_VOXELS as f64,
+                                ) as f32,
+                            select_only,
                             format,
                             normal_space,
                             ao_directions: step
@@ -5410,23 +6529,186 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                                 as u32,
                         };
                         opts.validate().map_err(step_no)?;
-                        let result = gouge_mesh::bake_uv_maps(
-                            &d.volume,
-                            &mesh,
-                            d.uv_layout().expect("uv layout checked above"),
-                            &opts,
-                            &|_| {},
-                        )
-                        .map_err(step_no)?;
+                        let uv = d.uv_layout_at(uv_set).ok_or_else(|| {
+                            step_no(format!(
+                                "UV set {uv_set} does not exist (the subtool has {} set(s))",
+                                d.uv_set_count()
+                            ))
+                        })?;
+                        let result = gouge_mesh::bake_uv_maps(&d.volume, &mesh, uv, &opts, &|_| {})
+                            .map_err(step_no)?;
                         let paths = write_bake_files(&dir, &result.files).map_err(step_no)?;
                         println!(
-                            "[{index}] bake {} map(s) {}x{} space=uv format={} normal_space={} islands={} coverage={:.3} ms={:.1} out={} files={}",
+                            "[{index}] bake {} map(s) {}x{} space=uv format={} normal_space={} set={} select_only={} islands={} coverage={:.3} ms={:.1} out={} files={}",
                             result.files.len(),
                             result.resolution,
                             result.resolution,
                             result.format,
                             result.normal_space,
+                            uv_set,
+                            opts.select_only,
                             result.islands,
+                            result.coverage,
+                            result.ms,
+                            dir.display(),
+                            paths.len()
+                        );
+                    }
+                    "cage" => {
+                        let uv_set = match step.get("uv_set").and_then(Value::as_u64) {
+                            Some(i) => i as usize,
+                            None => d.active_uv_set(),
+                        };
+                        let uv = d.uv_layout_at(uv_set).ok_or_else(|| {
+                            step_no(format!(
+                                "UV set {uv_set} does not exist (the subtool has {} set(s))",
+                                d.uv_set_count()
+                            ))
+                        })?;
+                        let mesh = gouge_mesh::extract_doc_mesh(d, false);
+                        if !uv.matches_mesh(mesh.positions.len(), mesh.triangle_count()) {
+                            return Err(step_no(format!(
+                                "UV layout is out of date for this mesh ({} triangles; the layout was built for {}): add an \"unwrap\" step again",
+                                mesh.triangle_count(),
+                                uv.triangles
+                            )));
+                        }
+                        let maps_text =
+                            step_maps_text(step, "normal,ao,curvature").map_err(step_no)?;
+                        let mut opts = CageBakeOptions {
+                            resolution: step.get("res").and_then(Value::as_u64).unwrap_or(1024)
+                                as u32,
+                            envelope: step.get("envelope").and_then(Value::as_f64).unwrap_or(0.05)
+                                as f32,
+                            format,
+                            ao_directions: step
+                                .get("ao_directions")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(12) as u32,
+                            ao_steps: step.get("ao_steps").and_then(Value::as_u64).unwrap_or(6)
+                                as u32,
+                            ao_radius_voxels: step
+                                .get("ao_radius_voxels")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(16.0)
+                                as f32,
+                            curvature_radius_voxels: step
+                                .get("cavity_radius_voxels")
+                                .or_else(|| step.get("curvature_radius_voxels"))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(4.0)
+                                as f32,
+                            padding: step.get("padding").and_then(Value::as_u64).unwrap_or(4)
+                                as u32,
+                            select_only: step
+                                .get("select")
+                                .or_else(|| step.get("select_only"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            normal: false,
+                            ao: false,
+                            curvature: false,
+                            ..CageBakeOptions::default()
+                        };
+                        for name in maps_text.split(',') {
+                            match name.trim() {
+                                "normal" => opts.normal = true,
+                                "ao" => opts.ao = true,
+                                "curvature" => opts.curvature = true,
+                                "all" => {
+                                    opts.normal = true;
+                                    opts.ao = true;
+                                    opts.curvature = true;
+                                }
+                                "" => {}
+                                "cavity" | "thickness" | "color" | "ao_wide" | "curvature_wide" => {
+                                    return Err(step_no(format!(
+                                        "map '{name}' is only available with \"space\": \"uv\""
+                                    )))
+                                }
+                                other => {
+                                    return Err(step_no(format!(
+                                        "unknown cage map '{other}' (normal, ao, curvature or all)"
+                                    )))
+                                }
+                            }
+                        }
+                        match step.get("map_res") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::String(text)) => {
+                                parse_cage_map_res(text, &mut opts.map_res).map_err(step_no)?
+                            }
+                            Some(Value::Object(obj)) => {
+                                for (name, v) in obj {
+                                    let idx =
+                                        CageBakeOptions::map_index(name).ok_or_else(|| {
+                                            step_no(format!("unknown cage map '{name}' in map_res"))
+                                        })?;
+                                    let res = v.as_u64().ok_or_else(|| {
+                                        step_no(format!(
+                                            "map_res.{name} must be a non-negative integer"
+                                        ))
+                                    })?;
+                                    opts.map_res[idx] = res as u32;
+                                }
+                            }
+                            Some(_) => {
+                                return Err(step_no(
+                                    "\"map_res\" must be an object or a \"map=res,...\" string"
+                                        .to_owned(),
+                                ))
+                            }
+                        }
+                        opts.validate().map_err(step_no)?;
+                        let high_mesh: Option<Mesh> = match step
+                            .get("high_mesh")
+                            .and_then(Value::as_str)
+                        {
+                            Some(p) => Some(gouge_mesh::load_obj(&resolve(p)).map_err(step_no)?),
+                            None => None,
+                        };
+                        let levels = d.levels();
+                        let high_level: Option<usize> = if high_mesh.is_some() {
+                            None
+                        } else if let Some(i) = step.get("high_level").and_then(Value::as_u64) {
+                            let i = i as usize;
+                            if i >= levels.len() {
+                                return Err(step_no(format!(
+                                    "high_level {i} is out of range ({} level(s))",
+                                    levels.len()
+                                )));
+                            }
+                            Some(i)
+                        } else if levels.len() < 2 {
+                            return Err(step_no(
+                                "cage bake needs a higher multires level (subdivide) or high_mesh"
+                                    .to_owned(),
+                            ));
+                        } else {
+                            Some(levels.len() - 1)
+                        };
+                        let high_label = match (&high_mesh, high_level) {
+                            (Some(_), _) => "mesh".to_owned(),
+                            (None, Some(i)) => format!("level {i} (res {})", levels[i].res),
+                            (None, None) => "mesh".to_owned(),
+                        };
+                        let high = match (&high_mesh, high_level) {
+                            (Some(m), _) => CageHigh::Mesh(m),
+                            (None, Some(i)) => CageHigh::Volume(&levels[i]),
+                            (None, None) => unreachable!("cage bake always has a high source"),
+                        };
+                        let result = gouge_mesh::bake_cage_maps(&mesh, uv, high, &opts, &|_| {})
+                            .map_err(step_no)?;
+                        let paths = write_bake_files(&dir, &result.files).map_err(step_no)?;
+                        println!(
+                            "[{index}] bake {} map(s) {}x{} space=cage set={} high={} envelope={:.3} format={} coverage={:.3} ms={:.1} out={} files={}",
+                            result.files.len(),
+                            result.resolution,
+                            result.resolution,
+                            uv_set,
+                            high_label,
+                            opts.envelope,
+                            result.format,
                             result.coverage,
                             result.ms,
                             dir.display(),
@@ -5435,10 +6717,64 @@ fn run_batch(script: &Value, cwd: &Path) -> Result<(), String> {
                     }
                     other => {
                         return Err(step_no(format!(
-                            "unknown bake space '{other}' (expected world or uv)"
+                            "unknown bake space '{other}' (expected world, uv or cage)"
                         )))
                     }
                 }
+            }
+            "turntable" => {
+                let d = doc
+                    .as_ref()
+                    .ok_or_else(|| step_no("no document open".to_owned()))?;
+                let out = step
+                    .get("out")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| step_no("\"out\" is required".to_owned()))?;
+                let args = TurntableArgs {
+                    path: PathBuf::new(),
+                    out: resolve(out),
+                    frames: step.get("frames").and_then(Value::as_u64).unwrap_or(24) as u32,
+                    axis: step
+                        .get("axis")
+                        .and_then(Value::as_str)
+                        .unwrap_or("y")
+                        .to_owned(),
+                    res: step.get("res").and_then(Value::as_u64).unwrap_or(512) as u32,
+                    width: step.get("width").and_then(Value::as_u64).map(|v| v as u32),
+                    height: step.get("height").and_then(Value::as_u64).map(|v| v as u32),
+                    fps: step.get("fps").and_then(Value::as_u64).unwrap_or(25) as u32,
+                    start: step.get("start").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                    material: step
+                        .get("material")
+                        .and_then(Value::as_str)
+                        .unwrap_or("clay")
+                        .to_owned(),
+                    view: step
+                        .get("view")
+                        .and_then(Value::as_str)
+                        .unwrap_or("clay")
+                        .to_owned(),
+                    supersample: step.get("supersample").and_then(Value::as_u64).unwrap_or(1)
+                        as u32,
+                    no_floor: !step
+                        .get("show_floor")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    json: false,
+                };
+                let j = run_turntable(d, &args).map_err(step_no)?;
+                println!(
+                    "[{index}] turntable frames={} axis={} {}x{} fps={} gif_bytes={} png_count={} out={} ms={:.1}",
+                    j["frames"],
+                    j["axis"].as_str().unwrap_or("y"),
+                    j["width"],
+                    j["height"],
+                    j["fps"],
+                    j["gif_bytes"],
+                    j["png_count"],
+                    j["out"].as_str().unwrap_or(""),
+                    j["ms"].as_f64().unwrap_or(0.0)
+                );
             }
             "note" | "echo" => {
                 if let Some(text) = step.get("text").and_then(Value::as_str) {
@@ -6179,6 +7515,8 @@ fn main() {
         Commands::LayerRemove(a) => cmd_layer_remove(a),
         Commands::LayerBake(a) => cmd_layer_bake(a),
         Commands::LayerMove(a) => cmd_layer_move(a),
+        Commands::Select(a) => cmd_select(a),
+        Commands::Seam(a) => cmd_seam(a),
         Commands::Unwrap(a) => cmd_unwrap(a),
         Commands::Uv(a) => cmd_uv(a),
         Commands::Subtools(a) => cmd_subtools(a),
@@ -6220,6 +7558,7 @@ fn main() {
         Commands::Import(a) => cmd_import(a),
         Commands::Export(a) => cmd_export(a),
         Commands::Render(a) => cmd_render(a),
+        Commands::Turntable(a) => cmd_turntable(a),
         Commands::Bake(a) => cmd_bake(a),
         Commands::Batch(a) => cmd_batch(a),
         Commands::Mcp => {

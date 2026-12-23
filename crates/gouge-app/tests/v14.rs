@@ -673,6 +673,15 @@ fn screenshot_smoke_with_surface_curve_dynamic_topology_and_preview() {
         no_shell_copy: false,
         rays: None,
         cone_deg: None,
+        cage_envelope: None,
+        cage_preview: false,
+        bake_select: false,
+        bake_wide: false,
+        lasso: None,
+        lasso_feather: None,
+        seams: None,
+        uv_new_set: false,
+        turntable: false,
     };
     screenshot::run(&opts).expect("screenshot with curve and preview");
     let png = std::fs::read(&out).expect("screenshot written");

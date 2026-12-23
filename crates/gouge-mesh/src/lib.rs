@@ -20,14 +20,16 @@ pub use topology::{
 };
 
 mod decimate;
+mod overlay;
 mod quads;
 mod retopo;
 mod topology;
 mod uv;
 mod uvbake;
 
-pub use uv::unwrap_mesh;
-pub use uvbake::{bake_uv_maps, export_mask_map, import_mask_map};
+pub use overlay::{cage_wire, seam_segments, selection_colors};
+pub use uv::{unwrap_mesh, unwrap_mesh_with_seams};
+pub use uvbake::{bake_cage_maps, bake_uv_maps, export_mask_map, import_mask_map, CageHigh};
 
 mod mesh {
     /// A triangle mesh with per-vertex normals and optional per-vertex colours.

@@ -1,7 +1,14 @@
 //! `.gouge` document file format: a small JSON header followed by raw little-endian samples.
 //!
-//! Layout (format version 9, written by v1.5.0 and later; versions 7 and 8 differ only in
-//! the header JSON: v8 adds `curves` per subtool and `dyn_topo`, v9 adds `deformers`):
+//! Layout (format version 10, written by v1.7.0 and later; versions 7 to 9 differ only in
+//! the header JSON and the data section: v8 adds `curves` per subtool and `dyn_topo`, v9 adds
+//! `deformers`, v10 stores `uv_sets` with `active_uv_set` instead of one `uv`, `seams` per
+//! subtool and selection blocks per level in the data section). For v1.7.0 the JSON header
+//! carries `uv_sets` (one entry per UV set with the same fields as the old `uv`), the active
+//! set index and the painted `seams`; the data section adds 729 `u8` selection values per
+//! selection block after the colour blocks, and appends the UV coordinates of every set in
+//! order. Format version 9 (v1.5.0, v1.6.0) has one `uv` per subtool and no selection blocks;
+//! all older versions still load with defaults (no seams, no selection).
 //! - magic `GOUGE\0` + format version `u16` (little endian) = 6
 //! - header length `u32` (little endian)
 //! - UTF-8 JSON header: format tag, version, writer version, name, the symmetry settings
@@ -34,7 +41,7 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 6] = b"GOUGE\0";
 /// Format version written by this build.
-pub const FORMAT_VERSION: u16 = 9;
+pub const FORMAT_VERSION: u16 = 10;
 /// Oldest format version this build can read.
 pub const OLDEST_FORMAT_VERSION: u16 = 1;
 
@@ -56,6 +63,9 @@ struct LevelHeader {
     groups: Vec<[i32; 3]>,
     #[serde(default)]
     colors: Vec<[i32; 3]>,
+    /// Selection blocks of this level (format version 10).
+    #[serde(default)]
+    selection: Vec<[i32; 3]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,6 +140,14 @@ struct SubToolHeader {
     active_layer: Option<usize>,
     #[serde(default)]
     uv: Option<UvHeader>,
+    /// UV sets of the subtool (format version 10); older files use `uv` as the first set.
+    #[serde(default)]
+    uv_sets: Vec<UvHeader>,
+    #[serde(default)]
+    active_uv_set: usize,
+    /// Painted seam segments as world-space endpoint pairs (format version 10).
+    #[serde(default)]
+    seams: Vec<[[f32; 3]; 2]>,
     /// Surface curves of the subtool (format version 8).
     #[serde(default)]
     curves: Vec<crate::curve::SplineCurve>,
@@ -173,8 +191,23 @@ fn solid_columns_json(vol: &Volume) -> Vec<SolidColumn> {
         .collect()
 }
 
-fn self_uv(doc: &SculptDoc) -> Option<&UvLayout> {
-    doc.uv_layout()
+fn uv_header(u: &UvLayout) -> UvHeader {
+    UvHeader {
+        vertices: u.vertices,
+        triangles: u.triangles,
+        atlas_size: u.atlas_size,
+        angle_deg: u.angle_deg,
+        padding_px: u.padding_px,
+        angle_distortion: u.angle_distortion,
+        max_angle_distortion: u.max_angle_distortion,
+        texel_density: u.texel_density,
+        texel_density_min: u.texel_density_min,
+        texel_density_max: u.texel_density_max,
+        coverage: u.coverage,
+        fallback_islands: u.fallback_islands,
+        ms: u.ms,
+        islands: u.islands.clone(),
+    }
 }
 
 /// Serialize a document into bytes (always the current format version, with every subtool,
@@ -197,9 +230,17 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             Some(st) => (st.layers.as_slice(), st.active_layer),
             None => doc.active_layers(),
         };
-        let uv = match &owned {
-            Some(st) => st.uv.as_ref(),
-            None => self_uv(doc),
+        let uv_sets: Vec<UvLayout> = match &owned {
+            Some(st) => st.uv_sets.clone(),
+            None => doc.uv_sets().to_vec(),
+        };
+        let uv_active = match &owned {
+            Some(st) => st.active_uv_set,
+            None => doc.active_uv_set(),
+        };
+        let seams = match &owned {
+            Some(st) => st.seams.clone(),
+            None => doc.seams().to_vec(),
         };
         let curves = match &owned {
             Some(st) => st.curves.clone(),
@@ -215,6 +256,7 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             let masks = vol.mask_coords();
             let groups = vol.group_coords();
             let colors = vol.color_coords();
+            let selection = vol.selection_coords();
             for b in &active {
                 let data = vol.block_data(*b).expect("active block has data");
                 for v in data.iter() {
@@ -233,6 +275,12 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 let c = vol.color_block_at(*b).expect("colour block has data");
                 payload.extend_from_slice(&c[..]);
             }
+            for b in &selection {
+                let s = vol
+                    .selection_block_at(*b)
+                    .expect("selection block has data");
+                payload.extend_from_slice(&s[..]);
+            }
             level_headers.push(LevelHeader {
                 res: vol.res,
                 origin: vol.origin.to_array(),
@@ -241,6 +289,7 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 masks,
                 groups,
                 colors,
+                selection,
             });
         }
         let mut layer_headers = Vec::with_capacity(layers.len());
@@ -259,30 +308,21 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
                 deltas,
             });
         }
-        let uv_header = uv.map(|u| {
+        let mut uv_headers = Vec::with_capacity(uv_sets.len());
+        for u in &uv_sets {
             for c in &u.uvs {
                 let qu = (c[0].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
                 let qv = (c[1].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
                 payload.extend_from_slice(&qu.to_le_bytes());
                 payload.extend_from_slice(&qv.to_le_bytes());
             }
-            UvHeader {
-                vertices: u.vertices,
-                triangles: u.triangles,
-                atlas_size: u.atlas_size,
-                angle_deg: u.angle_deg,
-                padding_px: u.padding_px,
-                angle_distortion: u.angle_distortion,
-                max_angle_distortion: u.max_angle_distortion,
-                texel_density: u.texel_density,
-                texel_density_min: u.texel_density_min,
-                texel_density_max: u.texel_density_max,
-                coverage: u.coverage,
-                fallback_islands: u.fallback_islands,
-                ms: u.ms,
-                islands: u.islands.clone(),
-            }
-        });
+            uv_headers.push(uv_header(u));
+        }
+        let active_uv_set = if uv_sets.is_empty() {
+            0
+        } else {
+            uv_active.min(uv_sets.len() - 1)
+        };
         sub_headers.push(SubToolHeader {
             name,
             visible,
@@ -291,7 +331,10 @@ pub fn to_bytes(doc: &SculptDoc) -> Vec<u8> {
             levels: level_headers,
             layers: layer_headers,
             active_layer,
-            uv: uv_header,
+            uv: None,
+            uv_sets: uv_headers,
+            active_uv_set,
+            seams,
             curves,
             deformers,
         });
@@ -331,7 +374,8 @@ fn read_level(bytes: &[u8], cursor: &mut usize, lh: &LevelHeader) -> Result<Volu
     let need = lh.blocks.len() * BLOCK_POINTS * 4
         + lh.masks.len() * BLOCK_POINTS
         + lh.groups.len() * BLOCK_POINTS
-        + lh.colors.len() * COLOR_BLOCK_BYTES;
+        + lh.colors.len() * COLOR_BLOCK_BYTES
+        + lh.selection.len() * BLOCK_POINTS;
     if bytes.len() < *cursor + need {
         return Err("truncated .gouge data section".to_owned());
     }
@@ -366,10 +410,48 @@ fn read_level(bytes: &[u8], cursor: &mut usize, lh: &LevelHeader) -> Result<Volu
         *cursor += COLOR_BLOCK_BYTES;
         vol.set_color_block(*b, Some(c));
     }
+    for b in &lh.selection {
+        let mut s = Box::new([0u8; BLOCK_POINTS]);
+        s[..].copy_from_slice(&bytes[*cursor..*cursor + BLOCK_POINTS]);
+        *cursor += BLOCK_POINTS;
+        vol.set_selection_block(*b, Some(s));
+    }
     Ok(vol)
 }
 
-/// Parse a document from bytes. Reads format versions 1, 2, 3, 4, 5 and 6.
+fn read_uv(bytes: &[u8], cursor: &mut usize, uh: &UvHeader) -> Result<UvLayout, String> {
+    let corners = uh.triangles * 3;
+    let need = corners * 4;
+    if bytes.len() < *cursor + need {
+        return Err("truncated .gouge data section".to_owned());
+    }
+    let mut uvs = Vec::with_capacity(corners);
+    for _ in 0..corners {
+        let qu = u16::from_le_bytes([bytes[*cursor], bytes[*cursor + 1]]);
+        let qv = u16::from_le_bytes([bytes[*cursor + 2], bytes[*cursor + 3]]);
+        *cursor += 4;
+        uvs.push([qu as f32 / 65535.0, qv as f32 / 65535.0]);
+    }
+    Ok(UvLayout {
+        uvs,
+        islands: uh.islands.clone(),
+        atlas_size: uh.atlas_size,
+        angle_deg: uh.angle_deg,
+        padding_px: uh.padding_px,
+        angle_distortion: uh.angle_distortion,
+        max_angle_distortion: uh.max_angle_distortion,
+        texel_density: uh.texel_density,
+        texel_density_min: uh.texel_density_min,
+        texel_density_max: uh.texel_density_max,
+        coverage: uh.coverage,
+        vertices: uh.vertices,
+        triangles: uh.triangles,
+        fallback_islands: uh.fallback_islands,
+        ms: uh.ms,
+    })
+}
+
+/// Parse a document from bytes. Reads format versions 1 to 10.
 pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
     if bytes.len() < 12 || &bytes[..6] != MAGIC {
         return Err("not a Gouge document (bad magic)".to_owned());
@@ -401,6 +483,7 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
             masks: header.masks,
             groups: Vec::new(),
             colors: Vec::new(),
+            selection: Vec::new(),
         };
         let vol = read_level(bytes, &mut cursor, &lh)?;
         if cursor != bytes.len() {
@@ -483,47 +566,22 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
                 });
             }
         }
-        let uv = if version >= 7 {
-            match &sh.uv {
-                Some(uh) => {
-                    let corners = uh.triangles * 3;
-                    let need = corners * 4;
-                    if bytes.len() < cursor + need {
-                        return Err("truncated .gouge data section".to_owned());
-                    }
-                    let mut uvs = Vec::with_capacity(corners);
-                    for _ in 0..corners {
-                        let qu = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]);
-                        let qv = u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]);
-                        cursor += 4;
-                        uvs.push([qu as f32 / 65535.0, qv as f32 / 65535.0]);
-                    }
-                    Some(UvLayout {
-                        uvs,
-                        islands: uh.islands.clone(),
-                        atlas_size: uh.atlas_size,
-                        angle_deg: uh.angle_deg,
-                        padding_px: uh.padding_px,
-                        angle_distortion: uh.angle_distortion,
-                        max_angle_distortion: uh.max_angle_distortion,
-                        texel_density: uh.texel_density,
-                        texel_density_min: uh.texel_density_min,
-                        texel_density_max: uh.texel_density_max,
-                        coverage: uh.coverage,
-                        vertices: uh.vertices,
-                        triangles: uh.triangles,
-                        fallback_islands: uh.fallback_islands,
-                        ms: uh.ms,
-                    })
-                }
-                None => {
-                    let _ = &sh.uv;
-                    None
-                }
+        let mut uv_sets: Vec<UvLayout> = Vec::new();
+        let mut uv_active = 0usize;
+        if version >= 10 {
+            for uh in &sh.uv_sets {
+                uv_sets.push(read_uv(bytes, &mut cursor, uh)?);
             }
-        } else {
-            None
-        };
+            uv_active = if uv_sets.is_empty() {
+                0
+            } else {
+                sh.active_uv_set.min(uv_sets.len() - 1)
+            };
+        } else if version >= 7 {
+            if let Some(uh) = &sh.uv {
+                uv_sets.push(read_uv(bytes, &mut cursor, uh)?);
+            }
+        }
         subtools.push(SubTool {
             name: sh.name.clone(),
             levels,
@@ -532,7 +590,13 @@ pub fn from_bytes(bytes: &[u8]) -> Result<SculptDoc, String> {
             material: sh.material.clone(),
             layers,
             active_layer: if version >= 5 { sh.active_layer } else { None },
-            uv,
+            uv_sets,
+            active_uv_set: uv_active,
+            seams: if version >= 10 {
+                sh.seams.clone()
+            } else {
+                Vec::new()
+            },
             curves: if version >= 8 {
                 sh.curves.clone()
             } else {

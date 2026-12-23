@@ -73,7 +73,7 @@ fn v13_uv_tools_layer_move_and_export() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(names.len(), 79, "tool count");
+    assert_eq!(names.len(), 88, "tool count");
     for tool in ["unwrap_uv", "uv_info", "move_layer"] {
         assert!(names.contains(&tool.to_owned()), "missing {tool}");
     }
@@ -130,7 +130,7 @@ fn v13_uv_tools_layer_move_and_export() {
         "create_document",
         json!({"shape": "sphere", "res": 16, "path": p}),
     );
-    assert_eq!(created["format_version"], 9);
+    assert_eq!(created["format_version"], 10);
     assert_eq!(call_ok(&mut server, "uv_info", json!({}))["has_uv"], false);
     let err = call_err(
         &mut server,
@@ -387,9 +387,11 @@ fn v13_uv_bake_maps_formats_and_resolutions() {
         file_names(&png8),
         vec![
             "ao.png",
+            "ao_wide.png",
             "cavity.png",
             "color.png",
             "curvature.png",
+            "curvature_wide.png",
             "normal.png",
             "thickness.png"
         ]

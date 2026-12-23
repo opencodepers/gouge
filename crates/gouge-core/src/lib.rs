@@ -11,10 +11,12 @@ pub mod curve;
 pub mod deform;
 pub mod doc;
 pub mod fileio;
+pub mod gif;
 pub mod imageio;
 pub mod paint;
 pub mod provider;
 pub mod remesh;
+pub mod select;
 pub mod shapes;
 pub mod shell;
 pub mod threads;
@@ -24,7 +26,8 @@ pub mod voxelize;
 
 pub use bake::{
     bake_maps, write_bake_files, BakeFile, BakeFormat, BakeOptions, BakeResult, BakeView,
-    FieldSampler, NormalSpace, UvBakeOptions, UvBakeResult, UV_MAP_NAMES,
+    CageBakeOptions, FieldSampler, NormalSpace, UvBakeOptions, UvBakeResult, CAGE_MAP_NAMES,
+    UV_MAP_NAMES,
 };
 pub use blockout::{
     decode_blockout_image, image_blockout, load_blockout_image, preset_names, prompt_blockout,
@@ -42,12 +45,15 @@ pub use deform::{
 };
 pub use doc::{
     union_volumes, DynamicTopology, GroupInfo, GroupStats, LevelInfo, LevelsInfo, MaskStats,
-    MergeStats, RemeshOptions, RemeshStats, SculptDoc, StrokePath, StrokeSession, StrokeSpec,
-    StrokeStats, SubTool, SubToolInfo, SubdivideStats, SubtoolsInfo, MM_PER_UNIT,
+    MergeStats, RemeshOptions, RemeshStats, SculptDoc, SeamStats, StrokePath, StrokeSession,
+    StrokeSpec, StrokeStats, SubTool, SubToolInfo, SubdivideStats, SubtoolsInfo, UvSetInfo,
+    UvSetsInfo, MM_PER_UNIT,
 };
 pub use fileio::{load_doc, save_doc};
+pub use gif::encode_gif;
 pub use paint::{ColorInfo, ColorStats, InsertStats, PAINT_BASE};
 pub use provider::{hosted_image, provider_blockout, PROVIDER_KEY_ENV, PROVIDER_URL_ENV};
+pub use select::{SeamInfo, SelectMode, SelectStats, SelectionInfo};
 pub use shapes::{build_shape, shape_sdf, SHAPE_NAMES};
 pub use shell::{
     build_shell, build_shell_full, check_thickness, ShellOptions, ShellSource, ShellStats,

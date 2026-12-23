@@ -28,8 +28,10 @@ Commands:
   layer-remove  Remove a layer and take its effect out of the level
   layer-bake  Bake a layer's effect into the base field and remove the layer
   layer-move  Move a sculpt layer to a new position in the layer stack
-  unwrap  Unwrap the active level's mesh into UV islands and save the layout
-  uv      Show the saved UV layout of the active subtool
+  select  Lasso select surface cells, copy selection to the mask or copy the mask to the selection
+  seam    Paint seam edges along a surface stroke, list or clear them
+  unwrap  Unwrap the active level's mesh into UV islands and save the layout in the document
+  uv      Show, list, activate or remove saved UV sets of the active subtool
   symmetry  Set mirror symmetry (X, Y, Z) and radial copies around Y
   insert-mesh  Insert a starter shape or OBJ mesh into the active level
   subtool-material  Set the material of a subtool (clay, stone, terracotta, graphite)
@@ -37,7 +39,8 @@ Commands:
   export  Export the extracted mesh as OBJ (with the saved UVs), PLY or STL
   blockout  Build a coarse base volume from a text prompt or sketch/image
   render  Render the sculpt to a PNG with the wgpu viewport renderer
-  bake    Bake world-projection or UV-space maps (8/16-bit PNG, EXR)
+  turntable  Render a rotating turntable as a PNG sequence and an animated GIF
+  bake    Bake normal, ambient occlusion, cavity, curvature, thickness and colour maps from the active level: world projection, UV layout or cage, 8/16-bit PNG or EXR
   batch   Run a JSON batch script of steps in one process
   mcp     Run the built-in MCP server over stdio
 
@@ -49,7 +52,7 @@ Global options:
 
 Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. Errors go to stderr as `error: <message>`.
 
-`gouge --version` prints `gouge 1.3.0`.
+`gouge --version` prints `gouge 1.7.0`. There are 67 commands.
 
 ## World space and the `.gouge` format
 
@@ -58,7 +61,7 @@ Exit codes: `0` on success, `1` on a runtime error, `2` on a bad command line. E
 - One world unit is 100 mm (`mm_per_unit: 100`). A voxel at resolution 224 is 100 / 224 = 0.446 mm; a 2 mm voxel target equals 50 voxels per unit.
 - Field edits, remesh resampling and mesh extraction run on several threads (`--threads N` or `GOUGE_THREADS=N`). The result never depends on the thread count: the same input gives byte-identical output with 1 or 8 threads.
 - Brush radius is in world units. Points passed to a stroke snap onto the nearest surface; points further than the active band from the surface are ignored.
-- A `.gouge` file (format version 7 since v1.3.0; version 6 in v1.1.0 and v1.2.0, version 5 in v1.0.0) stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask, polygroup and RGB colour blocks, solid z-ranges per block column, resolution and origin, plus the document name, symmetry (`symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`), active subtool, and for each subtool its name, visibility, material, active level, selected morph layer, morph layers (name, level, strength, muted, delta block list and 729-float delta blocks after the subtool's level payloads) and its UV layout (`uv`: settings, island list and stats with `uvs` flags; then two little-endian `u16` values per triangle corner, scaled 0..65535, after the subtool's layer payloads; see [SPEC.md](SPEC.md)). Versions 1 to 6 still open and rewrite as version 7 (old files load with Y/Z mirror off, radial 1 and no UV layout). Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh. A file with symmetry off has the same layout and size as under version 5 apart from the version number.
+- A `.gouge` file is **format version 10** since v1.7.0 (version 9 in v1.5.0 and v1.6.0, 7 in v1.3.0 and v1.4.0, 6 in v1.1.0 and v1.2.0, 5 in v1.0.0). It stores the subtool list and, per subtool, its level stack: per level its active blocks (9 x 9 x 9 `f32` samples each), sparse mask, polygroup, RGB colour and selection blocks, solid z-ranges per block column, resolution and origin, plus the document name, symmetry (`symmetry_x`, `symmetry_y`, `symmetry_z`, `radial`), dynamic topology setting, active subtool, and for each subtool its name, visibility, material, active level, selected morph layer, morph layers (name, level, strength, muted, delta block list and 729-float delta blocks after the subtool's level payloads), **UV sets** (`uv_sets`: one entry per set with settings, island list and stats; `active_uv_set`; then two little-endian `u16` values per triangle corner per set, scaled 0..65535, after the subtool's layer payloads), **painted seams** (`seams`, world-space endpoint pairs), surface curves, deformers and the selection blocks (729 `u8` values after the colour blocks; 0 = unselected, 255 = full weight). v7 to v9 files with one `uv` read as one set; versions 1 to 9 still open and rewrite as version 10 (old files load with no seams, no selection and one UV set or none). Older Gouge builds reject v10 with the version error. See [SPEC.md](SPEC.md). Undo history is not saved: each command starts with an empty history. One stroke stores only the blocks it changed on its level plus the higher-level blocks changed by propagation and its dab list; one remesh stores the levels before the remesh.
 - Files are deterministic: the same shape and resolution produce byte-identical files.
 
 ## `gouge new`
@@ -827,3 +830,130 @@ The `brush` step and `gouge brush --brush` accept `hpolish`, `planar`, `trim-out
 The shell **Copy attributes** toggle, **Rays** and **Cone** drag values and the Sculpt **Cut** row live in the editor; nothing below the fold at 1440 x 900. New screenshot flags: `--brush NAME`, `--clip-mode plane|stroke`, `--no-shell-copy`, `--rays N`, `--cone-deg F`; apply order: open/demo, view, tab, preview, curve, deformers, shell, thickness check, brush, clip mode, shell copy, rays and cone, falloff.
 
 No new CLI commands (64) and no new MCP tools (79); server version `1.6.0`. `.gouge` stays format version 9.
+
+## v1.7.0 cage baking, lasso selection, seams and UV sets, turntable and multi-scale maps
+
+67 commands: adds `select`, `seam` and `turntable`; `unwrap`, `uv`, `bake`, `render` and `batch` gain options. `.gouge` moves to **format version 10**. Details and limits in [BAKING.md](BAKING.md) and [BRUSHES.md](BRUSHES.md).
+
+### `gouge select <PATH> [options]`
+
+Lasso select surface cells of the active level, or copy between the selection and the protection mask. The closed loop is projected onto the plane fitted to its points (Newell normal) and every surface-band cell inside the polygon is selected; points snap nothing, pass world coordinates.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--points "x,y,z;…"` | none | Closed lasso loop, at least three non-collinear points |
+| `--mode replace\|add\|subtract` | replace | How the lasso combines with the current selection |
+| `--feather F` | 0 | Soft edge ramp in world units from the polygon edge inward (0 = hard edge) |
+| `--all` | off | Select every surface-band cell instead of a lasso |
+| `--clear` | off | Clear the selection |
+| `--to-mask` | off | Copy the selection into the protection mask (block for block, cell for cell) |
+| `--from-mask` | off | Copy the protection mask into the selection |
+| `--json` | off | JSON output |
+
+Exactly one of `--points`, `--all`, `--clear`, `--to-mask` or `--from-mask` is required. The operation is one undo step and the document is saved. JSON: `path`, `action` (`lasso`, `all`, `clear`, `to_mask`, `from_mask`), `result` (lasso: `mode`, `inside_cells`, `cells`, `blocks_changed`, `selected_cells`, `selection_blocks`; mask ops: `action`, `protected_cells`, `mask_blocks`), `selection` (`selected_cells`, `full_cells`, `band_cells`, `selection_blocks`), `undo_depth`, `saved`, `saved_bytes`. Batch step `select`: `points`, `mode`, `feather`, `all`, `clear`, `to_mask`, `from_mask`.
+
+```bash
+gouge select head.gouge --points "0.2,0,0.36;0.14,0.14,0.36;0,0.2,0.36;-0.14,0.14,0.36;-0.2,0,0.36;-0.14,-0.14,0.36;0,-0.2,0.36;0.14,-0.14,0.36" --feather 0.06 --json
+gouge select head.gouge --to-mask --json
+gouge select head.gouge --from-mask --json
+gouge select head.gouge --all --json
+gouge select head.gouge --clear --json
+```
+
+### `gouge seam <PATH> [options]`
+
+Paint manual seam edges along a snapped surface stroke, list them or clear them. Each mesh edge of the active level whose two endpoints both lie within `radius` of the snapped polyline becomes a seam segment (duplicates and zero-length segments are skipped). Seams are saved on the active subtool and cut islands on the next unwrap.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--points "x,y,z;…"` | none | Stroke polyline; points snap to the surface |
+| `--radius R` | 0.05 | Pick radius in world units |
+| `--clear` | off | Remove every painted seam of the active subtool |
+| `--list` | off | List the painted seams without changing the file |
+| `--json` | off | JSON output |
+
+Paint JSON: `path`, `action: "paint"`, `segments` (after), `added`, `total_length`, `undo_depth`, `saved`, `saved_bytes`. `--clear` JSON: `action: "clear"`, `segments: 0`, `removed`, `total_length`, `undo_depth`, `saved`, `saved_bytes`. `--list` JSON: `action: "list"`, `segments`, `total_length`, `seams` (the segment list). Batch step `seam`: `points`, `radius`, `clear`, `list`.
+
+### `gouge unwrap` and `gouge uv` with seams and UV sets
+
+`gouge unwrap PATH [--angle DEG] [--padding PX] [--atlas N] [--iterations N] [--set N | --add-set] [--no-seams] [--clear] [--json]` unwraps the active level's mesh and saves the layout. **Painted seams of the subtool are used as cut edges by default**; `--no-seams` ignores them and uses only the automatic dihedral-angle seams. Without `--set` or `--add-set` the layout replaces the active set (creating set 0 when there are none); `--set N` writes set `N` (creating it when it is the next free slot) and makes it active; `--add-set` appends a new set and makes it active; `--set` and `--add-set` together are an error; `--clear` removes every UV set. JSON keeps the v1.3 fields and adds `uv_set`, `uv_set_count` and `painted_seams` (segments used as cuts).
+
+`gouge uv PATH [--set N] [--list] [--activate N] [--remove N] [--json]` shows the active set's layout (or set `N` with `--set`), or lists all sets with `--list` (JSON `uv_sets`: `{active, count, sets: [{index, active, islands, vertices, triangles, coverage, angle_distortion, texel_density}]}`), or makes set `N` active (`--activate`, JSON `action: "activate"`, `previous`, `active`, `uv_sets`) or removes it (`--remove`, JSON `action: "remove"`, `removed`, `uv_set_count`, `uv_sets`). `--activate` and `--remove` save the document. Export and baking use the active set by default.
+
+Batch steps: `unwrap` accepts `use_seams` (default true), `set` and `add_set` in addition to the v1.3 fields; `uv_sets` with `action: "list" | "activate" | "remove"` and `index`.
+
+### `gouge bake` with cage, multi-scale and selective maps
+
+`gouge bake PATH --out DIR --space world|uv|cage [options]`. The field-resample UV bake stays `--space uv`; `--space cage` is the new high-to-low cage bake. Full flag table, map names, JSON and limits: [BAKING.md](BAKING.md). New flags since v1.6.0:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--space cage` | — | High-to-low cage bake from a higher multires level or a high OBJ mesh |
+| `--envelope F` | 0.05 | Cage envelope in world units, 0 to 2 |
+| `--high-level N` | top level | Multires level used as the high source |
+| `--high-mesh PATH` | none | Separate high OBJ mesh; supports the normal map only |
+| `--uv-set N` | active set | UV set for UV and cage bakes |
+| `--select` | off | Selective bake (UV and cage): AO, cavity and curvature only change inside the lasso selection |
+| `--ao-wide`, `--curvature-wide` | off | UV: add `ao_wide` / `curvature_wide` to the map list |
+| `--ao-wide-radius R` | 64 | UV: AO trace length of `ao_wide` in voxels |
+| `--curvature-wide-radius R` | 16 | UV: Laplacian radius of `curvature_wide` in voxels |
+
+- UV `--maps` accepts `normal`, `ao`, `cavity`, `curvature`, `thickness`, `color`, `ao_wide`, `curvature_wide`, `all` (all eight); the default list stays `normal,ao,cavity,curvature,thickness`. `--map-res` accepts all eight UV map names or the three cage map names (`normal`, `ao`, `curvature`).
+- Cage `--maps` default is `normal,ao,curvature`; `all` means those three. `--space cage` with a single-level document and no `--high-mesh` fails with a message that asks to subdivide or pass `--high-mesh`. A high mesh with AO or curvature is refused ("normal map only"). `--normal-space` is rejected for cage; cavity, thickness, colour and the wide maps are rejected outside UV.
+- UV JSON adds `select_only`, `ao_wide`, `curvature_wide`, `uv_set`; cage JSON: `space: "cage"`, `resolution`, `envelope`, `high` (`level N (res R)` or `mesh`), `high_level`, `uv_set`, `normal_space`, `format`, `islands`, `select_only`, `files`, `coverage`, `bake_ms`, `out`, `load_ms`, `threads`.
+- Batch step `bake` accepts the same fields: `space` (`world`, `uv`, `cage`), `envelope`, `high_level`, `high_mesh`, `select`, `uv_set`, `ao_wide`, `curvature_wide`, `ao_wide_radius`, `curvature_wide_radius`, `map_res`, `maps` (UV: the eight names or `all`; cage: `normal`, `ao`, `curvature`, `all`) and the world fields.
+
+### `gouge turntable <PATH> --out DIR [options]`
+
+Renders a rotating turntable of the active mesh into `DIR`: a PNG sequence `turntable_000.png`, `turntable_001.png`, ... (frame index padded to at least three digits) and an animated looping `turntable.gif`. The mesh rotates around its bounds centre by `360 / frames` degrees per frame; the camera is fixed and frames the mesh. Deterministic and headless.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--out DIR` | required | Output directory for the PNG sequence and `turntable.gif` (created when missing) |
+| `--frames N` | 24 | Number of frames around the full turn, 1 to 720 |
+| `--axis x\|y\|z` | y | Rotation axis through the mesh centre |
+| `--res N` | 512 | Square frame size in pixels, 64 to 2048 |
+| `--width W`, `--height H` | square | Frame size in pixels, 64 to 2048 each, overriding `--res` |
+| `--fps N` | 25 | Animation speed in frames per second, 1 to 60; the GIF delay is `round(100 / fps)` centiseconds (at least 1) |
+| `--start DEG` | 0 | Rotation angle of frame 0 in degrees |
+| `--material NAME` | clay | `clay`, `stone`, `terracotta`, `graphite` |
+| `--view MODE` | clay | `clay`, `painted`, `mask`, `polygroup`, `select` |
+| `--supersample N` | 1 | Supersampling factor, 1 to 3 |
+| `--no-floor` | off | Hide the studio floor grid |
+| `--json` | off | JSON output |
+
+JSON: `out`, `frames`, `axis`, `width`, `height`, `fps`, `delay_cs`, `start_deg`, `view`, `triangles`, `gif` (path), `gif_bytes`, `png_count`, `png_bytes`, `ms`, `adapter`. The GIF uses one global 256-colour median-cut palette, LZW and a NETSCAPE2.0 loop block. `--axis` values other than `x`, `y` or `z` are rejected with "unknown axis"; frames outside 1 to 720 and sizes outside 64 to 2048 are errors. Batch step `turntable`: `out` (relative to the script folder), `frames`, `axis`, `res`, `width`, `height`, `fps`, `start`, `material`, `view`, `supersample`, `floor`.
+
+### `gouge render` overlays and select view
+
+`gouge render PATH --out FILE [--seams] [--cage F] [--view select] ...`:
+
+- `--seams` draws the painted seam segments of the active subtool as blue overlay lines (RGB 0.24, 0.52, 0.95).
+- `--cage F` draws the cage wireframe of the active mesh at envelope `F` world units (0 to 2) as orange lines (RGB 1.0, 0.55, 0.15).
+- `--view select` shades the lasso selection (`clay`, `painted`, `mask` and `polygroup` stay as before).
+
+JSON adds `seams` (bool), `cage` (envelope or null) and `overlay_lines` (number of overlay line segments). Batch step `render` accepts `view: "select"`, `seams` and `cage`. The same overlays and views are available through MCP `render_viewport` (`seams`, `cage`, `view: "select"`).
+
+### Batch steps added in v1.7.0
+
+`select`, `seam`, `uv_sets`, `turntable`, plus the extended `unwrap`, `bake` and `render` steps above. Example:
+
+```json
+{"steps": [
+  {"cmd": "new", "shape": "sphere", "res": 24, "path": "b.gouge"},
+  {"cmd": "subdivide"},
+  {"cmd": "set_level", "level": 0},
+  {"cmd": "seam", "points": "0.5,0,0;0,-0.35,0.35;-0.5,0,0", "radius": 0.1},
+  {"cmd": "select", "points": "0.45,0,0.8;0,0.45,0.8;-0.45,0,0.8;0,-0.45,0.8", "feather": 0.05},
+  {"cmd": "unwrap", "add_set": true},
+  {"cmd": "uv_sets", "action": "activate", "index": 0},
+  {"cmd": "bake", "space": "cage", "out": "cage", "res": 256, "envelope": 0.06},
+  {"cmd": "bake", "space": "uv", "out": "uv", "res": 256, "maps": ["ao", "curvature", "ao_wide", "curvature_wide"], "select": true},
+  {"cmd": "turntable", "out": "turn", "frames": 12, "axis": "y", "res": 256, "fps": 12},
+  {"cmd": "render", "out": "overlay.png", "view": "select", "seams": true, "cage": 0.06}
+]}
+```
+
+### `gouge-editor` screenshot flags (v1.7.0)
+
+`--bake-space cage`, `--cage-envelope F`, `--cage-preview`, `--bake-select`, `--bake-wide`, `--lasso "x,y,z;…"`, `--lasso-feather F`, `--seams "x,y,z;…"`, `--uv-new-set`, `--turntable`; `--bake-maps` accepts `ao_wide` and `curvature_wide`; `--view` accepts `select`. Apply order: open/demo, view, tab, preview, curve, deformers, shell, thickness check, brush, clip mode, shell copy, rays and cone, seams, lasso, unwrap, new UV set, bake, turntable, falloff. Default MCP server version `1.7.0` and 88 tools.

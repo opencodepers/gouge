@@ -114,7 +114,7 @@ fn v15_hard_surface_brushes_cli() {
             "0.9",
         ]);
         let before = info(d);
-        assert_eq!(before["format_version"], 9);
+        assert_eq!(before["format_version"], 10);
         let tris = before["triangles"].as_u64().unwrap();
         let verts = before["vertices"].as_u64().unwrap();
         assert!(tris > 100 && verts > 100);
@@ -145,7 +145,7 @@ fn v15_hard_surface_brushes_cli() {
             "{brush} undo step"
         );
         let now = info(d);
-        assert_eq!(now["format_version"], 9);
+        assert_eq!(now["format_version"], 10);
         let t2 = now["triangles"].as_u64().unwrap();
         let v2 = now["vertices"].as_u64().unwrap();
         assert!(
@@ -354,7 +354,7 @@ fn v15_batch_steps() {
     assert!(stdout.contains("deform bake"), "{stdout}");
 
     let fin = info(doc.to_str().unwrap());
-    assert_eq!(fin["format_version"], 9);
+    assert_eq!(fin["format_version"], 10);
     assert_eq!(fin["subtools"]["count"], 2);
     assert_eq!(fin["deformers"].as_array().unwrap().len(), 0);
     assert!(fin["volume"]["mask_blocks"].as_u64().unwrap() > 0);
