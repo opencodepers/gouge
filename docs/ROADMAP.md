@@ -2,6 +2,9 @@
 
 Gouge ships in small, honest releases. Each release lists what is done and what was not verified on the build machine.
 
+
+The root [design.md](../design.md) documents Gouge's existing Primer-based visual standard and adds explicit requirements for icon spacing, border insets, typography and close-up screenshot QA. It preserves the existing native editor architecture and does not mark unverified visual work as complete.
+
 ## v0.1.0: Foundation (done)
 
 - [x] Sparse voxel/SDF volume in 8 x 8 x 8 blocks with solid columns and sparse masks
