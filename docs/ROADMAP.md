@@ -3,7 +3,7 @@
 Gouge ships in small, honest releases. Each release lists what is done and what was not verified on the build machine.
 
 
-The root [design.md](../design.md) documents Gouge's existing Primer-based visual standard and adds explicit requirements for icon spacing, border insets, typography and close-up screenshot QA. It preserves the existing native editor architecture and does not mark unverified visual work as complete.
+The root [design.md](../design.md) preserves Gouge's existing Primer-based visual standard. Root [AGENTS.md](../AGENTS.md) defines the engineering, geometry, testing, data-safety, performance, accessibility and visual-QA contract for future work. No unverified implementation is marked complete.
 
 ## v0.1.0: Foundation (done)
 
