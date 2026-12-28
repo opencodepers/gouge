@@ -990,3 +990,8 @@ Numbered records of design choices and why they were made. New decisions are app
 **Decision.** Lossless WebP remains the default for existing flags; the v1.9.0 shelf packer remains the default; material naming stays opt-in; auto re-solve is on by default with `--no-resolve` / `auto_resolve: false` control and rollback; mirror reuse is on by default with `--no-mirror-reuse` / `mirror_reuse: false`. Every measured number comes from `scripts/bench-v110.sh` on the named VM with release binaries and 3 runs (median); the docs state what was not verified: live windowed interaction, native file dialogs on a real desktop, hardware GPU timings and the macOS/Windows binaries on real machines.
 
 **Consequences.** No existing script changes behaviour except that `uv-merge` and `uv-stitch` may re-solve their merged chart when that improves the combined island score and report the numbers; callers that need the exact v1.9.0 layout pass `--no-resolve`.
+
+
+## Visual quality guide (2026-12-28)
+
+The root `design.md` formalises the existing Primer-based editor rules from `docs/BRAND.md`. It adds a mandatory visual inspection checklist without changing the brand, theme, icon source or rendering architecture.

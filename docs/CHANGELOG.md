@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Added root `design.md` for Gouge's existing Primer-based visual standard and root `AGENTS.md` for the full engineering contract: sculpting correctness, geometry/data integrity, tests, import/export safety, performance, accessibility, visual QA and documentation.
+
 All notable changes to Gouge are recorded here. The format follows Keep a Changelog and the project uses semantic versioning.
 
 ## [1.10.0] - 2026-12-23
