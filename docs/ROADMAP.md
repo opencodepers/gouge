@@ -1,6 +1,8 @@
 # Roadmap
 
-Gouge ships in small, honest releases. Each release lists what is done and what was not verified on the build machine.
+Gouge ships in small, honest releases.
+
+The detailed [sculpting and mesh workflow parity ledger](PARITY.md) records brush, geometry, topology, desktop/CLI/MCP and export coverage with evidence requirements. Each release lists what is done and what was not verified on the build machine.
 
 
 The root [design.md](../design.md) preserves Gouge's existing Primer-based visual standard. Root [AGENTS.md](../AGENTS.md) defines the engineering, geometry, testing, data-safety, performance, accessibility and visual-QA contract for future work. No unverified implementation is marked complete.
